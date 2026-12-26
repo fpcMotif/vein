@@ -1,0 +1,22 @@
+<!DOCTYPE html><title>net</title><body><script>
+const bad = [], ok = (c, m) => c || bad.push(m);
+window.result = (async () => {
+  const open = (u, p) => new Promise((r, j) => { const w = new WebSocket(u, p); w.binaryType = "arraybuffer"; w.onopen = () => r(w); w.onerror = () => j(new Error("no connection")); });
+  const next = (w) => new Promise((r) => w.onmessage = (e) => r(e.data));
+  const w = await open("ws://" + location.host + "/echo", ["chat", "other"]);
+  ok(w.readyState === 1 && w.protocol === "chat", "protocol " + w.protocol);
+  let m = next(w); w.send("héllo 👋"); ok(await m === "héllo 👋", "text");
+  m = next(w); w.send(new Uint8Array([1, 2, 255])); ok(String(new Uint8Array(await m)) === "1,2,255", "binary");
+  m = next(w); w.send("x".repeat(300000)); ok((await m).length === 300000, "long");
+  const c = new Promise((r) => w.onclose = r); w.close(3001, "done"); const e = await c; ok(e.code === 3001 && e.wasClean && w.readyState === 3, "close " + e.code + e.wasClean);
+  try { await open("ws://" + location.host + "/nothing"); ok(false, "opened nothing"); } catch {}
+  await fetch("/cookie"); ok(document.cookie.includes("seen=1") && !document.cookie.includes("secret"), "cookie " + document.cookie);
+  document.cookie = "mine=3; Max-Age=3600"; const sent = await (await fetch("/cookie")).text(); ok(/mine=3/.test(sent) && /secret=2/.test(sent), "sent " + sent);
+  const times = +(localStorage.times || 0) + 1; localStorage.clear(); localStorage.a = "1"; localStorage.setItem("b", "2"); ok(localStorage.length === 2 && Object.keys(localStorage).join() === "a,b" && localStorage.getItem("a") === "1" && localStorage.c === undefined, "storage");
+  delete localStorage.a; ok(localStorage.length === 1 && !("a" in localStorage), "delete"); localStorage.times = times;
+  try { localStorage.big = "x".repeat(6e6); ok(false, "no limit"); } catch (e) { ok(e.name === "QuotaExceededError", e.name); }
+  const pop = new Promise((r) => onpopstate = r); history.pushState({ n: 1 }, "", "?one"); ok(location.search === "?one", "push"); history.back(); ok((await pop).state === null && location.search === "", "pop");
+  try { history.pushState(null, "", "http://example.com/"); ok(false, "other site"); } catch (e) { ok(e.name === "SecurityError", e.name); }
+  return bad.length ? "bad: " + bad.join("; ") : "ok " + localStorage.times;
+})();
+</script>

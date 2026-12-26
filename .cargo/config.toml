@@ -1,0 +1,3 @@
+# The published rav1d 1.1.0 lacks a header that its ARM assembly needs, so the compiler finds it in vendor/rav1d-headers.
+[env]
+CPATH = { value = "vendor/rav1d-headers", relative = true, force = true }

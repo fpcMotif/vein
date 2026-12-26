@@ -1,0 +1,31 @@
+<!doctype html><title>Media</title><style>body{margin:0}</style>
+<script>
+const wait = (t, e, ms = 6000) => new Promise((ok, no) => { t.addEventListener(e, ok, { once: true }); setTimeout(() => no(new Error("no " + e + " " + (t.currentSrc || "") + " " + (t.error && t.error.message))), ms); });
+const is = (what, got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(what + ": " + JSON.stringify(got) + " and not " + JSON.stringify(want)); };
+const near = (what, got, want, by) => { if (!(Math.abs(got - want) <= by)) throw new Error(what + ": " + got + " and not " + want); };
+// The timestamp-free test picture has plain colors in its lower half, which tell whether colors are right
+const colors = (v) => { const c = document.createElement("canvas"); c.width = 320; c.height = 180; const g = c.getContext("2d"); g.drawImage(v, 0, 0); return g.getImageData(0, 0, 320, 180).data; };
+async function one(name, video) {
+  const v = document.createElement(video ? "video" : "audio"), seen = []; v.muted = true;
+  for (const e of ["loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing", "pause", "ended"]) v.addEventListener(e, () => seen.includes(e) || seen.push(e));
+  v.src = "media/" + name; document.body.append(v); await wait(v, "canplaythrough");
+  near(name + " duration", v.duration, 3, .1); if (video) { is(name, [v.videoWidth, v.videoHeight, v.offsetWidth, v.offsetHeight], [320, 180, 320, 180]); is(name + " pixels", new Set(colors(v)).size > 20, true); }
+  v.currentTime = 2.2; is(name, v.seeking, true); await wait(v, "seeked"); near(name + " seek", v.currentTime, 2.2, .01);
+  const start = performance.now(); await v.play(); await wait(v, "ended"); near(name + " time to the end", performance.now() - start, (v.duration - 2.2) * 1000, 250);
+  is(name, [v.paused, v.ended, near(name + " end", v.currentTime, v.duration, .001)], [true, true, null]);
+  is(name, seen, ["loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing", "pause", "ended"]); v.remove(); return name;
+}
+async function script() {
+  const v = document.createElement("video"), ms = new MediaSource(); v.muted = true; v.src = URL.createObjectURL(ms); await wait(ms, "sourceopen");
+  is("types", ['video/mp4; codecs="avc1.42E01E, mp4a.40.2"', 'video/mp4; codecs="hvc1.1.6.L93.B0"', "video/webm"].map(MediaSource.isTypeSupported), [true, false, false]);
+  const b = ms.addSourceBuffer('video/mp4; codecs="avc1.64000d, mp4a.40.2"'), all = await (await fetch("media/frag.mp4")).arrayBuffer(), half = all.byteLength >> 1;
+  b.appendBuffer(all.slice(0, half)); is("updating", b.updating, true); await wait(b, "updateend"); near("first half", b.buffered.end(0), 1.5, .8);
+  await v.play(); b.appendBuffer(all.slice(half)); await wait(b, "updateend"); ms.endOfStream(); near("all", v.buffered.end(0), 3, .1); v.currentTime = 2.5; await wait(v, "ended"); is("size", v.videoWidth, 320);
+}
+async function trouble() {
+  const v = document.createElement("video"); v.src = "media/none.mp4"; await wait(v, "error"); is("missing", v.error.code, 4); is("play", await v.play().catch((e) => e.name), "NotSupportedError");
+  const w = document.createElement("video"); w.innerHTML = '<source src="media/none.mp4"><source src="x" type="video/nothing"><source src="media/a.webm">'; document.body.append(w); await wait(w, "loadedmetadata"); is("source", w.currentSrc.endsWith("a.webm"), true);
+  is("canPlayType", ["video/mp4", 'video/webm; codecs="vp9, opus"', 'video/mp4; codecs="hvc1"', "audio/mpeg", "text/plain"].map((t) => w.canPlayType(t)), ["maybe", "probably", "", "probably", ""]);
+}
+async function run() { try { const all = await Promise.all([...["a.mp4", "frag.mp4", "a.webm", "av1.webm", "av1.mp4"].map((n) => one(n, true)), ...["a.mp3", "a.ogg", "a.opus", "a.flac", "a.wav"].map((n) => one(n, false)), script(), trouble()]); return "ok"; } catch (e) { return String(e); } }
+</script><body></body>

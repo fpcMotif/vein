@@ -1,0 +1,16 @@
+[package]
+name = "blitz-html"
+version = "0.3.0-beta.8"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Blitz HTML parser, changed for Vein"
+repository = "https://github.com/dioxuslabs/blitz"
+
+[features]
+accessibility = ["blitz-dom/accessibility"]
+
+[dependencies]
+blitz-dom = { git = "https://github.com/DioxusLabs/blitz", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", default-features = false }
+blitz-traits = { git = "https://github.com/DioxusLabs/blitz", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512" }
+html5ever = "0.40"
+xml5ever = "0.40"

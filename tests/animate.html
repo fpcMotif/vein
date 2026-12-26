@@ -1,0 +1,15 @@
+<!DOCTYPE html><title>animate</title><div id=a style="width:100px;height:20px">x</div><script>
+const bad = [], ok = (c, m) => c || bad.push(m), css = (k) => getComputedStyle(a)[k];
+window.result = (async () => {
+  let n = a.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000, fill: "both" }); n.pause(); n.currentTime = 250;
+  ok(css("opacity") === "0.25", "opacity " + css("opacity")); ok(a.getAttribute("style") === "width:100px;height:20px", "style kept"); ok(n.playState === "paused", n.playState); n.cancel(); ok(css("opacity") === "1" && n.playState === "idle", "cancel");
+  n = a.animate({ transform: ["none", "translateX(100px) scale(3)"], backgroundColor: ["red", "rgb(0, 0, 255)"] }, { duration: 100, easing: "linear" }); n.pause(); n.currentTime = 50;
+  ok(css("transform") === "matrix(2, 0, 0, 2, 50, 0)", css("transform")); ok(css("backgroundColor") === "rgb(128, 0, 128)", css("backgroundColor")); n.cancel();
+  n = a.animate({ width: "200px" }, 100); n.pause(); n.currentTime = 50; ok(a.offsetWidth === 150, "from its own " + a.offsetWidth); n.cancel();
+  n = a.animate({ width: ["0px", "100px"] }, { duration: 100, iterations: 3, direction: "alternate", delay: 100, fill: "forwards" }); n.pause(); n.currentTime = 220; ok(a.offsetWidth === 80, "alternate " + a.offsetWidth); n.finish(); ok(a.offsetWidth === 100, "finish " + a.offsetWidth); await n.finished; n.cancel();
+  const t0 = performance.now(); let end = 0; n = a.animate([{ left: "0px" }, { left: "9px" }], 60); n.onfinish = () => end = 1; await n.finished; await new Promise((r) => setTimeout(r, 20)); const dt = performance.now() - t0; ok(end && dt > 55 && dt < 400, "finished after " + dt); ok(a.getAnimations().length === 0, "gone");
+  n = a.animate({ opacity: [0, 1] }, 1000); n.reverse(); await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame); ok(+css("opacity") > .8, "reverse " + css("opacity")); let e; const f = n.finished.catch((x) => e = x); n.cancel(); await f; ok(e.name === "AbortError", "abort");
+  try { a.animate({}, { easing: "nope" }); ok(0, "easing"); } catch (x) { ok(x instanceof TypeError, "TypeError"); }
+  return bad.length ? "bad: " + bad.join("; ") : "ok";
+})();
+</script>

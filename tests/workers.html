@@ -1,0 +1,35 @@
+<!DOCTYPE html><title>Workers</title><canvas id=c width=40 height=20></canvas>
+<script>
+// `run()` checks workers, ports, clones and canvases drawn by a worker, and gives "ok" or what went wrong
+const from = (code, o) => new Worker(URL.createObjectURL(new Blob([code])), o);
+const next = (t) => new Promise((ok, no) => { t.addEventListener("message", (e) => ok(e), { once: true }); t.addEventListener("error", (e) => no(e.message || "error"), { once: true }); if (t.start) t.start(); });
+const same = (a, b, what) => { a = JSON.stringify(a); b = JSON.stringify(b); if (a !== b) throw new Error(what + ": " + a + " is not " + b); };
+async function run() {
+  // A worker has its own heap, and none of the page's things
+  const w = from(`postMessage([typeof document, typeof window, typeof HTMLElement, self === globalThis, self instanceof DedicatedWorkerGlobalScope, name, typeof importScripts]); onmessage = (e) => postMessage(e.data, e.data.move ? [e.data.move] : [])`, { name: "one" });
+  same((await next(w)).data, ["undefined", "undefined", "undefined", true, true, "one", "function"], "scope");
+  // Values that JSON does not know, and an object that names itself
+  const v = { d: new Date(5), m: new Map([[1, { a: undefined }]]), s: new Set(["x"]), r: /a+/gi, n: [NaN, -0, Infinity, 10n], f: new Float32Array([1.5, 2]), e: new RangeError("no"), holes: [1, , 3], text: "é😀\ud800" }; v.me = v;
+  w.postMessage(v); const b = (await next(w)).data;
+  same([b.me === b, +b.d, b.m.get(1), "a" in b.m.get(1), b.s.has("x"), String(b.r), String(b.n), Object.is(b.n[1], -0), [...b.f], b.e instanceof RangeError, b.e.message, 1 in b.holes, b.text === v.text], [true, 5, {}, true, true, "/a+/gi", "NaN,0,Infinity,10", true, [1.5, 2], true, "no", false, true], "clone");
+  // Bytes that move leave nothing behind
+  const move = new Uint8Array(1 << 20).fill(7).buffer; w.postMessage({ move }, [move]); same([move.byteLength, (await next(w)).data.move.byteLength], [0, 1 << 20], "transfer");
+  // A port into the worker, with messages sent before anyone listens
+  const p = from(`onmessage = (e) => { e.ports[0].onmessage = (m) => e.ports[0].postMessage(m.data * 2); }`), ch = new MessageChannel(); ch.port1.postMessage(21); p.postMessage(0, [ch.port2]); same((await next(ch.port1)).data, 42, "port");
+  // Two workers with a channel between them, which the page only hands over
+  const x = from(`onmessage = (e) => e.ports[0].postMessage("hello")`), y = from(`onmessage = (e) => { e.ports[0].onmessage = (m) => postMessage(m.data + " there"); }`), c2 = new MessageChannel(); x.postMessage(0, [c2.port1]); y.postMessage(0, [c2.port2]); same((await next(y)).data, "hello there", "worker to worker");
+  // Errors reach the page, and terminate stops a loop
+  same(await next(from(`throw new TypeError("oops")`)).catch((e) => e), "TypeError: oops", "error");
+  const loop = from(`postMessage(1); for (;;);`); await next(loop); loop.terminate();
+  // Modules, importScripts, and a worker inside a worker
+  same((await next(new Worker("data:text/javascript,import { a } from 'data:text/javascript,export const a = 6'; postMessage(a * 7)", { type: "module" }))).data, 42, "module");
+  const lib = URL.createObjectURL(new Blob(["var lib = 9"])); same((await next(from(`importScripts("${lib}"); const w = new Worker(URL.createObjectURL(new Blob(["postMessage(5)"]))); w.onmessage = (e) => postMessage(lib + e.data)`))).data, 14, "importScripts and a nested worker");
+  // BroadcastChannel
+  const bc = new BroadcastChannel("n"), bw = from(`const b = new BroadcastChannel("n"); b.onmessage = (e) => b.postMessage(e.data + 1); postMessage(0)`); await next(bw); bc.postMessage(1); same((await next(bc)).data, 2, "broadcast");
+  // A worker draws on a canvas of the page, and sends a picture
+  const off = c.transferControlToOffscreen(), dw = from(`onmessage = (e) => { const x = e.data.getContext("2d"); x.fillStyle = "#08f"; x.fillRect(0, 0, 40, 20); requestAnimationFrame(() => { const o = new OffscreenCanvas(3, 3); o.getContext("2d").fillRect(0, 0, 3, 3); const b = o.transferToImageBitmap(); postMessage(b, [b]); }); }`);
+  dw.postMessage(off, [off]); const bm = (await next(dw)).data, cx = new OffscreenCanvas(3, 3).getContext("2d"); cx.drawImage(bm, 0, 0); same([bm.width, [...cx.getImageData(1, 1, 1, 1).data]], [3, [0, 0, 0, 255]], "bitmap");
+  await new Promise((r) => setTimeout(r, 50));
+  for (const t of [w, p, x, y, bw, dw]) t.terminate(); bc.close(); return "ok";
+}
+</script>

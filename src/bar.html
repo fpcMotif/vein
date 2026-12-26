@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<style>
+  :root { color-scheme: light dark; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; font: 13px system-ui, sans-serif; background: #f3f4f7; color: #1c1d21; }
+  #tabs { display: flex; align-items: center; gap: 4px; padding: 7px 10px 0; }
+  .tab { display: flex; align-items: center; flex: 0 1 200px; min-width: 40px; height: 28px; box-sizing: border-box; padding: 0 5px 0 12px; border-radius: 8px; color: #6b6d76; }
+  .tab.on { background: #fff; color: #1c1d21; }
+  .tab span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .tab i { width: 7px; height: 7px; margin-right: 7px; border-radius: 4px; background: #3b7cff; }
+  b { width: 20px; height: 20px; flex: none; border-radius: 10px; font-weight: 400; font-size: 15px; line-height: 19px; text-align: center; color: #888; }
+  b:hover { background: rgba(0, 0, 0, .1); }
+  #bar { display: flex; align-items: center; gap: 4px; padding: 8px 10px; border-bottom: 1px solid rgba(0, 0, 0, .1); }
+  button { width: 30px; height: 30px; padding: 0; border: 0; border-radius: 15px; background: transparent; color: inherit; display: flex; align-items: center; justify-content: center; }
+  button:hover { background: rgba(0, 0, 0, .08); }
+  button.off { opacity: .3; }
+  svg { width: 16px; height: 16px; }
+  #address { flex: 1; min-width: 0; height: 30px; box-sizing: border-box; margin-left: 6px; padding: 0 14px; border: 1px solid rgba(0, 0, 0, .1); border-radius: 15px; background: rgba(255, 255, 255, .9); color: inherit; font: inherit; outline: none; }
+  #address:focus { border-color: #3b7cff; }
+  #view { display: block; flex: 1; width: 100%; min-height: 0; background: #fff; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #26272b; color: #eceef2; }
+    .tab { color: #a3a5ad; }
+    .tab.on { background: rgba(255, 255, 255, .12); color: #eceef2; }
+    b:hover { background: rgba(255, 255, 255, .16); }
+    #bar { border-color: rgba(255, 255, 255, .1); }
+    button:hover { background: rgba(255, 255, 255, .12); }
+    #address { background: rgba(255, 255, 255, .08); border-color: rgba(255, 255, 255, .12); }
+  }
+</style>
+<div id="tabs"></div>
+<div id="bar">
+  <button id="back" data-act="back" class="off" aria-label="Back"><svg viewBox="0 0 16 16"><path d="M10 3L5 8l5 5" fill="none" stroke="#888" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <button id="on" data-act="on" class="off" aria-label="Forward"><svg viewBox="0 0 16 16"><path d="M6 3l5 5-5 5" fill="none" stroke="#888" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <button id="again" data-act="again" aria-label="Reload"><svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.5M13 2.5v3h-3" fill="none" stroke="#888" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <input id="address" placeholder="Search or enter an address">
+</div>
+<img id="view" alt="">

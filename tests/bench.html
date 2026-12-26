@@ -1,0 +1,17 @@
+<!DOCTYPE html><title>b</title><body><table><tbody id=t></tbody></table><script>
+const W=['pretty','large','big','small','tall','short','long','handsome'],t=document.getElementById('t');let id=1,data=[];
+const tpl=document.createElement('tr');tpl.innerHTML='<td class="c1"></td><td class="c4"><a class="l"></a></td><td class="c1"><a><span class="g"></span></a></td><td class="c6"></td>';
+function row(){const r=tpl.cloneNode(true);r.firstChild.textContent=id;r.childNodes[1].firstChild.textContent=W[id*7%8]+' '+W[id*5%8]+' '+id;r._id=id++;r.addEventListener('click',()=>{});return r}
+const R={};function run(name,n,setup,f){const a=[];for(let i=0;i<n;i++){setup&&setup();const s=performance.now();f();a.push(performance.now()-s)}a.sort((x,y)=>x-y);R[name]=+a[n>>1].toFixed(2)}
+const make=n=>{const f=document.createDocumentFragment();for(let i=0;i<n;i++)f.appendChild(row());t.appendChild(f)};
+run('create 1k',15,()=>t.textContent='',()=>make(1000));
+run('create 10k',7,()=>t.textContent='',()=>make(10000));
+t.textContent='';make(1000);
+run('update every 10th',21,null,()=>{const r=t.children;for(let i=0;i<r.length;i+=10){const a=r[i].childNodes[1].firstChild.firstChild;a.data+=' !'}});
+run('swap rows',21,null,()=>{const r=t.childNodes,a=r[1],b=r[998],c=a.nextSibling;t.insertBefore(a,b);t.insertBefore(b,c)});
+run('set class 1k',21,null,()=>{for(let r=t.firstChild;r;r=r.nextSibling)r.className=r.className?'':'danger'});
+run('querySelectorAll',21,null,()=>{for(let i=0;i<20;i++)t.querySelectorAll('tr > td.c4 a.l').length});
+run('innerHTML 1k',11,null,()=>{const d=document.createElement('div');d.innerHTML='<p class="x"><b>hi</b> there</p>'.repeat(1000)});
+run('walk',21,null,()=>{let n=0;(function w(e){for(let k=e.firstChild;k;k=k.nextSibling){n++;w(k)}})(t);return n});
+run('events 10k',11,null,()=>{const e=t.firstChild.firstChild;for(let i=0;i<10000;i++)e.dispatchEvent(new Event('foo',{bubbles:true}))});
+document.title='done';const p=document.createElement('pre');p.id='out';p.textContent=JSON.stringify(R);document.body.innerHTML='';document.body.appendChild(p)</script>
