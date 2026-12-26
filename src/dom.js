@@ -718,11 +718,80 @@ const sharedProps = {
   get tabIndex() { const v = this.getAttribute("tabindex"); return v !== null ? parseInt(v) || 0 : /^(a|button|input|select|textarea)$/.test(this._t) ? 0 : -1; }, set tabIndex(v) { setAttr(this, "tabindex", String(v)); },
   focus() { focus(this); }, blur() { if (active === this) focus(null); },
 };
+// The text as a person sees it: without what is hidden, with line breaks where blocks and rows end
+const BREAKS = /^(block|flex|grid|table|table-caption|list-item|flow-root)( |$)/, NO_TEXT = /^(audio|canvas|iframe|img|input|meter|object|progress|textarea|video)$/;
+const UNSEEN = /^(clipPath|defs|desc|linearGradient|marker|mask|metadata|pattern|radialGradient|stop|symbol)$/;
+const seenText = (top) => {
+  if (!top._c) return top.textContent;
+  flush();
+  const css = (e, k) => e._n ? N.computed(e._n, k) : "";
+  for (let e = top; e && e._k === 1; e = e._p) { const d = css(e, "display"); if (d === "none" || !d) return top.textContent; }
+  // `need` line breaks and a space wait for more text, because nothing follows the last line
+  let out = "", need = 0, space = false, fresh = true;
+  const put = (t) => { if (need && out) out += "\n".repeat(need); else if (space && !fresh) out += " "; out += t; need = 0; space = fresh = false; };
+  const lineEnd = (n) => { need = Math.max(need, n); space = false; fresh = true; };
+  const text = (v, ws, change) => {
+    if (!v) return;
+    if (change === "uppercase") v = v.toUpperCase(); else if (change === "lowercase") v = v.toLowerCase();
+    else if (change === "capitalize") v = v.replace(/(^|[^\p{L}\p{N}\p{M}'\u2019])(\p{L})/gu, (_, x, y) => x + y.toUpperCase());
+    if (/^(pre|pre-wrap|break-spaces)$/.test(ws)) { put(v); return; }
+    const all = ws === "pre-line" ? v.split("\n") : [v];
+    for (let i = 0; i < all.length; i++) {
+      if (i) { space = false; put("\n"); fresh = true; }
+      const t = all[i].replace(/[ \t\n\f\r]+/g, " "); if (!t) continue;
+      const mid = t.replace(/^ | $/g, "");
+      if (t[0] === " ") space = true;
+      if (mid) { put(mid); if (t[t.length - 1] === " ") space = true; }
+    }
+  };
+  const inside = (e) => {
+    let own = null;
+    for (let k = e._f; k; k = k._r) {
+      if (k._k === 1) walk(k);
+      else if (k._k === 3 || k._k === 4) { own || (own = [css(e, "visibility"), css(e, "white-space"), css(e, "text-transform")]); if (own[0] === "visible") text(k.data, own[1], own[2]); }
+    }
+  };
+  const last = (e, d) => { for (let k = e.nextElementSibling; k; k = k.nextElementSibling) if (css(k, "display") === d) return false; return true; };
+  const walk = (e) => {
+    const t = e._t, option = t === "option" || t === "optgroup", d = css(e, "display");
+    if (d === "none" && !option || !d && !option || UNSEEN.test(t) || RAW.has(t) && t !== "style" && t !== "script") return;
+    if (NO_TEXT.test(t)) { if (BREAKS.test(d)) lineEnd(1); else put(""); return; }
+    if (t === "br") { space = false; if (css(e, "visibility") === "visible") { put("\n"); fresh = true; } return; }
+    if (t === "select" || option) { lineEnd(1); if (t === "option") text(e.textContent, "", ""); else for (const k of e.children) if (/^opt/.test(k._t)) walk(k); lineEnd(1); return; }
+    const n = t === "p" ? 2 : BREAKS.test(d) ? 1 : 0;
+    if (n) lineEnd(n);
+    // An inline block has lines of its own
+    const box = d.startsWith("inline-");
+    if (box) { put(""); fresh = true; }
+    if (t === "details" && !e.hasAttribute("open")) { for (const k of e.children) if (k._t === "summary") { walk(k); break; } } else inside(e);
+    if (box) space = fresh = false;
+    if (d === "table-cell" && !last(e, d)) { space = false; put("\t"); fresh = true; }
+    if (d === "table-row" && !(last(e, d) && lastGroup(e))) { space = false; put("\n"); fresh = true; }
+    if (n) lineEnd(n);
+  };
+  const lastGroup = (row) => { const g = row._p; if (!g || !/-group$/.test(css(g, "display"))) return true; for (let k = g.nextElementSibling; k; k = k.nextElementSibling) if (/-group$/.test(css(k, "display")) && k.firstElementChild) return false; return true; };
+  if (NO_TEXT.test(top._t) || top._t === "br") return "";
+  if (top._t === "select" || top._t === "optgroup") walk(top); else inside(top);
+  return out;
+};
+const lines = (v) => {
+  const f = document.createDocumentFragment();
+  (v === null ? "" : String(v)).split(/\r\n|\r|\n/).forEach((t, i) => { if (i) f.append(document.createElement("br")); if (t) f.append(t); });
+  return f;
+};
 class HTMLElement extends Element {
   get offsetWidth() { measure(this, 0); return Math.round(box[2]); } get offsetHeight() { measure(this, 0); return Math.round(box[3]); }
   get offsetLeft() { measure(this, 2); return Math.round(box[12]); } get offsetTop() { measure(this, 2); return Math.round(box[13]); }
   get offsetParent() { if (!measure(this, 0) || this._t === "body") return null; for (let p = this._p; p && p._k === 1; p = p._p) if (p._t === "body" || G.getComputedStyle(p).position !== "static") return p; return null; }
-  get innerText() { return this.textContent; } set innerText(v) { this.textContent = v; } get outerText() { return this.textContent; }
+  get innerText() { return seenText(this); } set innerText(v) { this.replaceChildren(lines(v)); }
+  get outerText() { return seenText(this); }
+  set outerText(v) {
+    const p = this._p; if (!p) throw new DOMException("The element has no parent", "NoModificationAllowedError");
+    const f = lines(v); if (!f.firstChild) f.append("");
+    const before = this.previousSibling, after = this.nextSibling; p.replaceChild(f, this);
+    const join = (k) => { const r = k && k.nextSibling; if (r && k._k === 3 && r._k === 3) { k.data += r.data; r.remove(); } };
+    if (after) join(after.previousSibling); join(before);
+  }
   get hidden() { return this.hasAttribute("hidden"); } set hidden(v) { this.toggleAttribute("hidden", !!v); }
   get isContentEditable() { const c = this.closest("[contenteditable]"); return !!c && c.getAttribute("contenteditable") !== "false"; }
   get contentEditable() { return this.getAttribute("contenteditable") || "inherit"; } set contentEditable(v) { setAttr(this, "contenteditable", String(v)); }
