@@ -2,7 +2,8 @@
 # Builds Vein on this Mac and puts Vein.app in ~/Applications and `vein` in ~/.cargo/bin.
 set -e
 cd "$(dirname "$0")"
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+# mbx (mr-boxington) keeps compiled crates for the next build. Its cargo has to come before the real one
+export PATH="$HOME/Library/Application Support/mbx/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 xcode-select -p >/dev/null 2>&1 || { echo "Vein needs Apple's command line tools. Run: xcode-select --install"; exit 1; }
 command -v cargo >/dev/null || { echo "Vein needs Rust. Get it from https://rustup.rs"; exit 1; }
 cargo build --profile ship
