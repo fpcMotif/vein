@@ -18,7 +18,23 @@
   #address { flex: 1; min-width: 0; height: 30px; box-sizing: border-box; margin-left: 6px; padding: 0 14px; border: 1px solid rgba(0, 0, 0, .1); border-radius: 15px; background: rgba(255, 255, 255, .9); color: inherit; font: inherit; outline: none; }
   #address:focus { border-color: #3b7cff; }
   #view { display: block; flex: 1; width: 100%; min-height: 0; background: #fff; }
+  #tools { display: flex; flex-direction: column; flex: none; height: 280px; border-bottom: 1px solid rgba(0, 0, 0, .1); background: #fff; }
+  #tools.shut { display: none; }
+  #head { display: flex; align-items: center; gap: 4px; padding: 4px 10px; }
+  #head span { flex: 1; color: #6b6d76; }
+  button.word { width: auto; height: 24px; padding: 0 10px; font: inherit; }
+  #code { flex: none; height: 28px; margin: 0 10px 6px; padding: 0 10px; box-sizing: border-box; border: 1px solid rgba(0, 0, 0, .1); border-radius: 6px; background: transparent; color: inherit; font: 12px ui-monospace, Menlo, monospace; outline: none; }
+  #log { flex: 1; min-height: 0; overflow-y: auto; font: 12px ui-monospace, Menlo, monospace; }
+  #log div { padding: 4px 12px; border-top: 1px solid rgba(0, 0, 0, .06); white-space: pre-wrap; overflow-wrap: anywhere; }
+  #log .l1 { background: rgba(230, 170, 0, .12); }
+  #log .l2 { background: rgba(220, 40, 40, .1); color: #c22f2f; }
+  #log .l3 { color: #2f62d9; }
   @media (prefers-color-scheme: dark) {
+    #tools { background: #1d1e21; border-color: rgba(255, 255, 255, .1); }
+    #code { border-color: rgba(255, 255, 255, .15); }
+    #log div { border-color: rgba(255, 255, 255, .07); }
+    #log .l2 { color: #ff8a8a; }
+    #log .l3 { color: #8fb0ff; }
     body { background: #26272b; color: #eceef2; }
     .tab { color: #a3a5ad; }
     .tab.on { background: rgba(255, 255, 255, .12); color: #eceef2; }
@@ -34,5 +50,10 @@
   <button id="on" data-act="on" class="off" aria-label="Forward"><svg viewBox="0 0 16 16"><path d="M6 3l5 5-5 5" fill="none" stroke="#888" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
   <button id="again" data-act="again" aria-label="Reload"><svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.5M13 2.5v3h-3" fill="none" stroke="#888" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
   <input id="address" placeholder="Search or enter an address">
+</div>
+<div id="tools" class="shut">
+  <div id="head"><span id="count">Console</span><button class="word" data-act="copy">Copy</button><button class="word" data-act="clear">Clear</button><button class="word" data-act="tools">Close</button></div>
+  <input id="code" placeholder="Run JavaScript in this page">
+  <div id="log"></div>
 </div>
 <img id="view" alt="">

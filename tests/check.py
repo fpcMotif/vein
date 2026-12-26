@@ -1,7 +1,7 @@
 """Finds out how Vein does on this computer and with real sites. Everything it learns goes into the folder `logs`.
 
 It opens the sites with an empty profile, so it uses no cookies and no sign-in, and it reads nothing outside the project."""
-import ctypes, os, re, shutil, subprocess, sys, tempfile, time, urllib.parse
+import ctypes, os, re, shutil, signal, subprocess, sys, tempfile, time, urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOGS = os.path.join(ROOT, "logs")
@@ -20,10 +20,19 @@ def say(*a):
 def run(cmd, limit=60, **k):
     """The exit code, the output and the errors. A program that takes too long is stopped."""
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=limit, **k)
-        return p.returncode, p.stdout.decode("utf8", "replace"), p.stderr.decode("utf8", "replace")
-    except subprocess.TimeoutExpired as e:
-        return "too slow", (e.stdout or b"").decode("utf8", "replace"), (e.stderr or b"").decode("utf8", "replace")
+        # In a group of its own, because a page that hangs would keep the pipes open after Vein has ended
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **k)
+        try:
+            out, err = p.communicate(timeout=limit)
+            code = p.returncode
+        except subprocess.TimeoutExpired:
+            code = "too slow"
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                p.kill()
+            out, err = p.communicate()
+        return code, out.decode("utf8", "replace"), err.decode("utf8", "replace")
     except OSError as e:
         return str(e), "", ""
 
@@ -75,7 +84,8 @@ def sandbox():
 def speed():
     say("\n== Speed of JavaScript, in ms")
     code = "(() => { const t = Date.now(); let s = 0; for (let i = 0; i < 3e8; i++) s = (s + i * 7) % 1000003; return Date.now() - t + ' ' + s; })()"
-    say("vein:", run([VEIN, "eval", "data:text/html,<p>", code])[1].strip())
+    code_, out, errors = run([VEIN, "eval", "data:text/html,<p>", code], 30)
+    say("vein:", out.strip() or f"{code_} {errors[-600:]}")
     for other in ("bun", "node"):
         if shutil.which(other):
             say(other + ":", run([other, "-e", f"console.log({code})"])[1].strip())
@@ -114,10 +124,10 @@ if MAC:
     say("macOS", run(["sw_vers", "-productVersion"])[1].strip(), run(["sysctl", "-n", "machdep.cpu.brand_string"])[1].strip())
 memory()
 sandbox()
+for name, url in SITES.items():
+    site(name, url)
 speed()
 say("\n== Vein's own checks")
 code, out, errors = run([os.path.join(ROOT, "tests", "run.sh"), VEIN], 120)
 say(out + errors[-1500:])
-for name, url in SITES.items():
-    site(name, url)
 say("\nDone.")

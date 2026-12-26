@@ -59,6 +59,7 @@ impl Link {
                 match m {
                     ToPage::Asset { id, url, ok } => {
                         let Some((link, done)) = wire.waiting.lock().unwrap().remove(&id) else { continue };
+                        if !ok { link.log(2, &format!("Not loaded: {url} ({})", String::from_utf8_lossy(&body))); }
                         // Unpacking an image takes a while, so others need not wait for it
                         rayon::spawn(move || {
                             if ok { done.bytes(url, body) } else { done.error(url, String::from_utf8_lossy(&body).into_owned()) }
@@ -104,6 +105,10 @@ impl Link {
     }
     pub fn tell(&self, m: ToBrowser) {
         self.send(m, &[]);
+    }
+    /// Puts a line into the console of the window.
+    pub fn log(&self, level: u8, text: &str) {
+        if !crate::page::ALONE.load(Ordering::Acquire) { self.tell(ToBrowser::Log(level, text.chars().take(4000).collect())); }
     }
     pub fn send(&self, m: ToBrowser, body: &[u8]) {
         match &m {

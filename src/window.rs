@@ -8,8 +8,9 @@ use blitz_shell::{BlitzApplication, BlitzShellProxy, WindowConfig, create_defaul
 use blitz_traits::events::{BlitzImeEvent, BlitzPointerEvent, BlitzWheelDelta, DomEvent, DomEventData, EventState, UiEvent, UiEventData};
 use blitz_traits::shell::ColorScheme;
 use blitz_traits::time::Timestamp;
-use keyboard_types::{Key, Modifiers, NamedKey};
+use keyboard_types::{Code, Key, Modifiers, NamedKey};
 use reqwest::Url;
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
@@ -21,6 +22,9 @@ const BAR: &str = include_str!("bar.html");
 const IDLE: Duration = Duration::from_secs(20);
 /// A tab nobody looked at for this long goes to sleep
 const NAP: Duration = Duration::from_secs(300);
+/// How many lines the console of a tab keeps
+const LINES: usize = 500;
+const KINDS: [&str; 4] = ["log", "warning", "error", "answer"];
 type Wake = Arc<Mutex<Option<Waker>>>;
 
 struct Entry {
@@ -48,6 +52,9 @@ struct Tab {
     asleep: bool,
     /// How far down it was scrolled
     place: f64,
+    /// The last lines of its console, and how many there were
+    log: VecDeque<(u8, String)>,
+    lines: usize,
 }
 
 struct Browser {
@@ -71,6 +78,10 @@ struct Browser {
     args: Vec<String>,
     /// When somebody last did something
     last: Instant,
+    /// The console: whether it is open, and whether it has new lines to show
+    tools: bool,
+    news: bool,
+    code: NodeId,
 }
 
 enum Act {
@@ -81,10 +92,15 @@ enum Act {
     New,
     Pick(usize),
     Close(usize),
+    Tools,
+    Copy,
+    Clear,
+    Run(String),
 }
 struct Bar<'a> {
     acts: &'a mut Vec<Act>,
     address: NodeId,
+    code: NodeId,
 }
 impl EventHandler for Bar<'_> {
     fn handle_event(&mut self, chain: &[NodeId], e: &mut DomEvent, doc: &mut dyn Document, state: &mut EventState) {
@@ -95,12 +111,13 @@ impl EventHandler for Bar<'_> {
                 let Some(act) = act else { return };
                 let (what, i) = act.split_once(' ').unwrap_or((&act, "0"));
                 let i = i.parse().unwrap_or(0);
-                self.acts.push(match what { "back" => Act::Back, "on" => Act::Forward, "again" => Act::Reload, "new" => Act::New, "pick" => Act::Pick(i), "close" => Act::Close(i), _ => return });
+                self.acts.push(match what { "back" => Act::Back, "on" => Act::Forward, "again" => Act::Reload, "new" => Act::New, "pick" => Act::Pick(i), "close" => Act::Close(i), "tools" => Act::Tools, "copy" => Act::Copy, "clear" => Act::Clear, _ => return });
             }
-            DomEventData::KeyDown(k) if e.target == self.address && k.key == Key::Named(NamedKey::Enter) => {
+            DomEventData::KeyDown(k) if (e.target == self.address || e.target == self.code) && k.key == Key::Named(NamedKey::Enter) => {
                 let d = doc.inner();
-                if let Some(t) = d.get_node(self.address).and_then(|n| n.element_data()).and_then(|e| e.text_input_data()) {
-                    self.acts.push(Act::Open(t.editor.raw_text().to_string()));
+                if let Some(t) = d.get_node(e.target).and_then(|n| n.element_data()).and_then(|e| e.text_input_data()) {
+                    let s = t.editor.raw_text().to_string();
+                    self.acts.push(if e.target == self.address { Act::Open(s) } else { Act::Run(s) });
                 }
                 state.prevent_default();
             }
@@ -163,7 +180,7 @@ impl Browser {
         self.go(i, to, form, from);
     }
     fn open_tab(&mut self, to: Option<Url>, from: Option<Url>) {
-        self.tabs.push(Tab { child: None, page: 0, coming: None, past: vec![], at: 0, title: String::new(), session: Default::default(), picture: None, fresh: false, seen: Instant::now(), used: false, asleep: false, place: 0.0 });
+        self.tabs.push(Tab { child: None, page: 0, coming: None, past: vec![], at: 0, title: String::new(), session: Default::default(), picture: None, fresh: false, seen: Instant::now(), used: false, asleep: false, place: 0.0, log: VecDeque::new(), lines: 0 });
         self.pick(self.tabs.len() - 1);
         match to {
             Some(u) => self.visit(self.current, u, None, from),
@@ -192,6 +209,8 @@ impl Browser {
         self.inside = self.tab().child.is_some() || self.tab().coming.is_some();
         if self.inside { self.bar.clear_focus(); }
         self.put_picture();
+        self.news = true;
+        self.show_log();
         self.show();
     }
     fn close(&mut self, i: usize) {
@@ -238,7 +257,55 @@ impl Browser {
             Act::New => self.open_tab(None, None),
             Act::Pick(n) => if n < self.tabs.len() { self.pick(n) },
             Act::Close(n) => self.close(n),
+            Act::Tools => {
+                (self.tools, self.news) = (!self.tools, true);
+                let n = self.bar.query_selector("#tools").ok().flatten().expect("the toolbar has it");
+                self.bar.mutate().set_attribute(n, QualName::new(None, ns!(), local_name!("class")), if self.tools { "" } else { "shut" });
+                self.inside = !self.tools && self.tab().child.is_some();
+                if self.tools { self.bar.set_focus_to(self.code); } else { self.bar.clear_focus(); }
+                self.show_log();
+            }
+            Act::Copy => {
+                let t = self.tab();
+                let mut s = format!("Vein {} on {}, {}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, t.past.get(t.at).map_or("", |e| e.url.as_str()));
+                for (l, x) in &t.log { s += &format!("[{}] {x}\n", KINDS[*l as usize]); }
+                let _ = self.bar.shell_provider.set_clipboard_text(s);
+            }
+            Act::Clear => {
+                let t = self.tab();
+                t.log.clear();
+                t.lines = 0;
+                self.news = true;
+                self.show_log();
+            }
+            Act::Run(s) => {
+                if s.trim().is_empty() { return }
+                self.bar.with_text_input(self.code, |mut d| { d.select_all(); d.delete_selection(); });
+                self.log(i, 0, format!("> {s}"));
+                if let Some(c) = &self.tab().child { c.tell(ToPage::Run(s)); }
+                self.show_log();
+            }
         }
+    }
+    fn log(&mut self, i: usize, level: u8, text: String) {
+        let t = &mut self.tabs[i];
+        if t.log.len() == LINES { t.log.pop_front(); }
+        t.log.push_back((level.min(3), text));
+        t.lines += 1;
+        self.news |= i == self.current;
+    }
+    /// Shows new lines in the console, the newest first.
+    fn show_log(&mut self) {
+        if !self.tools || !std::mem::take(&mut self.news) { return }
+        let t = &self.tabs[self.current];
+        let html: String = t.log.iter().rev().take(100).map(|(l, s)| format!(r#"<div class="l{l}">{}</div>"#, safe(s))).collect();
+        let bad = t.log.iter().filter(|x| x.0 == 2).count();
+        let head = format!("Console: {} lines, {bad} errors, the newest first", t.lines);
+        for (id, html) in [("#log", html), ("#count", head)] {
+            let n = self.bar.query_selector(id).ok().flatten().expect("the toolbar has it");
+            self.bar.mutate().set_inner_html(n, &html);
+        }
+        self.bar.shell_provider.request_redraw();
     }
 
     /// Brings the toolbar in line with the current tab.
@@ -296,6 +363,7 @@ impl Browser {
                 self.said(i, s);
             }
         }
+        self.show_log();
         any
     }
     fn arrive(&mut self, i: usize, r: Result<Loaded, String>) {
@@ -314,6 +382,10 @@ impl Browser {
         child.open(loaded);
         if t.place > 0.0 { child.tell(ToPage::Place(t.place)); }
         (t.child, t.page, t.title) = (Some(child), page, String::new());
+        t.log.clear();
+        t.lines = 0;
+        self.news = true;
+        let t = &mut self.tabs[i];
         let session = t.session.clone();
         if i == self.current {
             if self.bar.get_focussed_node_id() != Some(self.address) { self.inside = true; }
@@ -354,6 +426,7 @@ impl Browser {
                 // Only the page is gone, the browser goes on
                 (t.child, t.picture, t.title) = (None, None, "This page stopped".into());
                 eprintln!("vein: the process of {url} ended");
+                self.log(i, 2, "The page's process ended".into());
                 if front { self.put_picture(); }
                 return self.show();
             }
@@ -363,6 +436,7 @@ impl Browser {
                 (t.picture, t.fresh) = (Some((half, width, height)), true);
                 if front { self.put_picture(); }
             }
+            ToBrowser::Log(l, s) => self.log(i, l, s),
             ToBrowser::Place(y) => t.place = y,
             ToBrowser::Title(s) => {
                 t.title = s.chars().take(200).collect();
@@ -467,6 +541,12 @@ impl Browser {
             self.pick((self.current + d) % n);
             return true;
         }
+        // Option changes the letter on a Mac, so this looks at the key itself
+        let deep = if cfg!(target_os = "macos") { Modifiers::META | Modifiers::ALT } else { Modifiers::CONTROL | Modifiers::SHIFT };
+        if k.key == Key::Named(NamedKey::F12) || k.modifiers.contains(deep) && matches!(k.code, Code::KeyI | Code::KeyJ) {
+            self.act(Act::Tools);
+            return true;
+        }
         let Key::Character(c) = &k.key else { return false };
         if !k.modifiers.contains(MAIN) { return false }
         let a = match c.as_str() {
@@ -498,8 +578,8 @@ impl Document for Browser {
         if self.shortcut(&e.data) || self.to_page(&e.data) {
             return;
         }
-        let (mut acts, address) = (vec![], self.address);
-        EventDriver::new(self, Bar { acts: &mut acts, address }).handle_ui_event(e);
+        let (mut acts, address, code) = (vec![], self.address, self.code);
+        EventDriver::new(self, Bar { acts: &mut acts, address, code }).handle_ui_event(e);
         for a in acts {
             self.act(a);
         }
@@ -514,8 +594,8 @@ impl Document for Browser {
         self.save_memory();
         let changed = self.listen();
         if self.bar.has_pending_events() {
-            let (mut acts, address) = (vec![], self.address);
-            EventDriver::new(self, Bar { acts: &mut acts, address }).flush_pending_events();
+            let (mut acts, address, code) = (vec![], self.address, self.code);
+            EventDriver::new(self, Bar { acts: &mut acts, address, code }).flush_pending_events();
             for a in acts {
                 self.act(a);
             }
@@ -555,10 +635,10 @@ pub fn open(first: Option<Url>, size: View, broker: Arc<Broker>) {
     let mut app = BlitzApplication::new(proxy, queue);
     let bar: BaseDocument = HtmlDocument::from_html(BAR, DocumentConfig { font_ctx: Some(FontContext::default()), html_parser_provider: Some(Arc::new(HtmlProvider)), ..Default::default() }).into();
     let find = |id: &str| bar.query_selector(id).ok().flatten().expect("the toolbar has it");
-    let (view, address) = (find("#view"), find("#address"));
+    let (view, address, code) = (find("#view"), find("#address"), find("#code"));
     let args = std::env::args().skip(1).filter(|a| a == "--quiet").collect();
     let below = Arc::new(Mutex::new(Below::default()));
-    let mut b = Browser { bar, view, address, below: below.clone(), tabs: vec![], current: 0, next: 0, spare: None, broker, waker: Default::default(), size, inside: false, held: false, hover: false, args, last: Instant::now() };
+    let mut b = Browser { bar, view, address, below: below.clone(), tabs: vec![], current: 0, next: 0, spare: None, broker, waker: Default::default(), size, inside: false, held: false, hover: false, args, last: Instant::now(), tools: false, news: false, code };
     let waker = b.waker.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(IDLE / 3 + Duration::from_millis(100));

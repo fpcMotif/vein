@@ -28,6 +28,8 @@ pub enum ToPage {
     Shown,
     /// Back or forward by this many steps, inside this page
     Travel(i32),
+    /// JavaScript that somebody typed into the console
+    Run(String),
     /// The page is in front, or not
     Front(bool),
     /// Scroll down to here once the page is long enough
@@ -67,6 +69,8 @@ pub enum ToBrowser {
     ImeAt(f32, f32, f32, f32),
     Copy(String),
     Close,
+    /// A line for the console: 0 is a message, 1 a warning, 2 an error, 3 the answer to `Run`
+    Log(u8, String),
     /// A message for the other pages of this site, on the channel with this name
     Shout(String),
     /// Sound for two ears from the player with this number, and how many samples there are in a second. The bytes are the samples
