@@ -87,6 +87,7 @@ fn window(mut page: Box<Page>, link: &Link, shared: &Shared) -> Result<(), Strin
                     if matches!(i, Input::Wheel { .. } | Input::Key { down: true, .. } | Input::Pointer { what: Pointer::Down, .. }) { place = None; }
                     page.handle_ui_event(event(i, &page));
                 }
+                ToPage::Run(code) => page.run_line(&code),
                 ToPage::Place(y) => place = Some(y),
                 ToPage::Shown => free = true,
                 ToPage::Front(on) => {

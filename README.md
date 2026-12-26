@@ -18,7 +18,7 @@ vein run FILE [ARGS]   run a Node program
 On a Mac, open `Install Vein.command`. On Linux, install `libjavascriptcoregtk-6.0-dev` and run `cargo build --profile ship`.
 `tests/run.sh` checks the engine.
 
-In the window: ⌘T new tab, ⌘W close tab, ⌘L address, ⌘R reload, ⌘[ back, ⌘] forward.
+In the window: ⌘T new tab, ⌘W close tab, ⌘L address, ⌘R reload, ⌘[ back, ⌘] forward, ⌥⌘I or F12 console.
 
 ## How it is built
 

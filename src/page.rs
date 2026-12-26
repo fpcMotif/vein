@@ -318,7 +318,9 @@ impl Page {
     fn take(&mut self, m: ToPage, body: Bytes) {
         let some = |js: Js, s: &Option<String>| s.as_ref().map_or(js.null(), |s| js.str(s));
         match (m, self.js) {
-            (ToPage::Reply { id, status, url, headers }, Some(s)) => { let js = s.js; s.hook("reply", &[js.num(id as f64), js.num(status as f64), js.str(&url), js.str(&headers), js.bytes(&body)]); }
+            (ToPage::Reply { id, status, url, headers }, Some(s)) => {
+                if !(1..400).contains(&status) { self.net.log(2, &format!("Request failed: {url} ({})", if status > 0 { format!("status {status}") } else { headers.clone() })); }
+                let js = s.js; s.hook("reply", &[js.num(id as f64), js.num(status as f64), js.str(&url), js.str(&headers), js.bytes(&body)]); }
             (ToPage::Stored { key, new, url }, Some(s)) => { s.hook("stored", &[some(s.js, &key), some(s.js, &new), s.js.str(&url)]); }
             (ToPage::Socket(id, what), Some(s)) => {
                 let js = s.js;
@@ -535,6 +537,14 @@ impl Page {
         let s = self.start_scripts();
         s.js.to_string(s.hook("html", &[]))
     }
+    /// Runs a line from the console, and shows what it gives.
+    pub fn run_line(&mut self, code: &str) {
+        PAGE.set(self);
+        let s = self.start_scripts();
+        let (level, v) = match s.js.eval(code, "console") { Ok(v) => (3, v), Err(e) => (2, e) };
+        let text = s.js.to_string(s.hook("show", &[v]));
+        self.net.log(level, &text);
+    }
     pub fn scroll_to(&mut self, y: f64) {
         let x = self.doc.viewport_scroll().x;
         self.doc.set_viewport_scroll(blitz_dom::Point { x, y });
@@ -730,7 +740,9 @@ impl Script {
         let js = self.js;
         js.call(js.get(self.hooks, name), args).unwrap_or_else(|e| {
             if page().ended() { return js.undefined() }
-            eprintln!("vein: {name}: {} {}", js.to_string(e), js.to_string(js.get(e as Obj, "stack")));
+            let text = format!("vein: {name}: {} {}", js.to_string(e), js.to_string(js.get(e as Obj, "stack")));
+            eprintln!("{text}");
+            page().net.log(2, &text);
             js.undefined()
         })
     }
@@ -777,7 +789,12 @@ fn mail(js: Js, text: Val, parts: Val) -> Mail {
     Mail { text: js.with_utf16(text, |t| t.to_vec()), parts }
 }
 native! {
-    "log" => |js, a, _e| { let p = page(); if !p.quiet || js.to_num(a[0]) == 2.0 { eprintln!("{}", js.to_string(a[1])); } js.undefined() };
+    "log" => |js, a, _e| {
+        let (p, level, text) = (page(), js.to_num(a[0]) as u8, js.to_string(a[1]));
+        if !p.quiet || level == 2 { eprintln!("{text}"); }
+        p.net.log(level, &text);
+        js.undefined()
+    };
     "now" => |js, _a, _e| js.num(START.elapsed().as_secs_f64() * 1000.0);
     "sync" => |js, a, _e| {
         let ops: &mut [i32] = unsafe { js.view(a[0]) };
