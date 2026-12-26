@@ -1,0 +1,6 @@
+Package {
+    name: "veinkit"
+    version: "0.1.0"
+    entry: "veinkit"
+    ffi: Ffi { symbols: ["vk_*"] }
+}

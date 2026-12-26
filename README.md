@@ -26,6 +26,7 @@ In the window: ⌘T new tab, ⌘W close tab, ⌘L address, ⌘R reload, ⌘[ bac
 - The page process is locked down before any page code runs (`src/sandbox.rs`): Landlock and seccomp on Linux, a sandbox profile on macOS. If that fails, no page opens.
 - Workers are threads with a JavaScript heap of their own (`src/worker.rs`). Video and audio are decoded in the page process (`src/media.rs`), and only sound samples go to the browser process.
 - When nobody does anything for 20 seconds, the process that waits for the next page ends. A tab that was hidden for 5 minutes goes to sleep: its process ends, and the page is loaded again at the same place when you open it. Tabs you typed in, tabs with sound and tabs with an open WebSocket stay awake.
+- `blood/` is written in [Blood](https://github.com/anomalyco/blood): the loops that touch every pixel of the window, of videos and of canvases. `build.rs` builds it with the `blood` command, so that has to be installed.
 - `vendor/` holds seven libraries with changes that are marked "for Vein", and a header that the published `rav1d` lacks.
 
 ## Checks

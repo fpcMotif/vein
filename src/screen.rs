@@ -92,9 +92,7 @@ impl WindowRenderer for Screen {
                     _ => &[],
                 }
             };
-            for (d, s) in row.iter_mut().zip(from.as_chunks::<4>().0) {
-                *d = u32::from_be_bytes([0, s[0], s[1], s[2]]);
-            }
+            crate::veinkit::screen_row(from, row);
             row[from.len() / 4..].fill(0x00FF_FFFF);
         });
         drop(below);

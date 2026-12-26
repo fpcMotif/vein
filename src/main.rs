@@ -11,6 +11,7 @@ mod page;
 mod sandbox;
 mod screen;
 mod speaker;
+mod veinkit;
 mod window;
 mod wire;
 mod worker;

@@ -1001,11 +1001,7 @@ pub fn write(px: &mut Pixmap, data: &[u8], wide: usize, [sx, sy, w, h, x, y]: [i
         let from = (((sy + row - y) * wide as i64 + sx + l - x) * 4) as usize;
         let n = ((r - l) * 4) as usize;
         let at = ((row * pw + l) * 4) as usize;
-        for (t, f) in out[at..at + n].as_chunks_mut::<4>().0.iter_mut().zip(data[from..from + n].as_chunks::<4>().0) {
-            let a = f[3] as u32;
-            let m = |v: u8| ((v as u32 * a + 127) / 255) as u8;
-            *t = if a == 255 { *f } else { [m(f[0]), m(f[1]), m(f[2]), f[3]] };
-        }
+        crate::veinkit::premultiply_row(&data[from..from + n], &mut out[at..at + n]);
     }
 }
 

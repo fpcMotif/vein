@@ -669,38 +669,33 @@ mod av1 {
 pub fn paint(p: &Planes, turn: u8) -> Option<Pixmap> {
     let (w, h) = p.size;
     if w == 0 || h == 0 || w > 16384 || h > 16384 { return None; }
-    let mut out = vec![255u8; w * h * 4];
-    let wide = p.depth > 8;
-    let row = |k: usize, y: usize, n: usize, to: &mut [u8]| {
+    // The colours go straight into the picture. A video has no transparency, so nothing is left to do after that
+    let mut picture = Pixmap::new(w as u16, h as u16);
+    // A row of samples. Those of 10 and 12 bits lose their lowest ones in `room`
+    fn row<'a>(p: &Planes<'a>, k: usize, y: usize, n: usize, room: &'a mut [u8]) -> &'a [u8] {
         let at = p.stride[k] * y;
-        if wide {
-            let Some(r) = p.data[k].get(at..at + n * 2) else { return };
-            for (o, b) in to.iter_mut().zip(r.chunks_exact(2)) { *o = (u16::from_le_bytes([b[0], b[1]]) >> (p.depth - 8)) as u8; }
-        } else if let Some(r) = p.data[k].get(at..at + n) { to[..n].copy_from_slice(r); }
-    };
+        if p.depth <= 8 { if let Some(r) = p.data[k].get(at..at + n) { return r; } }
+        else if let Some(r) = p.data[k].get(at..at + n * 2) {
+            for (o, b) in room.iter_mut().zip(r.chunks_exact(2)) { *o = (u16::from_le_bytes([b[0], b[1]]) >> (p.depth - 8)) as u8; }
+            return &room[..n];
+        }
+        room.fill(if k == 0 { 16 } else { 128 });
+        &room[..n]
+    }
     // How colours are written differs between small and large pictures
-    let [rv, gu, gv, bu] = if h >= 720 || w >= 1280 { [1836, 218, 546, 2163] } else { [1634, 401, 832, 2066] };
+    let k = if h >= 720 || w >= 1280 { [1836, 218, 546, 2163] } else { [1634, 401, 832, 2066] };
     use rayon::prelude::*;
-    out.par_chunks_mut(w * 4 * 16).enumerate().for_each(|(i, block)| {
+    picture.data_as_u8_slice_mut().par_chunks_mut(w * 4 * 16).enumerate().for_each(|(i, block)| {
         let half = (w + p.sub.0) >> p.sub.0;
-        let (mut y, mut c, mut u, mut v) = (vec![0u8; w], vec![128u8; half], vec![128u8; w + 1], vec![128u8; w + 1]);
+        let (mut y, mut u, mut v) = (vec![0u8; w], vec![0u8; half], vec![0u8; half]);
         for (j, line) in block.chunks_exact_mut(w * 4).enumerate() {
             let at = i * 16 + j;
-            row(0, at, w, &mut y);
-            for (k, full) in [(1, &mut u), (2, &mut v)] {
-                c.fill(128);
-                row(k, at >> p.sub.1, half, &mut c);
-                if p.sub.0 == 1 { for (d, s) in full.chunks_exact_mut(2).zip(&c) { d[0] = *s; d[1] = *s; } if w & 1 == 1 { full[w - 1] = c[half - 1]; } } else { full[..w].copy_from_slice(&c[..w]); }
-            }
-            for (((px, y), u), v) in line.chunks_exact_mut(4).zip(&y).zip(&u).zip(&v) {
-                let (y, u, v) = ((*y as i32 - 16) * 1192 + 512, *u as i32 - 128, *v as i32 - 128);
-                px[0] = ((y + rv * v) >> 10).clamp(0, 255) as u8;
-                px[1] = ((y - gu * u - gv * v) >> 10).clamp(0, 255) as u8;
-                px[2] = ((y + bu * u) >> 10).clamp(0, 255) as u8;
-            }
+            crate::veinkit::video_row(row(p, 0, at, w, &mut y), row(p, 1, at >> p.sub.1, half, &mut u), row(p, 2, at >> p.sub.1, half, &mut v), p.sub.0 == 1, k, line);
         }
     });
-    if turn == 0 { return canvas::pixmap(w as u32, h as u32, out); }
+    picture.set_may_have_transparency(false);
+    if turn == 0 { return Some(picture); }
+    let out = picture.data_as_u8_slice();
     let (tw, th) = if turn & 1 == 1 { (h, w) } else { (w, h) };
     let mut t = vec![255u8; out.len()];
     for y in 0..h {
