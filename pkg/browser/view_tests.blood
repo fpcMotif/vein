@@ -140,3 +140,12 @@ test "boxes and text share a line in order, and centred lines move as a whole" {
     assert page.link_at(dl, 195.0, 25.0) is .Some(_)
     assert page.link_at(dl, 5.0, 25.0) is .None
 }
+
+test "plain text keeps its lines and is not read as HTML" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        let cookies = CookieJar.new()
+        let page = BrowserPage.load("data:text/plain,a <b>c</b>%0Ad", BrowserConfig.default(), mut cookies)?
+        assert page.dom.get_elements_by_tag_name("b").len() == 0u64
+        assert page.dom.text_content(page.dom.get_elements_by_tag_name("pre")[0]) == "a <b>c</b>\nd"
+    }
+}

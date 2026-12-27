@@ -630,6 +630,10 @@ pub fn BrowserPage.load(
     let final_url = own_page_str(resp.final_url)
     let loader = PartLoader { page_url: final_url.clone(), now_secs, deadline, cookies: cookies.clone_jar() }
     let html = resp.body_str()
+    if vein_core.ascii_lower(resp.header("content-type") ?? "").starts_with("text/plain") {
+        // Plain text keeps its lines and is never read as HTML.
+        html = "<!DOCTYPE html><pre style='white-space:pre-wrap'>${html.replace("&", "&amp;").replace("<", "&lt;")}</pre>"
+    }
     let dom = vein_html.parse_document(html, !config.no_js)
     let problems: Vec<str> = []
 
