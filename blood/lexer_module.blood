@@ -1,0 +1,4340 @@
+//! ECMAScript state-machine lexer and scope-aware ES module live-binding transformer.
+namespace veinkit
+
+/// Transformed ES module ready for JavaScriptCore evaluation.
+@derive(Eq, Show)
+pub struct Module {
+    pub body: str
+    pub deps: Vec<str>
+}
+
+/// Lexical or syntactic error encountered while parsing JavaScript source.
+@derive(Eq, Show)
+pub struct SyntaxError {
+    pub message: str
+    pub offset: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum TokKind {
+    Ident
+    PrivateIdent
+    Number
+    String
+    RegExp
+    TemplateNoSub
+    TemplateHead
+    TemplateMiddle
+    TemplateTail
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Dot
+    DotDotDot
+    QuestionDot
+    Semi
+    Comma
+    Question
+    Colon
+    Arrow
+    Eq
+    AssignOp
+    PlusPlus
+    MinusMinus
+    Star
+    At
+    Op
+    Eof
+}
+
+@derive(Copy, Eq, Show)
+priv enum KwKind {
+    None
+    Import
+    Export
+    From
+    As
+    Default
+    With
+    Assert
+    Function
+    Async
+    Await
+    Yield
+    Return
+    Var
+    Let
+    Const
+    Using
+    Class
+    Extends
+    Static
+    Get
+    Set
+    Accessor
+    If
+    Else
+    For
+    Of
+    In
+    While
+    Do
+    Switch
+    Case
+    Break
+    Continue
+    Try
+    Catch
+    Finally
+    Throw
+    Debugger
+    New
+    Delete
+    Void
+    Typeof
+    Instanceof
+    This
+    Super
+    True
+    False
+    Null
+}
+
+@derive(Copy)
+priv struct Token {
+    kind: TokKind
+    kw: KwKind
+    start: u32
+    end: u32
+    close: u32
+    had_nl: bool
+    has_esc: bool
+}
+
+@derive(Copy, Eq)
+priv enum DelimKind {
+    ParenExpr
+    ParenStmtHeader
+    ParenFnParams
+    Bracket
+    BraceStmt
+    BraceExpr
+    BraceObject
+    BraceClassDecl
+    BraceClassExpr
+    BraceImportExport
+    TemplateSub
+}
+
+@derive(Copy)
+priv struct DelimEntry {
+    kind: DelimKind
+    open_tok: u32
+    ternary_depth: u32
+}
+
+@derive(Copy, Eq)
+priv enum PendingConstruct {
+    None
+    FnDecl
+    FnExpr
+    ClassDecl
+    ClassExpr
+}
+
+priv struct LexResult {
+    tokens: Vec<Token>
+    hashbang_start: u32
+    hashbang_end: u32
+}
+
+@inline
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+@inline
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+@inline
+priv fn is_hex_digit(c: u8) -> bool {
+    is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+@inline
+priv fn hex_val(c: u8) -> u32 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u32()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_u32() + 10u32
+    } else {
+        (c - 'A').to_u32() + 10u32
+    }
+}
+
+@inline
+priv fn is_ascii_id_start(c: u8) -> bool {
+    is_ascii_alpha(c) || c == '_' || c == '$'
+}
+
+@inline
+priv fn is_ascii_id_continue(c: u8) -> bool {
+    is_ascii_id_start(c) || is_ascii_digit(c)
+}
+
+/// Checks if UTF-8 sequence starting at `at` is U+2028 (LS) or U+2029 (PS).
+@inline
+priv fn is_ls_or_ps(b: [u8], at: u64) -> bool {
+    at + 2 < b.len() && b[at] == 0xE2u8 && b[at + 1] == 0x80u8 && (b[at + 2] == 0xA8u8 || b[at + 2] == 0xA9u8)
+}
+
+/// Checks non-ASCII Unicode whitespace bytes (NBSP U+00A0, BOM U+FEFF, Unicode spaces).
+priv fn unicode_ws_len(b: [u8], at: u64) -> u64 {
+    let rem = b.len() - at
+    if rem >= 2 && b[at] == 0xC2u8 && b[at + 1] == 0xA0u8 {
+        return 2
+    }
+    if rem >= 3 {
+        let c0 = b[at]
+        let c1 = b[at + 1]
+        let c2 = b[at + 2]
+        if c0 == 0xEFu8 && c1 == 0xBBu8 && c2 == 0xBFu8 {
+            return 3
+        }
+        if c0 == 0xE1u8 && c1 == 0x9Au8 && c2 == 0x80u8 {
+            return 3
+        }
+        if c0 == 0xE2u8 && c1 == 0x80u8 && ((c2 >= 0x80u8 && c2 <= 0x8Au8) || c2 == 0xAFu8) {
+            return 3
+        }
+        if c0 == 0xE2u8 && c1 == 0x81u8 && c2 == 0x9Fu8 {
+            return 3
+        }
+        if c0 == 0xE3u8 && c1 == 0x80u8 && c2 == 0x80u8 {
+            return 3
+        }
+    }
+    0
+}
+
+@inline
+priv fn utf8_char_len(c0: u8) -> u64 {
+    if c0 < 0x80u8 {
+        1
+    } else if (c0 & 0xE0u8) == 0xC0u8 {
+        2
+    } else if (c0 & 0xF0u8) == 0xE0u8 {
+        3
+    } else {
+        4
+    }
+}
+
+@inline(always)
+priv fn slice_eq(b: [u8], target: str) -> bool {
+    let tb: [u8] = target
+    if b.len() != tb.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != tb[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn classify_kw(b: [u8]) -> KwKind {
+    let n = b.len()
+    if n < 2 || n > 10 {
+        return .None
+    }
+    match b[0] {
+        'a' => {
+            if slice_eq(b, "as") { .As }
+            else if slice_eq(b, "async") { .Async }
+            else if slice_eq(b, "await") { .Await }
+            else if slice_eq(b, "assert") { .Assert }
+            else if slice_eq(b, "accessor") { .Accessor }
+            else { .None }
+        }
+        'b' => if slice_eq(b, "break") { .Break } else { .None }
+        'c' => {
+            if slice_eq(b, "case") { .Case }
+            else if slice_eq(b, "catch") { .Catch }
+            else if slice_eq(b, "class") { .Class }
+            else if slice_eq(b, "const") { .Const }
+            else if slice_eq(b, "continue") { .Continue }
+            else { .None }
+        }
+        'd' => {
+            if slice_eq(b, "do") { .Do }
+            else if slice_eq(b, "default") { .Default }
+            else if slice_eq(b, "delete") { .Delete }
+            else if slice_eq(b, "debugger") { .Debugger }
+            else { .None }
+        }
+        'e' => {
+            if slice_eq(b, "else") { .Else }
+            else if slice_eq(b, "export") { .Export }
+            else if slice_eq(b, "extends") { .Extends }
+            else { .None }
+        }
+        'f' => {
+            if slice_eq(b, "for") { .For }
+            else if slice_eq(b, "from") { .From }
+            else if slice_eq(b, "false") { .False }
+            else if slice_eq(b, "finally") { .Finally }
+            else if slice_eq(b, "function") { .Function }
+            else { .None }
+        }
+        'g' => if slice_eq(b, "get") { .Get } else { .None }
+        'i' => {
+            if slice_eq(b, "if") { .If }
+            else if slice_eq(b, "in") { .In }
+            else if slice_eq(b, "import") { .Import }
+            else if slice_eq(b, "instanceof") { .Instanceof }
+            else { .None }
+        }
+        'l' => if slice_eq(b, "let") { .Let } else { .None }
+        'n' => {
+            if slice_eq(b, "new") { .New }
+            else if slice_eq(b, "null") { .Null }
+            else { .None }
+        }
+        'o' => if slice_eq(b, "of") { .Of } else { .None }
+        'r' => if slice_eq(b, "return") { .Return } else { .None }
+        's' => {
+            if slice_eq(b, "set") { .Set }
+            else if slice_eq(b, "super") { .Super }
+            else if slice_eq(b, "static") { .Static }
+            else if slice_eq(b, "switch") { .Switch }
+            else { .None }
+        }
+        't' => {
+            if slice_eq(b, "try") { .Try }
+            else if slice_eq(b, "this") { .This }
+            else if slice_eq(b, "true") { .True }
+            else if slice_eq(b, "throw") { .Throw }
+            else if slice_eq(b, "typeof") { .Typeof }
+            else { .None }
+        }
+        'u' => if slice_eq(b, "using") { .Using } else { .None }
+        'v' => {
+            if slice_eq(b, "var") { .Var }
+            else if slice_eq(b, "void") { .Void }
+            else { .None }
+        }
+        'w' => {
+            if slice_eq(b, "with") { .With }
+            else if slice_eq(b, "while") { .While }
+            else { .None }
+        }
+        'y' => if slice_eq(b, "yield") { .Yield } else { .None }
+        _ => .None
+    }
+}
+
+/// Checks whether a `KwKind` is disallowed as a strict-mode binding identifier in ES modules.
+priv fn is_strict_reserved_binding(kw: KwKind) -> bool {
+    match kw {
+        .None | .As | .Async | .Assert | .Accessor | .From | .Get | .Of | .Set | .Using => false
+        _ => true
+    }
+}
+
+/// Scans `\uHHHH` or `\u{H...}` escape starting at `at` (where `b[at] == '\\'` and `b[at + 1] == 'u'`).
+/// Returns `(codepoint, next_offset)`.
+priv fn scan_unicode_escape(b: [u8], at: u64) -> (u32, u64) fails { SyntaxError } {
+    let n = b.len()
+    if at + 2 >= n || b[at] != '\\' || b[at + 1] != 'u' {
+        fail SyntaxError { message: "invalid unicode escape", offset: at }
+    }
+    if b[at + 2] == '{' {
+        let i = at + 3
+        if i >= n || b[i] == '}' {
+            fail SyntaxError { message: "empty unicode escape", offset: at }
+        }
+        let cp: u32 = 0
+        while i < n && b[i] != '}' {
+            if !is_hex_digit(b[i]) {
+                fail SyntaxError { message: "invalid hex digit in unicode escape", offset: i }
+            }
+            cp = cp * 16u32 + hex_val(b[i])
+            if cp > 0x10FFFFu32 {
+                fail SyntaxError { message: "unicode codepoint out of range", offset: at }
+            }
+            i += 1
+        }
+        if i >= n || b[i] != '}' {
+            fail SyntaxError { message: "unterminated unicode escape", offset: at }
+        }
+        (cp, i + 1)
+    } else {
+        if at + 6 > n {
+            fail SyntaxError { message: "incomplete unicode escape", offset: at }
+        }
+        let cp: u32 = 0
+        for k in 0u64..4u64 {
+            let c = b[at + 2 + k]
+            if !is_hex_digit(c) {
+                fail SyntaxError { message: "invalid hex digit in unicode escape", offset: at + 2 + k }
+            }
+            cp = (cp << 4u32) | hex_val(c)
+        }
+        (cp, at + 6)
+    }
+}
+
+/// Scans template literal body starting right after opening `` ` `` or `${...}` closing `}`.
+/// Returns `(ended_with_sub, end_offset)`.
+priv fn scan_template_part(b: [u8], from: u64) -> (bool, u64) fails { SyntaxError } {
+    let n = b.len()
+    let i = from
+    while i < n {
+        let c = b[i]
+        if c == '`' {
+            return (false, i + 1)
+        }
+        if c == '$' && i + 1 < n && b[i + 1] == '{' {
+            return (true, i + 2)
+        }
+        if c == '\\' {
+            i += 1
+            if i >= n {
+                fail SyntaxError { message: "unterminated template literal escape", offset: i }
+            }
+            if b[i] == '\r' && i + 1 < n && b[i + 1] == '\n' {
+                i += 2
+            } else if is_ls_or_ps(b, i) {
+                i += 3
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    fail SyntaxError { message: "unterminated template literal", offset: from }
+}
+
+/// Scans a RegExp literal starting right after initial `/` (`from = slash_pos + 1`).
+priv fn scan_regexp(b: [u8], from: u64) -> u64 fails { SyntaxError } {
+    let n = b.len()
+    let i = from
+    let in_class = false
+    let closed = false
+    while i < n {
+        let c = b[i]
+        if c == '\n' || c == '\r' || is_ls_or_ps(b, i) {
+            fail SyntaxError { message: "unterminated regular expression literal", offset: from - 1 }
+        }
+        if c == '\\' {
+            i += 1
+            if i >= n || b[i] == '\n' || b[i] == '\r' || is_ls_or_ps(b, i) {
+                fail SyntaxError { message: "invalid escape in regular expression literal", offset: from - 1 }
+            }
+            i += utf8_char_len(b[i])
+        } else if c == '[' && !in_class {
+            in_class = true
+            i += 1
+        } else if c == ']' && in_class {
+            in_class = false
+            i += 1
+        } else if c == '/' && !in_class {
+            i += 1
+            closed = true
+            break
+        } else {
+            i += 1
+        }
+    }
+    if !closed {
+        fail SyntaxError { message: "unterminated regular expression literal", offset: from - 1 }
+    }
+    // Scan and validate regex flags (d, g, i, m, s, u, v, y)
+    let seen_mask: u32 = 0
+    while i < n {
+        let c = b[i]
+        if is_ascii_id_continue(c) {
+            let bit: u32 = match c {
+                'd' => 1u32
+                'g' => 2u32
+                'i' => 4u32
+                'm' => 8u32
+                's' => 16u32
+                'u' => 32u32
+                'v' => 64u32
+                'y' => 128u32
+                _ => fail SyntaxError { message: "invalid regular expression flag", offset: i }
+            }
+            if (seen_mask & bit) != 0u32 {
+                fail SyntaxError { message: "duplicate regular expression flag", offset: i }
+            }
+            seen_mask = seen_mask | bit
+            // u and v flags are mutually exclusive in ES2024+
+            if (seen_mask & 96u32) == 96u32 {
+                fail SyntaxError { message: "incompatible u and v regular expression flags", offset: i }
+            }
+            i += 1
+        } else if c >= 0x80u8 && !is_ls_or_ps(b, i) && unicode_ws_len(b, i) == 0 {
+            fail SyntaxError { message: "invalid non-ASCII regular expression flag", offset: i }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Scans `'...'` or `"..."` string literal starting at `quote_pos`.
+priv fn scan_string(b: [u8], quote_pos: u64) -> (u64, bool) fails { SyntaxError } {
+    let quote = b[quote_pos]
+    let n = b.len()
+    let i = quote_pos + 1
+    let has_esc = false
+    while i < n {
+        let c = b[i]
+        if c == quote {
+            return (i + 1, has_esc)
+        }
+        if c == '\n' || c == '\r' {
+            fail SyntaxError { message: "unterminated string literal", offset: quote_pos }
+        }
+        if c == '\\' {
+            has_esc = true
+            i += 1
+            if i >= n {
+                fail SyntaxError { message: "unterminated string escape", offset: quote_pos }
+            }
+            if b[i] == '\r' && i + 1 < n && b[i + 1] == '\n' {
+                i += 2
+            } else if is_ls_or_ps(b, i) {
+                i += 3
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    fail SyntaxError { message: "unterminated string literal", offset: quote_pos }
+}
+
+/// Scans a numeric literal starting at `start` (`0..9` or `.` followed by `0..9`).
+priv fn scan_number(b: [u8], start: u64) -> u64 fails { SyntaxError } {
+    let n = b.len()
+    let i = start
+    if b[i] == '0' && i + 1 < n {
+        let nx = b[i + 1]
+        if nx == 'x' || nx == 'X' {
+            i += 2
+            let digits: u64 = 0
+            while i < n && (is_hex_digit(b[i]) || b[i] == '_') {
+                if b[i] != '_' { digits += 1 }
+                i += 1
+            }
+            if digits == 0 {
+                fail SyntaxError { message: "expected hexadecimal digits after 0x", offset: start }
+            }
+            if i < n && b[i] == 'n' { i += 1 }
+            return i
+        }
+        if nx == 'b' || nx == 'B' {
+            i += 2
+            let digits: u64 = 0
+            while i < n && (b[i] == '0' || b[i] == '1' || b[i] == '_') {
+                if b[i] != '_' { digits += 1 }
+                i += 1
+            }
+            if digits == 0 {
+                fail SyntaxError { message: "expected binary digits after 0b", offset: start }
+            }
+            if i < n && b[i] == 'n' { i += 1 }
+            return i
+        }
+        if nx == 'o' || nx == 'O' {
+            i += 2
+            let digits: u64 = 0
+            while i < n && ((b[i] >= '0' && b[i] <= '7') || b[i] == '_') {
+                if b[i] != '_' { digits += 1 }
+                i += 1
+            }
+            if digits == 0 {
+                fail SyntaxError { message: "expected octal digits after 0o", offset: start }
+            }
+            if i < n && b[i] == 'n' { i += 1 }
+            return i
+        }
+    }
+    while i < n && (is_ascii_digit(b[i]) || b[i] == '_') {
+        i += 1
+    }
+    let is_float = false
+    if i < n && b[i] == '.' {
+        is_float = true
+        i += 1
+        while i < n && (is_ascii_digit(b[i]) || b[i] == '_') {
+            i += 1
+        }
+    }
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        is_float = true
+        i += 1
+        if i < n && (b[i] == '+' || b[i] == '-') {
+            i += 1
+        }
+        let exp_digits: u64 = 0
+        while i < n && (is_ascii_digit(b[i]) || b[i] == '_') {
+            if b[i] != '_' { exp_digits += 1 }
+            i += 1
+        }
+        if exp_digits == 0 {
+            fail SyntaxError { message: "expected exponent digits in number", offset: start }
+        }
+    }
+    if i < n && b[i] == 'n' {
+        if is_float {
+            fail SyntaxError { message: "BigInt literal cannot have decimal or exponent", offset: start }
+        }
+        i += 1
+    }
+    i
+}
+
+/// Scans an identifier (including non-ASCII UTF-8 and `\u` escapes) starting at `start`.
+priv fn scan_ident(b: [u8], start: u64) -> (u64, bool) fails { SyntaxError } {
+    let n = b.len()
+    let i = start
+    let has_esc = false
+    if b[i] == '\\' {
+        has_esc = true
+        let (_, next) = scan_unicode_escape(b, i)?
+        i = next
+    } else if is_ascii_id_start(b[i]) {
+        i += 1
+    } else if b[i] >= 0x80u8 && !is_ls_or_ps(b, i) && unicode_ws_len(b, i) == 0 {
+        let step = utf8_char_len(b[i])
+        if i + step > n {
+            fail SyntaxError { message: "truncated UTF-8 identifier", offset: i }
+        }
+        i += step
+    } else {
+        fail SyntaxError { message: "unexpected character", offset: start }
+    }
+    while i < n {
+        let c = b[i]
+        if is_ascii_id_continue(c) {
+            i += 1
+        } else if c == '\\' {
+            has_esc = true
+            let (_, next) = scan_unicode_escape(b, i)?
+            i = next
+        } else if c >= 0x80u8 && !is_ls_or_ps(b, i) && unicode_ws_len(b, i) == 0 {
+            let step = utf8_char_len(c)
+            if i + step > n {
+                fail SyntaxError { message: "truncated UTF-8 identifier", offset: i }
+            }
+            i += step
+        } else {
+            break
+        }
+    }
+    (i, has_esc)
+}
+
+/// Lexes an entire JS script or ES module into a flat token array with matched delimiter links.
+priv fn lex_js(code: str, is_module: bool) -> LexResult fails { SyntaxError } {
+    let b: [u8] = code
+    let n = b.len()
+    let tokens = Vec.with_capacity<Token>(n / 4 + 8)
+    let delims: Vec<DelimEntry> = []
+    let i: u64 = 0
+    let hashbang_start: u32 = 0
+    let hashbang_end: u32 = 0
+
+    // Optional UTF-8 BOM at byte 0
+    if n >= 3 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 {
+        i = 3
+    }
+    // Optional `#!` hashbang on line 1
+    if i + 1 < n && b[i] == '#' && b[i + 1] == '!' {
+        hashbang_start = i.to_u32()
+        i += 2
+        while i < n && b[i] != '\n' && b[i] != '\r' && !is_ls_or_ps(b, i) {
+            i += 1
+        }
+        hashbang_end = i.to_u32()
+    }
+
+    let slash_is_regex = true
+    let after_dot = false
+    let stmt_start = true
+    let in_import_export_head = false
+    let top_ternary_depth: u32 = 0
+    let pending = PendingConstruct.None
+    let pending_delim_depth: u64 = 0
+    let last_kw = KwKind.None
+    let last_kind = TokKind.Eof
+    let for_await_header = false
+    let had_nl = false
+    let line_has_only_ws = true
+
+    while i < n {
+        let c = b[i]
+        // Fast ASCII whitespace & newline scan
+        if c == ' ' || c == '\t' || c == 0x0Bu8 || c == 0x0Cu8 {
+            i += 1
+            continue
+        }
+        if c == '\n' {
+            had_nl = true
+            line_has_only_ws = true
+            i += 1
+            continue
+        }
+        if c == '\r' {
+            had_nl = true
+            line_has_only_ws = true
+            if i + 1 < n && b[i + 1] == '\n' { i += 2 } else { i += 1 }
+            continue
+        }
+        if c >= 0x80u8 {
+            if is_ls_or_ps(b, i) {
+                had_nl = true
+                line_has_only_ws = true
+                i += 3
+                continue
+            }
+            let ws = unicode_ws_len(b, i)
+            if ws > 0 {
+                i += ws
+                continue
+            }
+        }
+
+        // Single-line `//` and multi-line `/* ... */` comments
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            i += 2
+            while i < n && b[i] != '\n' && b[i] != '\r' && !is_ls_or_ps(b, i) {
+                i += 1
+            }
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            let start_comment = i
+            i += 2
+            let closed = false
+            while i + 1 < n {
+                if b[i] == '*' && b[i + 1] == '/' {
+                    i += 2
+                    closed = true
+                    break
+                }
+                if b[i] == '\n' || b[i] == '\r' {
+                    had_nl = true
+                    line_has_only_ws = true
+                } else if is_ls_or_ps(b, i) {
+                    had_nl = true
+                    line_has_only_ws = true
+                    i += 3
+                    continue
+                }
+                i += 1
+            }
+            if !closed {
+                fail SyntaxError { message: "unterminated block comment", offset: start_comment }
+            }
+            continue
+        }
+        // Annex B HTML-like comments in classic script mode (`<!--` and line-leading `-->`)
+        if c == '<' && i + 3 < n && b[i + 1] == '!' && b[i + 2] == '-' && b[i + 3] == '-' {
+            if is_module {
+                fail SyntaxError { message: "HTML comments are not allowed in ES modules", offset: i }
+            }
+            i += 4
+            while i < n && b[i] != '\n' && b[i] != '\r' && !is_ls_or_ps(b, i) {
+                i += 1
+            }
+            continue
+        }
+        if !is_module && line_has_only_ws && c == '-' && i + 2 < n && b[i + 1] == '-' && b[i + 2] == '>' {
+            i += 3
+            while i < n && b[i] != '\n' && b[i] != '\r' && !is_ls_or_ps(b, i) {
+                i += 1
+            }
+            continue
+        }
+
+        line_has_only_ws = false
+        let tok_start = i
+        let tok_nl = had_nl
+        had_nl = false
+
+        // ASI check: if a newline separated a finished expression or return/break/continue/yield
+        if tok_nl && in_import_export_head && last_kind == .String {
+            in_import_export_head = false
+            stmt_start = true
+        }
+
+        // Identifiers & Keywords
+        if is_ascii_id_start(c) || c == '\\' || c >= 0x80u8 {
+            let (end_pos, has_esc) = scan_ident(b, i)?
+            let kw = if has_esc { KwKind.None } else { classify_kw(b[i..end_pos]) }
+            tokens.push(Token {
+                kind: .Ident
+                kw
+                start: tok_start.to_u32()
+                end: end_pos.to_u32()
+                close: 0
+                had_nl: tok_nl
+                has_esc
+            })
+            i = end_pos
+
+            if after_dot {
+                after_dot = false
+                slash_is_regex = false
+                stmt_start = false
+                last_kw = .None
+                last_kind = .Ident
+                continue
+            }
+
+            if kw == .For {
+                for_await_header = true
+            } else if !(kw == .Await && for_await_header) {
+                for_await_header = false
+            }
+
+            if kw == .Import && (stmt_start || last_kw == .Export) {
+                // Might be `import(...)` or `import.meta` or `import ... from`
+                in_import_export_head = true
+            } else if kw == .Export && stmt_start {
+                in_import_export_head = true
+            }
+
+            if kw == .Function {
+                let is_decl = stmt_start || last_kw == .Export || last_kw == .Default || (last_kw == .Async && pending == .FnDecl)
+                pending = if is_decl { .FnDecl } else { .FnExpr }
+                pending_delim_depth = delims.len()
+                slash_is_regex = false
+                stmt_start = false
+            } else if kw == .Async {
+                if stmt_start || last_kw == .Export || last_kw == .Default {
+                    pending = .FnDecl
+                    pending_delim_depth = delims.len()
+                }
+                slash_is_regex = false
+                stmt_start = false
+            } else if kw == .Class {
+                let is_decl = stmt_start || last_kw == .Export || last_kw == .Default
+                pending = if is_decl { .ClassDecl } else { .ClassExpr }
+                pending_delim_depth = delims.len()
+                slash_is_regex = false
+                stmt_start = false
+            } else {
+                match kw {
+                    .Return | .Throw | .Case | .Delete | .Void | .Typeof | .Yield | .Await | .In | .Instanceof | .New | .Default | .Export => {
+                        slash_is_regex = true
+                        stmt_start = kw == .Export || kw == .Default
+                    }
+                    .Else | .Do => {
+                        slash_is_regex = true
+                        stmt_start = true
+                    }
+                    .Try | .Finally => {
+                        slash_is_regex = true
+                        stmt_start = false
+                    }
+                    .Of => {
+                        // `of` is contextual inside `for (...)` header
+                        let in_for_paren = if delims.len() > 0 {
+                            delims[delims.len() - 1].kind == .ParenStmtHeader
+                        } else {
+                            false
+                        }
+                        slash_is_regex = in_for_paren
+                        stmt_start = false
+                    }
+                    _ => {
+                        slash_is_regex = false
+                        stmt_start = false
+                    }
+                }
+            }
+            last_kw = kw
+            last_kind = .Ident
+            continue
+        }
+
+        // Private identifier `#foo`
+        if c == '#' {
+            if i + 1 >= n {
+                fail SyntaxError { message: "unexpected '#' at end of input", offset: i }
+            }
+            let (end_pos, has_esc) = scan_ident(b, i + 1)?
+            tokens.push(Token {
+                kind: .PrivateIdent
+                kw: .None
+                start: tok_start.to_u32()
+                end: end_pos.to_u32()
+                close: 0
+                had_nl: tok_nl
+                has_esc
+            })
+            i = end_pos
+            after_dot = false
+            slash_is_regex = false
+            stmt_start = false
+            last_kw = .None
+            last_kind = .PrivateIdent
+            continue
+        }
+
+        // Numbers (`0..9` or `.0..9`)
+        if is_ascii_digit(c) || (c == '.' && i + 1 < n && is_ascii_digit(b[i + 1])) {
+            let end_pos = scan_number(b, i)?
+            tokens.push(Token {
+                kind: .Number
+                kw: .None
+                start: tok_start.to_u32()
+                end: end_pos.to_u32()
+                close: 0
+                had_nl: tok_nl
+                has_esc: false
+            })
+            i = end_pos
+            after_dot = false
+            slash_is_regex = false
+            stmt_start = false
+            last_kw = .None
+            last_kind = .Number
+            continue
+        }
+
+        // Strings `'...'` or `"..."`
+        if c == '\'' || c == '"' {
+            let (end_pos, has_esc) = scan_string(b, i)?
+            tokens.push(Token {
+                kind: .String
+                kw: .None
+                start: tok_start.to_u32()
+                end: end_pos.to_u32()
+                close: 0
+                had_nl: tok_nl
+                has_esc
+            })
+            i = end_pos
+            after_dot = false
+            slash_is_regex = false
+            stmt_start = false
+            last_kw = .None
+            last_kind = .String
+            continue
+        }
+
+        // Template literals `` `...` `` or `` `...${ ``
+        if c == '`' {
+            let (has_sub, end_pos) = scan_template_part(b, i + 1)?
+            let open_idx = tokens.len().to_u32()
+            let kind = if has_sub { TokKind.TemplateHead } else { TokKind.TemplateNoSub }
+            tokens.push(Token {
+                kind
+                kw: .None
+                start: tok_start.to_u32()
+                end: end_pos.to_u32()
+                close: 0
+                had_nl: tok_nl
+                has_esc: false
+            })
+            if has_sub {
+                delims.push(DelimEntry { kind: .TemplateSub, open_tok: open_idx, ternary_depth: 0 })
+                slash_is_regex = true
+            } else {
+                slash_is_regex = false
+            }
+            i = end_pos
+            after_dot = false
+            stmt_start = false
+            last_kw = .None
+            last_kind = kind
+            continue
+        }
+
+        // Delimiters `(`, `)`, `[`, `]`, `{`, `}`
+        if c == '(' {
+            if last_kw == .Import {
+                // `import(` is an expression, not a top-level import declaration head
+                in_import_export_head = false
+            }
+            let open_idx = tokens.len().to_u32()
+            let pkind = if last_kw == .If || last_kw == .While || last_kw == .For || last_kw == .With || last_kw == .Switch || last_kw == .Catch || (last_kw == .Await && for_await_header) {
+                DelimKind.ParenStmtHeader
+            } else if pending == .FnDecl || pending == .FnExpr {
+                DelimKind.ParenFnParams
+            } else {
+                DelimKind.ParenExpr
+            }
+            for_await_header = false
+            tokens.push(Token {
+                kind: .LParen
+                kw: .None
+                start: tok_start.to_u32()
+                end: (i + 1).to_u32()
+                close: 0
+                had_nl: tok_nl
+                has_esc: false
+            })
+            delims.push(DelimEntry { kind: pkind, open_tok: open_idx, ternary_depth: 0 })
+            i += 1
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            last_kind = .LParen
+            continue
+        }
+
+        if c == ')' {
+            if delims.is_empty() {
+                fail SyntaxError { message: "unexpected ')'", offset: i }
+            }
+            let entry = delims.pop() catch { _ => fail SyntaxError { message: "unexpected ')'", offset: i } }
+            if entry.kind != .ParenExpr && entry.kind != .ParenStmtHeader && entry.kind != .ParenFnParams {
+                fail SyntaxError { message: "mismatched ')'", offset: i }
+            }
+            let close_idx = tokens.len().to_u32()
+            tokens[entry.open_tok.to_u64()].close = close_idx
+            tokens.push(Token {
+                kind: .RParen
+                kw: .None
+                start: tok_start.to_u32()
+                end: (i + 1).to_u32()
+                close: entry.open_tok
+                had_nl: tok_nl
+                has_esc: false
+            })
+            i += 1
+            after_dot = false
+            if entry.kind == .ParenStmtHeader {
+                slash_is_regex = true
+                stmt_start = true
+            } else {
+                slash_is_regex = false
+                stmt_start = false
+            }
+            last_kw = .None
+            last_kind = .RParen
+            continue
+        }
+
+        if c == '[' {
+            let open_idx = tokens.len().to_u32()
+            tokens.push(Token {
+                kind: .LBracket
+                kw: .None
+                start: tok_start.to_u32()
+                end: (i + 1).to_u32()
+                close: 0
+                had_nl: tok_nl
+                has_esc: false
+            })
+            delims.push(DelimEntry { kind: .Bracket, open_tok: open_idx, ternary_depth: 0 })
+            i += 1
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            last_kind = .LBracket
+            continue
+        }
+
+        if c == ']' {
+            if delims.is_empty() {
+                fail SyntaxError { message: "unexpected ']'", offset: i }
+            }
+            let entry = delims.pop() catch { _ => fail SyntaxError { message: "unexpected ']'", offset: i } }
+            if entry.kind != .Bracket {
+                fail SyntaxError { message: "mismatched ']'", offset: i }
+            }
+            let close_idx = tokens.len().to_u32()
+            tokens[entry.open_tok.to_u64()].close = close_idx
+            tokens.push(Token {
+                kind: .RBracket
+                kw: .None
+                start: tok_start.to_u32()
+                end: (i + 1).to_u32()
+                close: entry.open_tok
+                had_nl: tok_nl
+                has_esc: false
+            })
+            i += 1
+            after_dot = false
+            slash_is_regex = false
+            stmt_start = false
+            last_kw = .None
+            last_kind = .RBracket
+            continue
+        }
+
+        if c == '{' {
+            let open_idx = tokens.len().to_u32()
+            let cur_depth = delims.len()
+            let bkind = if in_import_export_head {
+                DelimKind.BraceImportExport
+            } else if (pending == .ClassDecl || pending == .ClassExpr) && cur_depth == pending_delim_depth {
+                let k = if pending == .ClassDecl { DelimKind.BraceClassDecl } else { DelimKind.BraceClassExpr }
+                pending = .None
+                k
+            } else if (pending == .FnDecl || pending == .FnExpr) && cur_depth == pending_delim_depth {
+                let k = if pending == .FnDecl { DelimKind.BraceStmt } else { DelimKind.BraceExpr }
+                pending = .None
+                k
+            } else if stmt_start || last_kind == .Arrow || last_kind == .RParen || last_kw == .Try || last_kw == .Finally || last_kw == .Catch || last_kw == .Do || last_kw == .Else || last_kw == .Static {
+                DelimKind.BraceStmt
+            } else if tok_nl && (!slash_is_regex || last_kw == .Return || last_kw == .Break || last_kw == .Continue || last_kw == .Yield) {
+                // ASI terminated the previous line's statement before `{`
+                DelimKind.BraceStmt
+            } else {
+                DelimKind.BraceObject
+            }
+            tokens.push(Token {
+                kind: .LBrace
+                kw: .None
+                start: tok_start.to_u32()
+                end: (i + 1).to_u32()
+                close: 0
+                had_nl: tok_nl
+                has_esc: false
+            })
+            delims.push(DelimEntry { kind: bkind, open_tok: open_idx, ternary_depth: 0 })
+            i += 1
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = bkind != .BraceObject && bkind != .BraceImportExport
+            last_kw = .None
+            last_kind = .LBrace
+            continue
+        }
+
+        if c == '}' {
+            if delims.is_empty() {
+                fail SyntaxError { message: "unexpected '}'", offset: i }
+            }
+            let entry = delims.pop() catch { _ => fail SyntaxError { message: "unexpected '}'", offset: i } }
+            let close_idx = tokens.len().to_u32()
+            if entry.kind == .TemplateSub {
+                tokens[entry.open_tok.to_u64()].close = close_idx
+                let (has_sub, end_pos) = scan_template_part(b, i + 1)?
+                let tkind = if has_sub { TokKind.TemplateMiddle } else { TokKind.TemplateTail }
+                tokens.push(Token {
+                    kind: tkind
+                    kw: .None
+                    start: tok_start.to_u32()
+                    end: end_pos.to_u32()
+                    close: 0
+                    had_nl: tok_nl
+                    has_esc: false
+                })
+                if has_sub {
+                    delims.push(DelimEntry { kind: .TemplateSub, open_tok: close_idx, ternary_depth: 0 })
+                    slash_is_regex = true
+                } else {
+                    slash_is_regex = false
+                }
+                i = end_pos
+                after_dot = false
+                stmt_start = false
+                last_kw = .None
+                last_kind = tkind
+                continue
+            }
+            if entry.kind == .ParenExpr || entry.kind == .ParenStmtHeader || entry.kind == .ParenFnParams || entry.kind == .Bracket {
+                fail SyntaxError { message: "mismatched '}'", offset: i }
+            }
+            tokens[entry.open_tok.to_u64()].close = close_idx
+            tokens.push(Token {
+                kind: .RBrace
+                kw: .None
+                start: tok_start.to_u32()
+                end: (i + 1).to_u32()
+                close: entry.open_tok
+                had_nl: tok_nl
+                has_esc: false
+            })
+            i += 1
+            after_dot = false
+            match entry.kind {
+                .BraceObject | .BraceExpr | .BraceClassExpr => {
+                    slash_is_regex = false
+                    stmt_start = false
+                }
+                .BraceImportExport => {
+                    slash_is_regex = true
+                    stmt_start = false
+                }
+                .BraceStmt | .BraceClassDecl => {
+                    slash_is_regex = true
+                    stmt_start = true
+                }
+                _ => {
+                    slash_is_regex = true
+                    stmt_start = true
+                }
+            }
+            last_kw = .None
+            last_kind = .RBrace
+            continue
+        }
+
+        // `/` -> RegExp literal vs `/=` vs `/`
+        if c == '/' {
+            if slash_is_regex {
+                let end_pos = scan_regexp(b, i + 1)?
+                tokens.push(Token {
+                    kind: .RegExp
+                    kw: .None
+                    start: tok_start.to_u32()
+                    end: end_pos.to_u32()
+                    close: 0
+                    had_nl: tok_nl
+                    has_esc: false
+                })
+                i = end_pos
+                after_dot = false
+                slash_is_regex = false
+                stmt_start = false
+                last_kw = .None
+                last_kind = .RegExp
+                continue
+            } else if i + 1 < n && b[i + 1] == '=' {
+                tokens.push(Token {
+                    kind: .AssignOp
+                    kw: .None
+                    start: tok_start.to_u32()
+                    end: (i + 2).to_u32()
+                    close: 0
+                    had_nl: tok_nl
+                    has_esc: false
+                })
+                i += 2
+                after_dot = false
+                slash_is_regex = true
+                stmt_start = false
+                last_kw = .None
+                last_kind = .AssignOp
+                continue
+            } else {
+                tokens.push(Token {
+                    kind: .Op
+                    kw: .None
+                    start: tok_start.to_u32()
+                    end: (i + 1).to_u32()
+                    close: 0
+                    had_nl: tok_nl
+                    has_esc: false
+                })
+                i += 1
+                after_dot = false
+                slash_is_regex = true
+                stmt_start = false
+                last_kw = .None
+                last_kind = .Op
+                continue
+            }
+        }
+
+        // Punctuators and Operators
+        if c == ';' {
+            tokens.push(Token { kind: .Semi, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+            i += 1
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = true
+            in_import_export_head = false
+            if delims.is_empty() { top_ternary_depth = 0 }
+            last_kw = .None
+            last_kind = .Semi
+            continue
+        }
+        if c == ',' {
+            tokens.push(Token { kind: .Comma, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+            i += 1
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            last_kind = .Comma
+            continue
+        }
+        if c == '.' {
+            if i + 2 < n && b[i + 1] == '.' && b[i + 2] == '.' {
+                tokens.push(Token { kind: .DotDotDot, kw: .None, start: tok_start.to_u32(), end: (i + 3).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 3
+                after_dot = false
+                slash_is_regex = true
+                stmt_start = false
+                last_kw = .None
+                last_kind = .DotDotDot
+            } else {
+                if last_kw == .Import {
+                    // `import.meta` is an expression, not an import declaration
+                    in_import_export_head = false
+                }
+                tokens.push(Token { kind: .Dot, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+                after_dot = true
+                slash_is_regex = false
+                stmt_start = false
+                last_kw = .None
+                last_kind = .Dot
+            }
+            continue
+        }
+        if c == '?' {
+            if i + 1 < n && b[i + 1] == '.' && !(i + 2 < n && is_ascii_digit(b[i + 2])) {
+                tokens.push(Token { kind: .QuestionDot, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                after_dot = true
+                slash_is_regex = true
+                stmt_start = false
+                last_kw = .None
+                last_kind = .QuestionDot
+                continue
+            }
+            if i + 1 < n && b[i + 1] == '?' {
+                if i + 2 < n && b[i + 2] == '=' {
+                    tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 3).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                    i += 3
+                    last_kind = .AssignOp
+                } else {
+                    tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                    i += 2
+                    last_kind = .Op
+                }
+                after_dot = false
+                slash_is_regex = true
+                stmt_start = false
+                last_kw = .None
+                continue
+            }
+            tokens.push(Token { kind: .Question, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+            i += 1
+            if delims.len() > 0 {
+                let top = delims.len() - 1
+                delims[top].ternary_depth += 1
+            } else {
+                top_ternary_depth += 1
+            }
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            last_kind = .Question
+            continue
+        }
+        if c == ':' {
+            tokens.push(Token { kind: .Colon, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+            i += 1
+            let is_ternary_or_obj = if delims.len() > 0 {
+                let top = delims.len() - 1
+                if delims[top].ternary_depth > 0 {
+                    delims[top].ternary_depth -= 1
+                    true
+                } else {
+                    delims[top].kind == .BraceObject || delims[top].kind == .BraceImportExport
+                }
+            } else if top_ternary_depth > 0 {
+                top_ternary_depth -= 1
+                true
+            } else {
+                false
+            }
+            after_dot = false
+            slash_is_regex = true
+            // Label `foo:` or `case x:` or `default:` precedes a statement
+            stmt_start = !is_ternary_or_obj
+            last_kw = .None
+            last_kind = .Colon
+            continue
+        }
+        if c == '=' {
+            if i + 1 < n && b[i + 1] == '>' {
+                tokens.push(Token { kind: .Arrow, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                pending = .None
+                last_kind = .Arrow
+            } else if i + 2 < n && b[i + 1] == '=' && b[i + 2] == '=' {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 3).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 3
+                last_kind = .Op
+            } else if i + 1 < n && b[i + 1] == '=' {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                last_kind = .Op
+            } else {
+                tokens.push(Token { kind: .Eq, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+                last_kind = .Eq
+            }
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            continue
+        }
+        if c == '+' {
+            if i + 1 < n && b[i + 1] == '+' {
+                tokens.push(Token { kind: .PlusPlus, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                // Postfix `x++` keeps `slash_is_regex == false`; prefix `++x` keeps `slash_is_regex == true`
+                if tok_nl { slash_is_regex = true }
+                last_kind = .PlusPlus
+            } else if i + 1 < n && b[i + 1] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                slash_is_regex = true
+                last_kind = .AssignOp
+            } else {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+                slash_is_regex = true
+                last_kind = .Op
+            }
+            after_dot = false
+            stmt_start = false
+            last_kw = .None
+            continue
+        }
+        if c == '-' {
+            if i + 1 < n && b[i + 1] == '-' {
+                tokens.push(Token { kind: .MinusMinus, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                if tok_nl { slash_is_regex = true }
+                last_kind = .MinusMinus
+            } else if i + 1 < n && b[i + 1] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                slash_is_regex = true
+                last_kind = .AssignOp
+            } else {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+                slash_is_regex = true
+                last_kind = .Op
+            }
+            after_dot = false
+            stmt_start = false
+            last_kw = .None
+            continue
+        }
+        if c == '*' {
+            if i + 2 < n && b[i + 1] == '*' && b[i + 2] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 3).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 3
+                last_kind = .AssignOp
+            } else if i + 1 < n && b[i + 1] == '*' {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                last_kind = .Op
+            } else if i + 1 < n && b[i + 1] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                last_kind = .AssignOp
+            } else {
+                tokens.push(Token { kind: .Star, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+                last_kind = .Star
+            }
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            continue
+        }
+        if c == '@' {
+            tokens.push(Token { kind: .At, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+            i += 1
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            last_kind = .At
+            continue
+        }
+        if c == '<' {
+            if i + 2 < n && b[i + 1] == '<' && b[i + 2] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 3).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 3
+                last_kind = .AssignOp
+            } else if i + 1 < n && (b[i + 1] == '<' || b[i + 1] == '=') {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                last_kind = .Op
+            } else {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+                last_kind = .Op
+            }
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            continue
+        }
+        if c == '>' {
+            if i + 3 < n && b[i + 1] == '>' && b[i + 2] == '>' && b[i + 3] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 4).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 4
+                last_kind = .AssignOp
+            } else if i + 2 < n && b[i + 1] == '>' && b[i + 2] == '>' {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 3).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 3
+                last_kind = .Op
+            } else if i + 2 < n && b[i + 1] == '>' && b[i + 2] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 3).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 3
+                last_kind = .AssignOp
+            } else if i + 1 < n && (b[i + 1] == '>' || b[i + 1] == '=') {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                last_kind = .Op
+            } else {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+                last_kind = .Op
+            }
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            continue
+        }
+        if c == '&' || c == '|' {
+            if i + 2 < n && b[i + 1] == c && b[i + 2] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 3).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 3
+                last_kind = .AssignOp
+            } else if i + 1 < n && b[i + 1] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                last_kind = .AssignOp
+            } else if i + 1 < n && b[i + 1] == c {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                last_kind = .Op
+            } else {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+                last_kind = .Op
+            }
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            continue
+        }
+        if c == '%' || c == '^' {
+            if i + 1 < n && b[i + 1] == '=' {
+                tokens.push(Token { kind: .AssignOp, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+                last_kind = .AssignOp
+            } else {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+                last_kind = .Op
+            }
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            continue
+        }
+        if c == '!' {
+            if i + 2 < n && b[i + 1] == '=' && b[i + 2] == '=' {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 3).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 3
+            } else if i + 1 < n && b[i + 1] == '=' {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 2).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 2
+            } else {
+                tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+                i += 1
+            }
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            last_kind = .Op
+            continue
+        }
+        if c == '~' {
+            tokens.push(Token { kind: .Op, kw: .None, start: tok_start.to_u32(), end: (i + 1).to_u32(), close: 0, had_nl: tok_nl, has_esc: false })
+            i += 1
+            after_dot = false
+            slash_is_regex = true
+            stmt_start = false
+            last_kw = .None
+            last_kind = .Op
+            continue
+        }
+
+        fail SyntaxError { message: "unexpected character in JavaScript source", offset: i }
+    }
+
+    if !delims.is_empty() {
+        let unclosed = delims[delims.len() - 1]
+        let pos = tokens[unclosed.open_tok.to_u64()].start.to_u64()
+        fail SyntaxError { message: "unclosed delimiter", offset: pos }
+    }
+
+    tokens.push(Token {
+        kind: .Eof
+        kw: .None
+        start: n.to_u32()
+        end: n.to_u32()
+        close: 0
+        had_nl
+        has_esc: false
+    })
+    LexResult { tokens, hashbang_start, hashbang_end }
+}
+
+/// Quotes a JS string identically to `src/module.rs` (`"`, `\`, `\n`, `\r`, `\u2028`, `\u2029`).
+priv fn push_quoted(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let n = b.len()
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+            i += 1
+        } else if c == '\n' {
+            out.push_str("\\n")
+            i += 1
+        } else if c == '\r' {
+            out.push_str("\\r")
+            i += 1
+        } else if is_ls_or_ps(b, i) {
+            if b[i + 2] == 0xA8u8 {
+                out.push_str("\\u2028")
+            } else {
+                out.push_str("\\u2029")
+            }
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn quote_js(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    push_quoted(mut out, s)
+    out.into_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Decodes a quoted JS string literal `[start..end]` (including outer quotes) into its unescaped UTF-8 value.
+priv fn decode_js_string(code: str, tok: Token, strict: bool) -> str from {} fails { SyntaxError } {
+    let start = tok.start.to_u64()
+    let end = tok.end.to_u64()
+    if !tok.has_esc {
+        return code[start + 1 .. end - 1].clone()
+    }
+    let b: [u8] = code
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start + 1
+    let stop = end - 1
+    while i < stop {
+        let c = b[i]
+        if c != '\\' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= stop {
+            fail SyntaxError { message: "incomplete escape in string", offset: i }
+        }
+        let esc = b[i]
+        match esc {
+            'n' => { out.push_byte('\n'); i += 1 }
+            'r' => { out.push_byte('\r'); i += 1 }
+            't' => { out.push_byte('\t'); i += 1 }
+            'b' => { out.push_byte(0x08u8); i += 1 }
+            'f' => { out.push_byte(0x0Cu8); i += 1 }
+            'v' => { out.push_byte(0x0Bu8); i += 1 }
+            '\\' => { out.push_byte('\\'); i += 1 }
+            '\'' => { out.push_byte('\''); i += 1 }
+            '"' => { out.push_byte('"'); i += 1 }
+            '\n' => { i += 1 }
+            '\r' => {
+                if i + 1 < stop && b[i + 1] == '\n' { i += 2 } else { i += 1 }
+            }
+            '0' => {
+                if i + 1 < stop && is_ascii_digit(b[i + 1]) {
+                    if strict {
+                        fail SyntaxError { message: "octal escape sequences are not allowed in strict mode", offset: i - 1 }
+                    }
+                }
+                out.push_byte(0u8)
+                i += 1
+            }
+            '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
+                if strict {
+                    fail SyntaxError { message: "numeric escape sequences are not allowed in strict mode", offset: i - 1 }
+                }
+                out.push_byte(esc)
+                i += 1
+            }
+            'x' => {
+                if i + 2 >= stop + 1 || !is_hex_digit(b[i + 1]) || !is_hex_digit(b[i + 2]) {
+                    fail SyntaxError { message: "invalid hexadecimal escape sequence", offset: i - 1 }
+                }
+                let cp = (hex_val(b[i + 1]) << 4u32) | hex_val(b[i + 2])
+                let _ = out.push_scalar(cp)
+                i += 3
+            }
+            'u' => {
+                let (cp1, next1) = scan_unicode_escape(b, i - 1)?
+                i = next1
+                if cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32 && i + 1 < stop && b[i] == '\\' && b[i + 1] == 'u' {
+                    let (cp2, next2) = scan_unicode_escape(b, i)?
+                    if cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32 {
+                        let full = 0x10000u32 + ((cp1 - 0xD800u32) << 10u32) + (cp2 - 0xDC00u32)
+                        let _ = out.push_scalar(full)
+                        i = next2
+                        continue
+                    }
+                }
+                let safe_cp = if cp1 >= 0xD800u32 && cp1 <= 0xDFFFu32 { 0xFFFDu32 } else { cp1 }
+                let _ = out.push_scalar(safe_cp)
+            }
+            _ => {
+                if is_ls_or_ps(b, i) {
+                    i += 3
+                } else {
+                    out.push_byte(esc)
+                    i += 1
+                }
+            }
+        }
+    }
+    out.into_str() catch { _ => fail SyntaxError { message: "invalid UTF-8 in string literal", offset: start } }
+}
+
+/// Extracts identifier text, decoding `\u` escapes when `tok.has_esc` is true.
+priv fn ident_text(code: str, tok: Token) -> str from {} fails { SyntaxError } {
+    let start = tok.start.to_u64()
+    let end = tok.end.to_u64()
+    if !tok.has_esc {
+        return code[start..end].clone()
+    }
+    let b: [u8] = code
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        if b[i] == '\\' {
+            let (cp, next) = scan_unicode_escape(b, i)?
+            if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+                fail SyntaxError { message: "invalid surrogate escape in identifier", offset: i }
+            }
+            let _ = out.push_scalar(cp)
+            i = next
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    out.into_str() catch { _ => fail SyntaxError { message: "invalid UTF-8 in identifier", offset: start } }
+}
+
+// ============================================================================
+// Source Span Edits (preserving line numbers across multiline edits!)
+// ============================================================================
+
+priv struct Edit {
+    start: u32
+    end: u32
+    order: u32
+    text: str
+}
+
+priv fn count_newlines(b: [u8], from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == '\n' {
+            count += 1
+            i += 1
+        } else if c == '\r' {
+            count += 1
+            if i + 1 < to && b[i + 1] == '\n' { i += 2 } else { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+priv fn apply_edits_into(mut out: std.bytes.Bytes, code: str, mut edits: Vec<Edit>, preserve_nl: bool) {
+    edits.sort_by { a, b =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
+        else if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else { .Equal }
+    }
+    let raw: [u8] = code
+    let at: u64 = 0
+    for e in edits {
+        let s = e.start.to_u64()
+        let end = e.end.to_u64()
+        if s < at {
+            continue
+        }
+        if s > at {
+            out.push_bytes(raw[at..s])
+        }
+        out.push_str(e.text)
+        if preserve_nl && end > s {
+            let nls = count_newlines(raw, s, end)
+            for _ in 0u64..nls {
+                out.push_byte('\n')
+            }
+        }
+        at = end
+    }
+    if at < raw.len() {
+        out.push_bytes(raw[at..raw.len()])
+    }
+}
+
+// ============================================================================
+// Classic Script Transformer (`js_script` / `vk_js_script`)
+// ============================================================================
+
+/// Rewrites dynamic `import(...)` calls in a classic script to `__import(...)`.
+/// Returns `.None` if no `import(...)` is present or if the script contains fatal syntax errors.
+pub fn js_script(code: str) -> Option<str> {
+    if !code.contains("import") {
+        return .None
+    }
+    let lexed = lex_js(code, false) catch { SyntaxError { .. } => return .None }
+    let toks: [Token] = lexed.tokens
+    let n = toks.len()
+    let edits: Vec<Edit> = []
+
+    // Track brace kinds so `{ import() {} }` and `class C { import() {} }` method keys are skipped
+    // Note: in `lex_js`, an object literal `{` has a matching `}`; we distinguish method definitions
+    // `import(...) {` inside object literals and class bodies!
+    let brace_is_member_container: Vec<bool> = []
+    let i: u64 = 0
+    while i < n {
+        let t = toks[i]
+        if t.kind == .LBrace {
+            // Was this `{` an object literal or class body?
+            // Check preceding token: if `class ... {` or expression `{`, vs function/method `) {` or block
+            let is_container = if i == 0 {
+                false
+            } else {
+                let prev = toks[i - 1]
+                if prev.kind == .RParen || prev.kind == .Arrow || prev.kind == .Semi || prev.kind == .RBrace {
+                    false
+                } else if prev.kw == .Try || prev.kw == .Finally || prev.kw == .Catch || prev.kw == .Do || prev.kw == .Else || prev.kw == .Static {
+                    false
+                } else {
+                    true
+                }
+            }
+            brace_is_member_container.push(is_container)
+        } else if t.kind == .RBrace {
+            if !brace_is_member_container.is_empty() {
+                brace_is_member_container.truncate(brace_is_member_container.len() - 1)
+            }
+        } else if t.kind == .Ident && t.kw == .Import {
+            let after_member_dot = i > 0 && (toks[i - 1].kind == .Dot || toks[i - 1].kind == .QuestionDot)
+            if !after_member_dot {
+                let in_container = if !brace_is_member_container.is_empty() {
+                    brace_is_member_container[brace_is_member_container.len() - 1]
+                } else {
+                    false
+                }
+                let is_method_or_prop_key = if in_container {
+                    let prev_ok = i > 0 && (
+                        toks[i - 1].kind == .LBrace
+                        || toks[i - 1].kind == .Comma
+                        || toks[i - 1].kind == .Semi
+                        || toks[i - 1].kind == .RBrace
+                        || toks[i - 1].kind == .Star
+                        || toks[i - 1].kw == .Async
+                        || toks[i - 1].kw == .Static
+                        || toks[i - 1].kw == .Get
+                        || toks[i - 1].kw == .Set
+                        || toks[i - 1].kw == .Accessor
+                    )
+                    let next_is_prop = i + 1 < n && (toks[i + 1].kind == .Colon || toks[i + 1].kind == .Comma || toks[i + 1].kind == .RBrace || toks[i + 1].kind == .Eq)
+                    let next_is_method = i + 1 < n && toks[i + 1].kind == .LParen && (toks[i + 1].close.to_u64() + 1 < n && toks[toks[i + 1].close.to_u64() + 1].kind == .LBrace)
+                    prev_ok && (next_is_prop || next_is_method)
+                } else {
+                    false
+                }
+                if !is_method_or_prop_key {
+                    if i + 1 < n && toks[i + 1].kind == .LParen {
+                        // Validate argument is non-empty inside `import(...)`
+                        if toks[i + 1].close == (i + 2).to_u32() {
+                            return .None
+                        }
+                        let ord = edits.len().to_u32()
+                        edits.push(Edit { start: t.start, end: t.end, order: ord, text: "__import" })
+                    } else {
+                        // `import ... from` or `import.meta` in a classic script is a SyntaxError
+                        return .None
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    if edits.is_empty() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(code.len() + edits.len() * 2 + 8)
+    apply_edits_into(mut out, code, mut edits, false)
+    let s = out.into_str() catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+// ============================================================================
+// ES Module Scope-Aware Parser & Live-Binding Transformer
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum RefKind {
+    Plain
+    ShorthandProp
+    DirectCall
+    TaggedTemplate
+    WriteTarget
+    ShorthandWriteTarget
+}
+
+@derive(Copy)
+priv struct RefSite {
+    tok_idx: u32
+    scope_id: u32
+    kind: RefKind
+}
+
+@derive(Copy, Eq)
+priv enum BindMode {
+    Var
+    Lexical
+    Param
+    Import
+}
+
+priv struct Scope {
+    parent: u32
+    fn_scope: u32
+    var_names: Vec<str>
+    lex_names: Vec<str>
+}
+
+priv struct ImportSpecRecord {
+    local: str
+    imported: str
+    is_default: bool
+    is_namespace: bool
+}
+
+priv struct ImportDeclRecord {
+    span_start: u32
+    span_end: u32
+    source: str
+    specs: Vec<ImportSpecRecord>
+}
+
+@derive(Copy, Eq)
+priv enum ExportRecordKind {
+    FromNamed
+    AllStar
+    AllNamespace
+    LocalNamed
+    DeclNames
+    DefaultNamed
+    DefaultAnonFn
+    DefaultExprOrAnonClass
+}
+
+priv struct ExportPair {
+    local: str
+    exported: str
+    tok_offset: u64
+}
+
+priv struct ExportDeclRecord {
+    kind: ExportRecordKind
+    cut_start: u32
+    cut_end: u32
+    aux_pos: u32
+    end_pos: u32
+    source: str
+    single_name: str
+    pairs: Vec<ExportPair>
+}
+
+priv struct Parser {
+    code: str
+    toks: Vec<Token>
+    pos: u64
+    scopes: Vec<Scope>
+    cur_scope: u32
+    fn_depth: u32
+    awaits: bool
+    edits: Vec<Edit>
+    refs: Vec<RefSite>
+    imports: Vec<ImportDeclRecord>
+    exports: Vec<ExportDeclRecord>
+    exported_names: Set<str>
+}
+
+priv fn new_parser(code: str, move toks: Vec<Token>) -> Parser {
+    let scopes: Vec<Scope> = [Scope {
+        parent: std.u32.MAX
+        fn_scope: 0
+        var_names: []
+        lex_names: []
+    }]
+    Parser {
+        code: code.clone()
+        toks
+        pos: 0
+        scopes
+        cur_scope: 0
+        fn_depth: 0
+        awaits: false
+        edits: []
+        refs: []
+        imports: []
+        exports: []
+        exported_names: Set.new()
+    }
+}
+
+@inline
+priv fn cur(p: Parser) -> Token {
+    p.toks[p.pos]
+}
+
+@inline
+priv fn peek(p: Parser, ahead: u64) -> Token {
+    let idx = p.pos + ahead
+    if idx < p.toks.len() { p.toks[idx] } else { p.toks[p.toks.len() - 1] }
+}
+
+priv fn add_edit(mut p: Parser, start: u32, end: u32, text: str) {
+    let ord = p.edits.len().to_u32()
+    p.edits.push(Edit { start, end, order: ord, text: text.clone() })
+}
+
+priv fn push_scope(mut p: Parser, is_fn: bool) -> u32 {
+    let id = p.scopes.len().to_u32()
+    let fn_s = if is_fn { id } else { p.scopes[p.cur_scope.to_u64()].fn_scope }
+    p.scopes.push(Scope {
+        parent: p.cur_scope
+        fn_scope: fn_s
+        var_names: []
+        lex_names: []
+    })
+    p.cur_scope = id
+    id
+}
+
+priv fn declare_binding(mut p: Parser, name: str, mode: BindMode, offset: u64) fails { SyntaxError } {
+    match mode {
+        .Import | .Lexical => {
+            let sid = p.cur_scope.to_u64()
+            if p.scopes[sid].lex_names.contains(name) || p.scopes[sid].var_names.contains(name) {
+                fail SyntaxError { message: "Identifier '$name' has already been declared", offset }
+            }
+            p.scopes[sid].lex_names.push(name.clone())
+        }
+        .Param => {
+            let sid = p.cur_scope.to_u64()
+            if !p.scopes[sid].var_names.contains(name) {
+                p.scopes[sid].var_names.push(name.clone())
+            }
+        }
+        .Var => {
+            // Check no lexical binding shadows/collides along the chain up to `fn_scope`
+            let target = p.scopes[p.cur_scope.to_u64()].fn_scope
+            let walk = p.cur_scope
+            while true {
+                if p.scopes[walk.to_u64()].lex_names.contains(name) {
+                    fail SyntaxError { message: "Identifier '$name' has already been declared", offset }
+                }
+                if walk == target {
+                    break
+                }
+                walk = p.scopes[walk.to_u64()].parent
+            }
+            if !p.scopes[target.to_u64()].var_names.contains(name) {
+                p.scopes[target.to_u64()].var_names.push(name.clone())
+            }
+        }
+    }
+}
+
+priv fn register_exported_name(mut p: Parser, exported: str, offset: u64) fails { SyntaxError } {
+    if !p.exported_names.insert(exported.clone()) {
+        fail SyntaxError { message: "Duplicate export of '$exported'", offset }
+    }
+}
+
+priv fn consume_semi_or_asi(mut p: Parser) -> u32 fails { SyntaxError } {
+    let t = cur(p)
+    if t.kind == .Semi {
+        p.pos += 1
+        return t.end
+    }
+    if t.had_nl || t.kind == .RBrace || t.kind == .Eof {
+        let prev_end = if p.pos > 0 { p.toks[p.pos - 1].end } else { 0u32 }
+        return prev_end
+    }
+    fail SyntaxError { message: "expected ';' or newline", offset: t.start.to_u64() }
+}
+
+priv fn parse_binding_ident(mut p: Parser) -> (str, u64) fails { SyntaxError } {
+    let t = cur(p)
+    if t.kind != .Ident || is_strict_reserved_binding(t.kw) {
+        fail SyntaxError { message: "expected binding identifier", offset: t.start.to_u64() }
+    }
+    let name = ident_text(p.code, t)?
+    p.pos += 1
+    (name, t.start.to_u64())
+}
+
+/// Parses a `ModuleExportName` (either an `IdentifierName` or a `StringLiteral`).
+priv fn parse_module_export_name(mut p: Parser) -> (str, bool, u64) fails { SyntaxError } {
+    let t = cur(p)
+    if t.kind == .Ident {
+        let name = ident_text(p.code, t)?
+        p.pos += 1
+        return (name, false, t.start.to_u64())
+    }
+    if t.kind == .String {
+        let name = decode_js_string(p.code, t, true)?
+        p.pos += 1
+        return (name, true, t.start.to_u64())
+    }
+    fail SyntaxError { message: "expected identifier or string literal in import/export specifier", offset: t.start.to_u64() }
+}
+
+/// Parses optional `with { type: 'json', ... }` or `assert { type: 'json', ... }` clause.
+priv fn parse_optional_import_attributes(mut p: Parser) fails { SyntaxError } {
+    let t = cur(p)
+    if !t.had_nl && (t.kw == .With || t.kw == .Assert) && peek(p, 1).kind == .LBrace {
+        p.pos += 2 // consume `with`/`assert` and `{`
+        while cur(p).kind != .RBrace && cur(p).kind != .Eof {
+            let k = cur(p)
+            if k.kind != .Ident && k.kind != .String {
+                fail SyntaxError { message: "expected attribute key in import attributes", offset: k.start.to_u64() }
+            }
+            p.pos += 1
+            if cur(p).kind != .Colon {
+                fail SyntaxError { message: "expected ':' in import attributes", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+            if cur(p).kind != .String {
+                fail SyntaxError { message: "expected string value in import attributes", offset: cur(p).start.to_u64() }
+            }
+            let _ = decode_js_string(p.code, cur(p), true)?
+            p.pos += 1
+            if cur(p).kind == .Comma {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        if cur(p).kind != .RBrace {
+            fail SyntaxError { message: "expected '}' after import attributes", offset: cur(p).start.to_u64() }
+        }
+        p.pos += 1
+    }
+}
+
+priv fn parse_from_clause(mut p: Parser) -> str fails { SyntaxError } {
+    if cur(p).kw != .From {
+        fail SyntaxError { message: "expected 'from' in import/export declaration", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+    let st = cur(p)
+    if st.kind != .String {
+        fail SyntaxError { message: "expected module specifier string after 'from'", offset: st.start.to_u64() }
+    }
+    let src = decode_js_string(p.code, st, true)?
+    p.pos += 1
+    parse_optional_import_attributes(mut p)?
+    src
+}
+
+/// Parses a top-level `import` declaration (when `import` is NOT `import(` and NOT `import.meta`).
+priv fn parse_import_decl(mut p: Parser) fails { SyntaxError } {
+    let imp_tok = cur(p)
+    p.pos += 1 // consume `import`
+    let specs: Vec<ImportSpecRecord> = []
+
+    // Side-effect import: `import 'mod'`
+    if cur(p).kind == .String {
+        let src = decode_js_string(p.code, cur(p), true)?
+        p.pos += 1
+        parse_optional_import_attributes(mut p)?
+        let end_pos = consume_semi_or_asi(mut p)?
+        p.imports.push(ImportDeclRecord {
+            span_start: imp_tok.start
+            span_end: end_pos
+            source: src
+            specs
+        })
+        return
+    }
+
+    let need_more = true
+    // Optional default import `import d` or `import d, ...`
+    if cur(p).kind == .Ident {
+        let (local, off) = parse_binding_ident(mut p)?
+        declare_binding(mut p, local, .Import, off)?
+        specs.push(ImportSpecRecord {
+            local
+            imported: "default"
+            is_default: true
+            is_namespace: false
+        })
+        if cur(p).kind == .Comma {
+            p.pos += 1
+            need_more = true
+        } else {
+            need_more = false
+        }
+    }
+
+    if need_more {
+        if cur(p).kind == .Star {
+            p.pos += 1
+            if cur(p).kw != .As {
+                fail SyntaxError { message: "expected 'as' after '*' in namespace import", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+            let (local, off) = parse_binding_ident(mut p)?
+            declare_binding(mut p, local, .Import, off)?
+            specs.push(ImportSpecRecord {
+                local
+                imported: "*"
+                is_default: false
+                is_namespace: true
+            })
+        } else if cur(p).kind == .LBrace {
+            p.pos += 1
+            while cur(p).kind != .RBrace && cur(p).kind != .Eof {
+                let (imported, is_str, imp_off) = parse_module_export_name(mut p)?
+                if cur(p).kw == .As {
+                    p.pos += 1
+                    let (local, loc_off) = parse_binding_ident(mut p)?
+                    declare_binding(mut p, local, .Import, loc_off)?
+                    specs.push(ImportSpecRecord {
+                        local
+                        imported
+                        is_default: false
+                        is_namespace: false
+                    })
+                } else {
+                    if is_str {
+                        fail SyntaxError { message: "string import specifier requires 'as <ident>'", offset: imp_off }
+                    }
+                    // Verify `imported` itself is a valid strict binding identifier
+                    let prev_tok = p.toks[p.pos - 1]
+                    if is_strict_reserved_binding(prev_tok.kw) {
+                        fail SyntaxError { message: "reserved word '$imported' requires 'as <ident>'", offset: imp_off }
+                    }
+                    declare_binding(mut p, imported, .Import, imp_off)?
+                    specs.push(ImportSpecRecord {
+                        local: imported.clone()
+                        imported
+                        is_default: false
+                        is_namespace: false
+                    })
+                }
+                if cur(p).kind == .Comma {
+                    p.pos += 1
+                } else {
+                    break
+                }
+            }
+            if cur(p).kind != .RBrace {
+                fail SyntaxError { message: "expected '}' in import clause", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+        } else {
+            fail SyntaxError { message: "expected import clause after 'import'", offset: cur(p).start.to_u64() }
+        }
+    }
+
+    let src = parse_from_clause(mut p)?
+    let end_pos = consume_semi_or_asi(mut p)?
+    p.imports.push(ImportDeclRecord {
+        span_start: imp_tok.start
+        span_end: end_pos
+        source: src
+        specs
+    })
+}
+
+/// Parses a destructuring/variable binding pattern, registering every bound identifier in `p.cur_scope`
+/// and parsing any default-value or computed-key expressions!
+/// Also appends bound names into `out_names` when `collect_names` is true.
+priv fn parse_binding_pattern(mut p: Parser, mode: BindMode, collect_names: bool, mut out_names: Vec<str>) fails { SyntaxError } {
+    let t = cur(p)
+    if t.kind == .Ident {
+        let (name, off) = parse_binding_ident(mut p)?
+        declare_binding(mut p, name.clone(), mode, off)?
+        if collect_names {
+            out_names.push(name)
+        }
+        return
+    }
+    if t.kind == .LBracket {
+        p.pos += 1
+        while cur(p).kind != .RBracket && cur(p).kind != .Eof {
+            if cur(p).kind == .Comma {
+                p.pos += 1
+                continue
+            }
+            if cur(p).kind == .DotDotDot {
+                p.pos += 1
+                parse_binding_pattern(mut p, mode, collect_names, mut out_names)?
+                if cur(p).kind == .Comma {
+                    fail SyntaxError { message: "rest element must be last element in array binding pattern", offset: cur(p).start.to_u64() }
+                }
+                break
+            }
+            parse_binding_pattern(mut p, mode, collect_names, mut out_names)?
+            if cur(p).kind == .Eq {
+                p.pos += 1
+                parse_assign_expr(mut p)?
+            }
+            if cur(p).kind == .Comma {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        if cur(p).kind != .RBracket {
+            fail SyntaxError { message: "expected ']' in array destructuring pattern", offset: cur(p).start.to_u64() }
+        }
+        p.pos += 1
+        return
+    }
+    if t.kind == .LBrace {
+        p.pos += 1
+        while cur(p).kind != .RBrace && cur(p).kind != .Eof {
+            if cur(p).kind == .DotDotDot {
+                p.pos += 1
+                let (name, off) = parse_binding_ident(mut p)?
+                declare_binding(mut p, name.clone(), mode, off)?
+                if collect_names {
+                    out_names.push(name)
+                }
+                if cur(p).kind == .Comma {
+                    fail SyntaxError { message: "rest property must be last in object binding pattern", offset: cur(p).start.to_u64() }
+                }
+                break
+            }
+            if cur(p).kind == .LBracket {
+                p.pos += 1
+                parse_assign_expr(mut p)?
+                if cur(p).kind != .RBracket {
+                    fail SyntaxError { message: "expected ']' after computed property key", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                if cur(p).kind != .Colon {
+                    fail SyntaxError { message: "expected ':' after computed property key in destructuring", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                parse_binding_pattern(mut p, mode, collect_names, mut out_names)?
+                if cur(p).kind == .Eq {
+                    p.pos += 1
+                    parse_assign_expr(mut p)?
+                }
+            } else if (cur(p).kind == .Ident || cur(p).kind == .String || cur(p).kind == .Number) && peek(p, 1).kind == .Colon {
+                // `prop: pattern [= default]` -> `prop` is NOT a binding or variable reference!
+                p.pos += 2
+                parse_binding_pattern(mut p, mode, collect_names, mut out_names)?
+                if cur(p).kind == .Eq {
+                    p.pos += 1
+                    parse_assign_expr(mut p)?
+                }
+            } else if cur(p).kind == .Ident {
+                // Shorthand `{ x }` or `{ x = def }`
+                let (name, off) = parse_binding_ident(mut p)?
+                declare_binding(mut p, name.clone(), mode, off)?
+                if collect_names {
+                    out_names.push(name)
+                }
+                if cur(p).kind == .Eq {
+                    p.pos += 1
+                    parse_assign_expr(mut p)?
+                }
+            } else {
+                fail SyntaxError { message: "invalid property in object destructuring pattern", offset: cur(p).start.to_u64() }
+            }
+            if cur(p).kind == .Comma {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        if cur(p).kind != .RBrace {
+            fail SyntaxError { message: "expected '}' in object destructuring pattern", offset: cur(p).start.to_u64() }
+        }
+        p.pos += 1
+        return
+    }
+    fail SyntaxError { message: "expected binding pattern", offset: t.start.to_u64() }
+}
+
+/// Parses an assignment target pattern (`({ a, b: [c = 1] } = obj)` or `for ({ a } of xs)`).
+priv fn parse_assignment_target_pattern(mut p: Parser) fails { SyntaxError } {
+    let t = cur(p)
+    if t.kind == .LBracket {
+        p.pos += 1
+        while cur(p).kind != .RBracket && cur(p).kind != .Eof {
+            if cur(p).kind == .Comma {
+                p.pos += 1
+                continue
+            }
+            if cur(p).kind == .DotDotDot {
+                p.pos += 1
+                parse_assignment_target_pattern(mut p)?
+                break
+            }
+            parse_assignment_target_pattern(mut p)?
+            if cur(p).kind == .Eq {
+                p.pos += 1
+                parse_assign_expr(mut p)?
+            }
+            if cur(p).kind == .Comma {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        if cur(p).kind != .RBracket {
+            fail SyntaxError { message: "expected ']' in destructuring assignment", offset: cur(p).start.to_u64() }
+        }
+        p.pos += 1
+        return
+    }
+    if t.kind == .LBrace {
+        p.pos += 1
+        while cur(p).kind != .RBrace && cur(p).kind != .Eof {
+            if cur(p).kind == .DotDotDot {
+                p.pos += 1
+                parse_assignment_target_pattern(mut p)?
+                break
+            }
+            if cur(p).kind == .LBracket {
+                p.pos += 1
+                parse_assign_expr(mut p)?
+                if cur(p).kind != .RBracket {
+                    fail SyntaxError { message: "expected ']' after computed key", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                if cur(p).kind != .Colon {
+                    fail SyntaxError { message: "expected ':' after computed key in assignment pattern", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                parse_assignment_target_pattern(mut p)?
+                if cur(p).kind == .Eq {
+                    p.pos += 1
+                    parse_assign_expr(mut p)?
+                }
+            } else if (cur(p).kind == .Ident || cur(p).kind == .String || cur(p).kind == .Number) && peek(p, 1).kind == .Colon {
+                p.pos += 2
+                parse_assignment_target_pattern(mut p)?
+                if cur(p).kind == .Eq {
+                    p.pos += 1
+                    parse_assign_expr(mut p)?
+                }
+            } else if cur(p).kind == .Ident {
+                if is_strict_reserved_binding(cur(p).kw) {
+                    fail SyntaxError { message: "invalid identifier in destructuring assignment", offset: cur(p).start.to_u64() }
+                }
+                p.refs.push(RefSite {
+                    tok_idx: p.pos.to_u32()
+                    scope_id: p.cur_scope
+                    kind: .ShorthandWriteTarget
+                })
+                p.pos += 1
+                if cur(p).kind == .Eq {
+                    p.pos += 1
+                    parse_assign_expr(mut p)?
+                }
+            } else {
+                fail SyntaxError { message: "invalid property in object destructuring assignment", offset: cur(p).start.to_u64() }
+            }
+            if cur(p).kind == .Comma {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        if cur(p).kind != .RBrace {
+            fail SyntaxError { message: "expected '}' in destructuring assignment", offset: cur(p).start.to_u64() }
+        }
+        p.pos += 1
+        return
+    }
+    // Simple target: identifier or member expression (`obj.prop` / `arr[i]` / `(x)`)
+    let unwrap_parens: u64 = 0
+    while cur(p).kind == .LParen {
+        unwrap_parens += 1
+        p.pos += 1
+    }
+    if cur(p).kind == .Ident && !is_strict_reserved_binding(cur(p).kw) {
+        let id_pos = p.pos.to_u32()
+        p.pos += 1
+        for _ in 0u64..unwrap_parens {
+            if cur(p).kind == .RParen { p.pos += 1 }
+        }
+        if cur(p).kind == .Dot || cur(p).kind == .LBracket {
+            // Mutating a property on `id` (`ns.x = 1`), so `id` itself is a `.Plain` read!
+            p.refs.push(RefSite { tok_idx: id_pos, scope_id: p.cur_scope, kind: .Plain })
+            parse_postfix_tail(mut p, false)?
+        } else {
+            p.refs.push(RefSite { tok_idx: id_pos, scope_id: p.cur_scope, kind: .WriteTarget })
+        }
+        return
+    }
+    parse_lhs_expr(mut p)?
+    for _ in 0u64..unwrap_parens {
+        if cur(p).kind == .RParen { p.pos += 1 }
+    }
+}
+
+/// Parses `(param1, { param2 = def }, ...rest)` into the ALREADY-active function/arrow scope.
+priv fn parse_formal_params(mut p: Parser) fails { SyntaxError } {
+    if cur(p).kind != .LParen {
+        fail SyntaxError { message: "expected '(' for parameter list", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+    let dummy: Vec<str> = []
+    while cur(p).kind != .RParen && cur(p).kind != .Eof {
+        if cur(p).kind == .DotDotDot {
+            p.pos += 1
+            parse_binding_pattern(mut p, .Param, false, mut dummy)?
+            if cur(p).kind == .Comma {
+                fail SyntaxError { message: "rest parameter must be last formal parameter", offset: cur(p).start.to_u64() }
+            }
+            break
+        }
+        parse_binding_pattern(mut p, .Param, false, mut dummy)?
+        if cur(p).kind == .Eq {
+            p.pos += 1
+            parse_assign_expr(mut p)?
+        }
+        if cur(p).kind == .Comma {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    if cur(p).kind != .RParen {
+        fail SyntaxError { message: "expected ')' after formal parameters", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+}
+
+/// Parses `{ stmt* }` into the ALREADY-active scope.
+priv fn parse_block_body_in_current_scope(mut p: Parser) fails { SyntaxError } {
+    if cur(p).kind != .LBrace {
+        fail SyntaxError { message: "expected '{'", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+    while cur(p).kind != .RBrace && cur(p).kind != .Eof {
+        parse_stmt(mut p, false)?
+    }
+    if cur(p).kind != .RBrace {
+        fail SyntaxError { message: "expected '}'", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+}
+
+/// Parses `(params) { body }` of a function, method, getter, setter, or constructor.
+priv fn parse_fn_params_and_body(mut p: Parser, self_name: Option<str>) fails { SyntaxError } {
+    let saved_scope = p.cur_scope
+    let _ = push_scope(mut p, true)
+    if self_name is .Some(n) {
+        // Named function expression binds its own name inside its scope
+        let sid = p.cur_scope.to_u64()
+        p.scopes[sid].var_names.push(n.clone())
+    }
+    p.fn_depth += 1
+    parse_formal_params(mut p)?
+    parse_block_body_in_current_scope(mut p)?
+    p.fn_depth -= 1
+    p.cur_scope = saved_scope
+}
+
+/// Parses `[async] function [*] [name](params) { body }`.
+/// Returns `(Option<name>, lparen_byte_offset)`.
+priv fn parse_function(mut p: Parser, is_decl: bool, allow_anon: bool) -> (Option<str>, u32) from {} fails { SyntaxError } {
+    if cur(p).kw == .Async {
+        p.pos += 1
+    }
+    if cur(p).kw != .Function {
+        fail SyntaxError { message: "expected 'function'", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+    if cur(p).kind == .Star {
+        p.pos += 1
+    }
+    let fn_name: Option<str> = if cur(p).kind == .Ident {
+        let (name, off) = parse_binding_ident(mut p)?
+        if is_decl {
+            declare_binding(mut p, name, .Lexical, off)?
+        }
+        .Some(name)
+    } else {
+        if !allow_anon {
+            fail SyntaxError { message: "function declaration requires a name", offset: cur(p).start.to_u64() }
+        }
+        .None
+    }
+    let lparen_start = cur(p).start
+    let self_name: Option<str> = if is_decl { .None } else { fn_name.clone() }
+    parse_fn_params_and_body(mut p, self_name)?
+    (fn_name, lparen_start)
+}
+
+priv fn parse_decorators(mut p: Parser) fails { SyntaxError } {
+    while cur(p).kind == .At {
+        p.pos += 1
+        parse_lhs_expr(mut p)?
+    }
+}
+
+/// Parses `class [Name] [extends LeftHandSideExpr] { ... }`.
+/// Returns `(Option<name>, class_end_byte_offset)`.
+priv fn parse_class(mut p: Parser, is_decl: bool, allow_anon: bool) -> (Option<str>, u32) from {} fails { SyntaxError } {
+    parse_decorators(mut p)?
+    if cur(p).kw != .Class {
+        fail SyntaxError { message: "expected 'class'", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+    let cls_name: Option<str> = if cur(p).kind == .Ident && cur(p).kw != .Extends {
+        let (name, off) = parse_binding_ident(mut p)?
+        if is_decl {
+            declare_binding(mut p, name, .Lexical, off)?
+        }
+        .Some(name)
+    } else {
+        if !allow_anon {
+            fail SyntaxError { message: "class declaration requires a name", offset: cur(p).start.to_u64() }
+        }
+        .None
+    }
+
+    let saved_scope = p.cur_scope
+    let _ = push_scope(mut p, false)
+    if !is_decl {
+        if cls_name is .Some(n) {
+            p.scopes[p.cur_scope.to_u64()].lex_names.push(n.clone())
+        }
+    }
+
+    if cur(p).kw == .Extends {
+        p.pos += 1
+        parse_lhs_expr(mut p)?
+    }
+    if cur(p).kind != .LBrace {
+        fail SyntaxError { message: "expected '{' for class body", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+    while cur(p).kind != .RBrace && cur(p).kind != .Eof {
+        if cur(p).kind == .Semi {
+            p.pos += 1
+            continue
+        }
+        parse_decorators(mut p)?
+        // `static { ... }` block
+        if cur(p).kw == .Static && peek(p, 1).kind == .LBrace {
+            p.pos += 1
+            let blk_saved = p.cur_scope
+            let _ = push_scope(mut p, true)
+            p.fn_depth += 1
+            parse_block_body_in_current_scope(mut p)?
+            p.fn_depth -= 1
+            p.cur_scope = blk_saved
+            continue
+        }
+        // Class member modifiers (`static`, `async`, `get`, `set`, `accessor`, `*`)
+        // Careful: a modifier followed by `(`, `=`, `;`, `}` or newline before key might be the member name itself!
+        if cur(p).kw == .Static && peek(p, 1).kind != .LParen && peek(p, 1).kind != .Eq && peek(p, 1).kind != .Semi && peek(p, 1).kind != .RBrace {
+            p.pos += 1
+        }
+        if cur(p).kw == .Accessor && !peek(p, 1).had_nl && peek(p, 1).kind != .LParen && peek(p, 1).kind != .Eq && peek(p, 1).kind != .Semi && peek(p, 1).kind != .RBrace {
+            p.pos += 1
+        }
+        if cur(p).kw == .Async && !peek(p, 1).had_nl && peek(p, 1).kind != .LParen && peek(p, 1).kind != .Eq && peek(p, 1).kind != .Semi && peek(p, 1).kind != .RBrace {
+            p.pos += 1
+        }
+        if (cur(p).kw == .Get || cur(p).kw == .Set) && peek(p, 1).kind != .LParen && peek(p, 1).kind != .Eq && peek(p, 1).kind != .Semi && peek(p, 1).kind != .RBrace {
+            p.pos += 1
+        }
+        if cur(p).kind == .Star {
+            p.pos += 1
+        }
+        // Property / method key
+        if cur(p).kind == .LBracket {
+            p.pos += 1
+            parse_assign_expr(mut p)?
+            if cur(p).kind != .RBracket {
+                fail SyntaxError { message: "expected ']' in class computed key", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+        } else if cur(p).kind == .Ident || cur(p).kind == .PrivateIdent || cur(p).kind == .String || cur(p).kind == .Number {
+            p.pos += 1
+        } else {
+            fail SyntaxError { message: "expected class member name", offset: cur(p).start.to_u64() }
+        }
+
+        if cur(p).kind == .LParen {
+            parse_fn_params_and_body(mut p, .None)?
+        } else {
+            if cur(p).kind == .Eq {
+                p.pos += 1
+                p.fn_depth += 1
+                parse_assign_expr(mut p)?
+                p.fn_depth -= 1
+            }
+            let _ = consume_semi_or_asi(mut p)?
+        }
+    }
+    if cur(p).kind != .RBrace {
+        fail SyntaxError { message: "expected '}' at end of class body", offset: cur(p).start.to_u64() }
+    }
+    let end_byte = cur(p).end
+    p.pos += 1
+    p.cur_scope = saved_scope
+    (cls_name, end_byte)
+}
+
+/// Parses `var` / `let` / `const` / `using` declarator list (after keyword has been consumed).
+priv fn parse_var_declarators(mut p: Parser, mode: BindMode, collect_names: bool, mut out_names: Vec<str>, in_for_head: bool) fails { SyntaxError } {
+    while true {
+        parse_binding_pattern(mut p, mode, collect_names, mut out_names)?
+        if cur(p).kind == .Eq {
+            p.pos += 1
+            parse_assign_expr(mut p)?
+        } else if !in_for_head && mode == .Lexical && p.toks[p.pos - 1].kind != .Ident {
+            // Destructuring declarator outside `for (... of/in ...)` requires initializer
+            fail SyntaxError { message: "missing initializer in destructuring declaration", offset: cur(p).start.to_u64() }
+        }
+        if cur(p).kind == .Comma {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+/// Parses a top-level `export` declaration.
+priv fn parse_export_decl(mut p: Parser) fails { SyntaxError } {
+    let exp_tok = cur(p)
+    p.pos += 1 // consume `export`
+    let t = cur(p)
+
+    // 1. `export * from 'x'` or `export * as ns from 'x'`
+    if t.kind == .Star {
+        p.pos += 1
+        if cur(p).kw == .As {
+            p.pos += 1
+            let (exported, _, off) = parse_module_export_name(mut p)?
+            register_exported_name(mut p, exported, off)?
+            let src = parse_from_clause(mut p)?
+            let end_pos = consume_semi_or_asi(mut p)?
+            p.exports.push(ExportDeclRecord {
+                kind: .AllNamespace
+                cut_start: exp_tok.start
+                cut_end: end_pos
+                aux_pos: 0
+                end_pos
+                source: src
+                single_name: exported
+                pairs: []
+            })
+        } else {
+            let src = parse_from_clause(mut p)?
+            let end_pos = consume_semi_or_asi(mut p)?
+            p.exports.push(ExportDeclRecord {
+                kind: .AllStar
+                cut_start: exp_tok.start
+                cut_end: end_pos
+                aux_pos: 0
+                end_pos
+                source: src
+                single_name: ""
+                pairs: []
+            })
+        }
+        return
+    }
+
+    // 2. `export { a, b as c } [from 'x']`
+    if t.kind == .LBrace {
+        p.pos += 1
+        let pairs: Vec<ExportPair> = []
+        let had_string_local = false
+        let first_str_off: u64 = 0
+        while cur(p).kind != .RBrace && cur(p).kind != .Eof {
+            let (local, local_is_str, loc_off) = parse_module_export_name(mut p)?
+            if local_is_str && !had_string_local {
+                had_string_local = true
+                first_str_off = loc_off
+            }
+            let (exported, exp_off) = if cur(p).kw == .As {
+                p.pos += 1
+                let (ex, _, eo) = parse_module_export_name(mut p)?
+                (ex, eo)
+            } else {
+                (local.clone(), loc_off)
+            }
+            register_exported_name(mut p, exported, exp_off)?
+            pairs.push(ExportPair { local, exported, tok_offset: loc_off })
+            if cur(p).kind == .Comma {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        if cur(p).kind != .RBrace {
+            fail SyntaxError { message: "expected '}' in export clause", offset: cur(p).start.to_u64() }
+        }
+        p.pos += 1
+        if cur(p).kw == .From {
+            let src = parse_from_clause(mut p)?
+            let end_pos = consume_semi_or_asi(mut p)?
+            p.exports.push(ExportDeclRecord {
+                kind: .FromNamed
+                cut_start: exp_tok.start
+                cut_end: end_pos
+                aux_pos: 0
+                end_pos
+                source: src
+                single_name: ""
+                pairs
+            })
+        } else {
+            if had_string_local {
+                fail SyntaxError { message: "string literal export name requires 'from' clause", offset: first_str_off }
+            }
+            let end_pos = consume_semi_or_asi(mut p)?
+            p.exports.push(ExportDeclRecord {
+                kind: .LocalNamed
+                cut_start: exp_tok.start
+                cut_end: end_pos
+                aux_pos: 0
+                end_pos
+                source: ""
+                single_name: ""
+                pairs
+            })
+        }
+        return
+    }
+
+    // 3. `export var/let/const ...`
+    if t.kw == .Var || t.kw == .Let || t.kw == .Const {
+        let mode = if t.kw == .Var { BindMode.Var } else { BindMode.Lexical }
+        let decl_start = t.start
+        p.pos += 1
+        let names: Vec<str> = []
+        parse_var_declarators(mut p, mode, true, mut names, false)?
+        let _ = consume_semi_or_asi(mut p)?
+        let pairs: Vec<ExportPair> = []
+        for nm in move names {
+            register_exported_name(mut p, nm, decl_start.to_u64())?
+            pairs.push(ExportPair { local: nm.clone(), exported: nm, tok_offset: decl_start.to_u64() })
+        }
+        p.exports.push(ExportDeclRecord {
+            kind: .DeclNames
+            cut_start: exp_tok.start
+            cut_end: decl_start
+            aux_pos: 0
+            end_pos: decl_start
+            source: ""
+            single_name: ""
+            pairs
+        })
+        return
+    }
+
+    // 4. `export function ...` or `export async function ...`
+    if t.kw == .Function || (t.kw == .Async && !peek(p, 1).had_nl && peek(p, 1).kw == .Function) {
+        let decl_start = t.start
+        let (opt_name, _) = parse_function(mut p, true, false)?
+        let let_name = opt_name ?? ""
+        register_exported_name(mut p, let_name.clone(), decl_start.to_u64())?
+        p.exports.push(ExportDeclRecord {
+            kind: .DeclNames
+            cut_start: exp_tok.start
+            cut_end: decl_start
+            aux_pos: 0
+            end_pos: decl_start
+            source: ""
+            single_name: ""
+            pairs: [ExportPair { local: let_name.clone(), exported: let_name, tok_offset: decl_start.to_u64() }]
+        })
+        return
+    }
+
+    // 5. `export [@dec] class ...`
+    if t.kw == .Class || t.kind == .At {
+        let decl_start = t.start
+        let (opt_name, _) = parse_class(mut p, true, false)?
+        let let_name = opt_name ?? ""
+        register_exported_name(mut p, let_name.clone(), decl_start.to_u64())?
+        p.exports.push(ExportDeclRecord {
+            kind: .DeclNames
+            cut_start: exp_tok.start
+            cut_end: decl_start
+            aux_pos: 0
+            end_pos: decl_start
+            source: ""
+            single_name: ""
+            pairs: [ExportPair { local: let_name.clone(), exported: let_name, tok_offset: decl_start.to_u64() }]
+        })
+        return
+    }
+
+    // 6. `export default ...`
+    if t.kw == .Default {
+        register_exported_name(mut p, "default", t.start.to_u64())?
+        p.pos += 1
+        let inner = cur(p)
+        // 6a. `export default [async] function [*] [Name](...) {}`
+        if inner.kw == .Function || (inner.kw == .Async && !peek(p, 1).had_nl && peek(p, 1).kw == .Function) {
+            let inner_start = inner.start
+            let (opt_name, lparen_start) = parse_function(mut p, true, true)?
+            if opt_name is .Some(fn_name) {
+                p.exports.push(ExportDeclRecord {
+                    kind: .DefaultNamed
+                    cut_start: exp_tok.start
+                    cut_end: inner_start
+                    aux_pos: 0
+                    end_pos: inner_start
+                    source: ""
+                    single_name: fn_name
+                    pairs: []
+                })
+            } else {
+                p.exports.push(ExportDeclRecord {
+                    kind: .DefaultAnonFn
+                    cut_start: exp_tok.start
+                    cut_end: inner_start
+                    aux_pos: lparen_start
+                    end_pos: lparen_start
+                    source: ""
+                    single_name: ""
+                    pairs: []
+                })
+            }
+            return
+        }
+        // 6b. `export default [@dec] class [Name] ... {}`
+        if inner.kw == .Class || inner.kind == .At {
+            let inner_start = inner.start
+            let (opt_name, cls_end) = parse_class(mut p, true, true)?
+            if opt_name is .Some(cls_name) {
+                p.exports.push(ExportDeclRecord {
+                    kind: .DefaultNamed
+                    cut_start: exp_tok.start
+                    cut_end: inner_start
+                    aux_pos: 0
+                    end_pos: cls_end
+                    source: ""
+                    single_name: cls_name
+                    pairs: []
+                })
+            } else {
+                let stmt_end = if cur(p).kind == .Semi {
+                    let se = cur(p).end
+                    p.pos += 1
+                    se
+                } else {
+                    cls_end
+                }
+                p.exports.push(ExportDeclRecord {
+                    kind: .DefaultExprOrAnonClass
+                    cut_start: exp_tok.start
+                    cut_end: inner_start
+                    aux_pos: cls_end
+                    end_pos: stmt_end
+                    source: ""
+                    single_name: ""
+                    pairs: []
+                })
+            }
+            return
+        }
+        // 6c. `export default AssignmentExpression [;]`
+        let inner_start = inner.start
+        parse_assign_expr(mut p)?
+        let expr_end = p.toks[p.pos - 1].end
+        let stmt_end = consume_semi_or_asi(mut p)?
+        p.exports.push(ExportDeclRecord {
+            kind: .DefaultExprOrAnonClass
+            cut_start: exp_tok.start
+            cut_end: inner_start
+            aux_pos: expr_end
+            end_pos: stmt_end
+            source: ""
+            single_name: ""
+            pairs: []
+        })
+        return
+    }
+
+    fail SyntaxError { message: "unexpected token after 'export'", offset: t.start.to_u64() }
+}
+
+/// Checks if `for ( ... )` header has a top-level `;` (C-style `for (;;)` vs `for (lhs in/of rhs)`).
+priv fn for_header_has_semi(p: Parser, lparen_pos: u64) -> bool {
+    let close_pos = p.toks[lparen_pos].close.to_u64()
+    let k = lparen_pos + 1
+    while k < close_pos {
+        let tk = p.toks[k]
+        if tk.kind == .Semi {
+            return true
+        }
+        if tk.kind == .LParen || tk.kind == .LBracket || tk.kind == .LBrace || tk.kind == .TemplateHead {
+            k = tk.close.to_u64() + 1
+            continue
+        }
+        k += 1
+    }
+    false
+}
+
+/// Checks if `using` at current position starts a `using x = ...` declaration.
+priv fn is_using_decl_at(p: Parser, offset_ahead: u64) -> bool {
+    let t = peek(p, offset_ahead)
+    if t.kw != .Using {
+        return false
+    }
+    let nx = peek(p, offset_ahead + 1)
+    !nx.had_nl && nx.kind == .Ident && !is_strict_reserved_binding(nx.kw)
+}
+
+/// Parses any statement or declaration (`allow_import_export` is true ONLY at module top-level!).
+priv fn parse_stmt(mut p: Parser, allow_import_export: bool) fails { SyntaxError } {
+    let t = cur(p)
+    match t.kind {
+        .Semi => {
+            p.pos += 1
+            return
+        }
+        .LBrace => {
+            let saved = p.cur_scope
+            let _ = push_scope(mut p, false)
+            parse_block_body_in_current_scope(mut p)?
+            p.cur_scope = saved
+            return
+        }
+        .At => {
+            // Decorated class declaration
+            let _ = parse_class(mut p, true, false)?
+            return
+        }
+        .Eof => return
+        _ => {}
+    }
+
+    if t.kind == .Ident {
+        // Statement label `label: stmt`
+        if peek(p, 1).kind == .Colon {
+            p.pos += 2
+            parse_stmt(mut p, false)?
+            return
+        }
+
+        match t.kw {
+            .Import => {
+                let nx = peek(p, 1)
+                if nx.kind != .LParen && nx.kind != .Dot {
+                    if !allow_import_export {
+                        fail SyntaxError { message: "'import' declaration may only appear at top level of a module", offset: t.start.to_u64() }
+                    }
+                    parse_import_decl(mut p)?
+                    return
+                }
+            }
+            .Export => {
+                if !allow_import_export {
+                    fail SyntaxError { message: "'export' declaration may only appear at top level of a module", offset: t.start.to_u64() }
+                }
+                parse_export_decl(mut p)?
+                return
+            }
+            .Var | .Let | .Const => {
+                let mode = if t.kw == .Var { BindMode.Var } else { BindMode.Lexical }
+                p.pos += 1
+                let dummy: Vec<str> = []
+                parse_var_declarators(mut p, mode, false, mut dummy, false)?
+                let _ = consume_semi_or_asi(mut p)?
+                return
+            }
+            .Using => {
+                if is_using_decl_at(p, 0) {
+                    p.pos += 1
+                    let dummy: Vec<str> = []
+                    parse_var_declarators(mut p, .Lexical, false, mut dummy, false)?
+                    let _ = consume_semi_or_asi(mut p)?
+                    return
+                }
+            }
+            .Await => {
+                // `await using x = ...`
+                if !peek(p, 1).had_nl && is_using_decl_at(p, 1) {
+                    if p.fn_depth == 0 { p.awaits = true }
+                    p.pos += 2
+                    let dummy: Vec<str> = []
+                    parse_var_declarators(mut p, .Lexical, false, mut dummy, false)?
+                    let _ = consume_semi_or_asi(mut p)?
+                    return
+                }
+            }
+            .Function => {
+                let _ = parse_function(mut p, true, false)?
+                return
+            }
+            .Async => {
+                if !peek(p, 1).had_nl && peek(p, 1).kw == .Function {
+                    let _ = parse_function(mut p, true, false)?
+                    return
+                }
+            }
+            .Class => {
+                let _ = parse_class(mut p, true, false)?
+                return
+            }
+            .If => {
+                p.pos += 1
+                if cur(p).kind != .LParen {
+                    fail SyntaxError { message: "expected '(' after 'if'", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                parse_expr(mut p)?
+                if cur(p).kind != .RParen {
+                    fail SyntaxError { message: "expected ')' after 'if' condition", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                parse_stmt(mut p, false)?
+                if cur(p).kw == .Else {
+                    p.pos += 1
+                    parse_stmt(mut p, false)?
+                }
+                return
+            }
+            .While => {
+                p.pos += 1
+                if cur(p).kind != .LParen {
+                    fail SyntaxError { message: "expected '(' after 'while'", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                parse_expr(mut p)?
+                if cur(p).kind != .RParen {
+                    fail SyntaxError { message: "expected ')' after 'while' condition", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                parse_stmt(mut p, false)?
+                return
+            }
+            .Do => {
+                p.pos += 1
+                parse_stmt(mut p, false)?
+                if cur(p).kw != .While {
+                    fail SyntaxError { message: "expected 'while' after 'do' body", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                if cur(p).kind != .LParen {
+                    fail SyntaxError { message: "expected '(' after 'do ... while'", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                parse_expr(mut p)?
+                if cur(p).kind != .RParen {
+                    fail SyntaxError { message: "expected ')' after 'do ... while' condition", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                if cur(p).kind == .Semi {
+                    p.pos += 1
+                }
+                return
+            }
+            .For => {
+                p.pos += 1
+                if cur(p).kw == .Await {
+                    if p.fn_depth == 0 { p.awaits = true }
+                    p.pos += 1
+                }
+                if cur(p).kind != .LParen {
+                    fail SyntaxError { message: "expected '(' after 'for'", offset: cur(p).start.to_u64() }
+                }
+                let lparen_idx = p.pos
+                let is_c_for = for_header_has_semi(p, lparen_idx)
+                let saved = p.cur_scope
+                let _ = push_scope(mut p, false)
+                p.pos += 1 // consume `(`
+
+                if is_c_for {
+                    if cur(p).kind != .Semi {
+                        let hd = cur(p)
+                        if hd.kw == .Var || hd.kw == .Let || hd.kw == .Const {
+                            let mode = if hd.kw == .Var { BindMode.Var } else { BindMode.Lexical }
+                            p.pos += 1
+                            let dummy: Vec<str> = []
+                            parse_var_declarators(mut p, mode, false, mut dummy, true)?
+                        } else if is_using_decl_at(p, 0) {
+                            p.pos += 1
+                            let dummy: Vec<str> = []
+                            parse_var_declarators(mut p, .Lexical, false, mut dummy, true)?
+                        } else if hd.kw == .Await && !peek(p, 1).had_nl && is_using_decl_at(p, 1) {
+                            if p.fn_depth == 0 { p.awaits = true }
+                            p.pos += 2
+                            let dummy: Vec<str> = []
+                            parse_var_declarators(mut p, .Lexical, false, mut dummy, true)?
+                        } else {
+                            parse_expr(mut p)?
+                        }
+                    }
+                    if cur(p).kind != .Semi {
+                        fail SyntaxError { message: "expected ';' in 'for' header", offset: cur(p).start.to_u64() }
+                    }
+                    p.pos += 1
+                    if cur(p).kind != .Semi {
+                        parse_expr(mut p)?
+                    }
+                    if cur(p).kind != .Semi {
+                        fail SyntaxError { message: "expected second ';' in 'for' header", offset: cur(p).start.to_u64() }
+                    }
+                    p.pos += 1
+                    if cur(p).kind != .RParen {
+                        parse_expr(mut p)?
+                    }
+                } else {
+                    // `for (lhs in rhs)` or `for (lhs of rhs)`
+                    let hd = cur(p)
+                    let dummy: Vec<str> = []
+                    if hd.kw == .Var || hd.kw == .Let || hd.kw == .Const {
+                        let mode = if hd.kw == .Var { BindMode.Var } else { BindMode.Lexical }
+                        p.pos += 1
+                        parse_binding_pattern(mut p, mode, false, mut dummy)?
+                        if cur(p).kind == .Eq {
+                            p.pos += 1
+                            parse_assign_expr(mut p)?
+                        }
+                    } else if is_using_decl_at(p, 0) {
+                        p.pos += 1
+                        parse_binding_pattern(mut p, .Lexical, false, mut dummy)?
+                    } else if hd.kw == .Await && !peek(p, 1).had_nl && is_using_decl_at(p, 1) {
+                        if p.fn_depth == 0 { p.awaits = true }
+                        p.pos += 2
+                        parse_binding_pattern(mut p, .Lexical, false, mut dummy)?
+                    } else {
+                        parse_assignment_target_pattern(mut p)?
+                    }
+                    let op_tok = cur(p)
+                    if op_tok.kw != .In && op_tok.kw != .Of {
+                        fail SyntaxError { message: "expected 'in' or 'of' in 'for' loop", offset: op_tok.start.to_u64() }
+                    }
+                    p.pos += 1
+                    if op_tok.kw == .Of {
+                        parse_assign_expr(mut p)?
+                    } else {
+                        parse_expr(mut p)?
+                    }
+                }
+
+                if cur(p).kind != .RParen {
+                    fail SyntaxError { message: "expected ')' after 'for' header", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                parse_stmt(mut p, false)?
+                p.cur_scope = saved
+                return
+            }
+            .Switch => {
+                p.pos += 1
+                if cur(p).kind != .LParen {
+                    fail SyntaxError { message: "expected '(' after 'switch'", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                parse_expr(mut p)?
+                if cur(p).kind != .RParen {
+                    fail SyntaxError { message: "expected ')' after 'switch' discriminant", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                if cur(p).kind != .LBrace {
+                    fail SyntaxError { message: "expected '{' for 'switch' body", offset: cur(p).start.to_u64() }
+                }
+                let saved = p.cur_scope
+                let _ = push_scope(mut p, false)
+                p.pos += 1
+                while cur(p).kind != .RBrace && cur(p).kind != .Eof {
+                    if cur(p).kw == .Case {
+                        p.pos += 1
+                        parse_expr(mut p)?
+                        if cur(p).kind != .Colon {
+                            fail SyntaxError { message: "expected ':' after 'case' expression", offset: cur(p).start.to_u64() }
+                        }
+                        p.pos += 1
+                    } else if cur(p).kw == .Default {
+                        p.pos += 1
+                        if cur(p).kind != .Colon {
+                            fail SyntaxError { message: "expected ':' after 'default'", offset: cur(p).start.to_u64() }
+                        }
+                        p.pos += 1
+                    } else {
+                        parse_stmt(mut p, false)?
+                    }
+                }
+                if cur(p).kind != .RBrace {
+                    fail SyntaxError { message: "expected '}' after 'switch' body", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+                p.cur_scope = saved
+                return
+            }
+            .Return => {
+                p.pos += 1
+                if !cur(p).had_nl && cur(p).kind != .Semi && cur(p).kind != .RBrace && cur(p).kind != .Eof {
+                    parse_expr(mut p)?
+                }
+                let _ = consume_semi_or_asi(mut p)?
+                return
+            }
+            .Throw => {
+                p.pos += 1
+                if cur(p).had_nl {
+                    fail SyntaxError { message: "illegal newline after 'throw'", offset: cur(p).start.to_u64() }
+                }
+                parse_expr(mut p)?
+                let _ = consume_semi_or_asi(mut p)?
+                return
+            }
+            .Break | .Continue => {
+                p.pos += 1
+                // Optional target label (NOT a variable reference!)
+                if !cur(p).had_nl && cur(p).kind == .Ident {
+                    p.pos += 1
+                }
+                let _ = consume_semi_or_asi(mut p)?
+                return
+            }
+            .Try => {
+                p.pos += 1
+                let saved1 = p.cur_scope
+                let _ = push_scope(mut p, false)
+                parse_block_body_in_current_scope(mut p)?
+                p.cur_scope = saved1
+                let has_catch_or_finally = false
+                if cur(p).kw == .Catch {
+                    has_catch_or_finally = true
+                    p.pos += 1
+                    let saved_c = p.cur_scope
+                    let _ = push_scope(mut p, false)
+                    if cur(p).kind == .LParen {
+                        p.pos += 1
+                        let dummy: Vec<str> = []
+                        parse_binding_pattern(mut p, .Lexical, false, mut dummy)?
+                        if cur(p).kind != .RParen {
+                            fail SyntaxError { message: "expected ')' after 'catch' parameter", offset: cur(p).start.to_u64() }
+                        }
+                        p.pos += 1
+                    }
+                    parse_block_body_in_current_scope(mut p)?
+                    p.cur_scope = saved_c
+                }
+                if cur(p).kw == .Finally {
+                    has_catch_or_finally = true
+                    p.pos += 1
+                    let saved_f = p.cur_scope
+                    let _ = push_scope(mut p, false)
+                    parse_block_body_in_current_scope(mut p)?
+                    p.cur_scope = saved_f
+                }
+                if !has_catch_or_finally {
+                    fail SyntaxError { message: "missing 'catch' or 'finally' after 'try'", offset: cur(p).start.to_u64() }
+                }
+                return
+            }
+            .Debugger => {
+                p.pos += 1
+                let _ = consume_semi_or_asi(mut p)?
+                return
+            }
+            .With => {
+                fail SyntaxError { message: "'with' statements are not allowed in strict mode / ES modules", offset: t.start.to_u64() }
+            }
+            _ => {}
+        }
+    }
+
+    // Expression statement
+    parse_expr(mut p)?
+    let _ = consume_semi_or_asi(mut p)?
+}
+
+/// Parses comma-separated expressions (`a, b, c`).
+priv fn parse_expr(mut p: Parser) fails { SyntaxError } {
+    parse_assign_expr(mut p)?
+    while cur(p).kind == .Comma {
+        p.pos += 1
+        parse_assign_expr(mut p)?
+    }
+}
+
+/// Parses an arrow function body (`{ stmts }` or `AssignmentExpression`) inside an already-pushed arrow scope.
+priv fn parse_arrow_body(mut p: Parser) fails { SyntaxError } {
+    if cur(p).kind != .Arrow || cur(p).had_nl {
+        fail SyntaxError { message: "expected '=>' on same line as arrow parameters", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+    p.fn_depth += 1
+    if cur(p).kind == .LBrace {
+        parse_block_body_in_current_scope(mut p)?
+    } else {
+        parse_assign_expr(mut p)?
+    }
+    p.fn_depth -= 1
+}
+
+/// Parses an `AssignmentExpression` (arrow functions, `yield`, destructuring assignment, `=`, `+=`, ternary, binary).
+priv fn parse_assign_expr(mut p: Parser) fails { SyntaxError } {
+    let t = cur(p)
+
+    // 1. `yield [*] [expr]`
+    if t.kw == .Yield {
+        p.pos += 1
+        if !cur(p).had_nl {
+            if cur(p).kind == .Star {
+                p.pos += 1
+                parse_assign_expr(mut p)?
+                return
+            }
+            let k = cur(p).kind
+            if k != .Semi && k != .RBrace && k != .RParen && k != .RBracket && k != .Comma && k != .Colon && k != .Eof {
+                parse_assign_expr(mut p)?
+            }
+        }
+        return
+    }
+
+    // 2. Arrow functions:
+    // 2a. `async [no nl] ident [no nl] => ...` or `async [no nl] (params) [no nl] => ...`
+    if t.kw == .Async && !peek(p, 1).had_nl {
+        let nx = peek(p, 1)
+        if nx.kind == .Ident && !peek(p, 2).had_nl && peek(p, 2).kind == .Arrow {
+            p.pos += 1 // consume `async`
+            let saved = p.cur_scope
+            let _ = push_scope(mut p, true)
+            let (name, off) = parse_binding_ident(mut p)?
+            declare_binding(mut p, name, .Param, off)?
+            parse_arrow_body(mut p)?
+            p.cur_scope = saved
+            return
+        }
+        if nx.kind == .LParen {
+            let after_close = p.toks[nx.close.to_u64() + 1]
+            if !after_close.had_nl && after_close.kind == .Arrow {
+                p.pos += 1 // consume `async`
+                let saved = p.cur_scope
+                let _ = push_scope(mut p, true)
+                parse_formal_params(mut p)?
+                parse_arrow_body(mut p)?
+                p.cur_scope = saved
+                return
+            }
+        }
+    }
+    // 2b. `ident [no nl] => ...`
+    if t.kind == .Ident && !peek(p, 1).had_nl && peek(p, 1).kind == .Arrow {
+        let saved = p.cur_scope
+        let _ = push_scope(mut p, true)
+        let (name, off) = parse_binding_ident(mut p)?
+        declare_binding(mut p, name, .Param, off)?
+        parse_arrow_body(mut p)?
+        p.cur_scope = saved
+        return
+    }
+    // 2c. `(params) [no nl] => ...`
+    if t.kind == .LParen {
+        let after_close = p.toks[t.close.to_u64() + 1]
+        if !after_close.had_nl && after_close.kind == .Arrow {
+            let saved = p.cur_scope
+            let _ = push_scope(mut p, true)
+            parse_formal_params(mut p)?
+            parse_arrow_body(mut p)?
+            p.cur_scope = saved
+            return
+        }
+    }
+
+    // 3. Destructuring assignment `[...] = rhs` or `{...} = rhs` (O(1) check via `t.close + 1`)
+    if (t.kind == .LBracket || t.kind == .LBrace) && p.toks[t.close.to_u64() + 1].kind == .Eq {
+        parse_assignment_target_pattern(mut p)?
+        p.pos += 1 // consume `=`
+        parse_assign_expr(mut p)?
+        return
+    }
+
+    // 4. Parse Conditional / Binary / Unary / Postfix expression (tracking if LHS was a single bare identifier!)
+    let lhs_ident_ref_idx = parse_cond_or_binary_expr(mut p)?
+    if cur(p).kind == .Eq || cur(p).kind == .AssignOp {
+        if lhs_ident_ref_idx is .Some(ridx) {
+            p.refs[ridx].kind = .WriteTarget
+        }
+        p.pos += 1
+        parse_assign_expr(mut p)?
+    }
+}
+
+priv fn is_binary_op_tok(t: Token) -> bool {
+    match t.kind {
+        .Op | .Star => true
+        .Ident => t.kw == .In || t.kw == .Instanceof
+        _ => false
+    }
+}
+
+/// Parses ternary (`? :`) and binary operator chains.
+/// Returns `Some(ref_index_in_p_refs)` ONLY if the entire expression was a bare identifier (or `(ident)`).
+priv fn parse_cond_or_binary_expr(mut p: Parser) -> Option<u64> fails { SyntaxError } {
+    let single_ref = parse_unary_expr(mut p)?
+    let stayed_single = true
+    while is_binary_op_tok(cur(p)) {
+        stayed_single = false
+        p.pos += 1
+        let _ = parse_unary_expr(mut p)?
+    }
+    if cur(p).kind == .Question {
+        stayed_single = false
+        p.pos += 1
+        parse_assign_expr(mut p)?
+        if cur(p).kind != .Colon {
+            fail SyntaxError { message: "expected ':' in conditional expression", offset: cur(p).start.to_u64() }
+        }
+        p.pos += 1
+        parse_assign_expr(mut p)?
+    }
+    if stayed_single { single_ref } else { .None }
+}
+
+priv fn is_unary_prefix(t: Token) -> bool {
+    match t.kind {
+        .Op => {
+            // Unary prefix operators in `.Op` are `+`, `-`, `!`, `~`
+            let len = t.end - t.start
+            len == 1
+        }
+        .Ident => t.kw == .Await || t.kw == .Typeof || t.kw == .Void || t.kw == .Delete
+        _ => false
+    }
+}
+
+priv fn parse_unary_expr(mut p: Parser) -> Option<u64> fails { SyntaxError } {
+    let t = cur(p)
+    if t.kind == .At {
+        // Decorated class expression
+        let _ = parse_class(mut p, false, true)?
+        parse_postfix_tail(mut p, false)?
+        return .None
+    }
+    if t.kind == .PlusPlus || t.kind == .MinusMinus {
+        p.pos += 1
+        let target_ref = parse_unary_expr(mut p)?
+        if target_ref is .Some(ridx) {
+            p.refs[ridx].kind = .WriteTarget
+        }
+        return .None
+    }
+    if t.kw == .Await {
+        if p.fn_depth == 0 {
+            p.awaits = true
+        }
+        p.pos += 1
+        let _ = parse_unary_expr(mut p)?
+        return .None
+    }
+    if t.kw == .Typeof || t.kw == .Void || t.kw == .Delete {
+        p.pos += 1
+        let _ = parse_unary_expr(mut p)?
+        return .None
+    }
+    if t.kind == .Op {
+        let first_byte = p.code.byte(t.start.to_u64())
+        if (t.end - t.start) == 1u32 && (first_byte == '+' || first_byte == '-' || first_byte == '!' || first_byte == '~') {
+            p.pos += 1
+            let _ = parse_unary_expr(mut p)?
+            return .None
+        }
+    }
+    parse_lhs_with_postfix(mut p)?
+}
+
+priv fn parse_call_args(mut p: Parser) fails { SyntaxError } {
+    p.pos += 1 // consume `(`
+    while cur(p).kind != .RParen && cur(p).kind != .Eof {
+        if cur(p).kind == .DotDotDot {
+            p.pos += 1
+        }
+        parse_assign_expr(mut p)?
+        if cur(p).kind == .Comma {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    if cur(p).kind != .RParen {
+        fail SyntaxError { message: "expected ')' after arguments", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+}
+
+priv fn parse_template_chain(mut p: Parser) fails { SyntaxError } {
+    if cur(p).kind == .TemplateNoSub {
+        p.pos += 1
+        return
+    }
+    if cur(p).kind == .TemplateHead {
+        p.pos += 1
+        while true {
+            parse_expr(mut p)?
+            if cur(p).kind == .TemplateMiddle {
+                p.pos += 1
+            } else if cur(p).kind == .TemplateTail {
+                p.pos += 1
+                break
+            } else {
+                fail SyntaxError { message: "expected template continuation", offset: cur(p).start.to_u64() }
+            }
+        }
+        return
+    }
+    fail SyntaxError { message: "expected template literal", offset: cur(p).start.to_u64() }
+}
+
+/// Parses postfix member/call/template/update operations after a primary expression.
+priv fn parse_postfix_tail(mut p: Parser, allow_calls: bool) fails { SyntaxError } {
+    while true {
+        let t = cur(p)
+        if t.kind == .Dot {
+            p.pos += 1
+            if cur(p).kind != .Ident && cur(p).kind != .PrivateIdent {
+                fail SyntaxError { message: "expected property name after '.'", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+            continue
+        }
+        if t.kind == .QuestionDot {
+            p.pos += 1
+            if cur(p).kind == .LBracket {
+                p.pos += 1
+                parse_expr(mut p)?
+                if cur(p).kind != .RBracket {
+                    fail SyntaxError { message: "expected ']' after optional index", offset: cur(p).start.to_u64() }
+                }
+                p.pos += 1
+            } else if allow_calls && cur(p).kind == .LParen {
+                parse_call_args(mut p)?
+            } else if cur(p).kind == .Ident || cur(p).kind == .PrivateIdent {
+                p.pos += 1
+            } else {
+                fail SyntaxError { message: "expected property, '[', or '(' after '?.'", offset: cur(p).start.to_u64() }
+            }
+            continue
+        }
+        if t.kind == .LBracket {
+            p.pos += 1
+            parse_expr(mut p)?
+            if cur(p).kind != .RBracket {
+                fail SyntaxError { message: "expected ']' after member index", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+            continue
+        }
+        if allow_calls && t.kind == .LParen {
+            parse_call_args(mut p)?
+            continue
+        }
+        if t.kind == .TemplateNoSub || t.kind == .TemplateHead {
+            parse_template_chain(mut p)?
+            continue
+        }
+        break
+    }
+}
+
+priv fn parse_lhs_expr(mut p: Parser) fails { SyntaxError } {
+    let _ = parse_lhs_with_postfix(mut p)?
+}
+
+/// Parses a `LeftHandSideExpression` + optional postfix `++`/`--`.
+/// Returns `Some(ref_index)` ONLY if the expression was a bare identifier (or `(ident)`) with zero postfix ops.
+priv fn parse_lhs_with_postfix(mut p: Parser) -> Option<u64> fails { SyntaxError } {
+    let t = cur(p)
+
+    // `new Target(args)` or `new.target`
+    if t.kw == .New {
+        p.pos += 1
+        if cur(p).kind == .Dot {
+            p.pos += 1
+            if cur(p).kind != .Ident {
+                fail SyntaxError { message: "expected 'target' after 'new.'", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+            parse_postfix_tail(mut p, true)?
+            return .None
+        }
+        if cur(p).kw == .New {
+            let _ = parse_lhs_with_postfix(mut p)?
+        } else {
+            let _ = parse_primary(mut p)?
+            parse_postfix_tail(mut p, false)?
+            if cur(p).kind == .LParen {
+                parse_call_args(mut p)?
+            }
+        }
+        parse_postfix_tail(mut p, true)?
+        return .None
+    }
+
+    let base_ref = parse_primary(mut p)?
+    // Check the FIRST postfix token on a bare identifier!
+    if base_ref is .Some(ridx) {
+        let nx = cur(p)
+        if nx.kind == .LParen || (nx.kind == .QuestionDot && peek(p, 1).kind == .LParen) {
+            p.refs[ridx].kind = .DirectCall
+            parse_postfix_tail(mut p, true)?
+            return .None
+        }
+        if nx.kind == .TemplateNoSub || nx.kind == .TemplateHead {
+            p.refs[ridx].kind = .TaggedTemplate
+            parse_postfix_tail(mut p, true)?
+            return .None
+        }
+        if !nx.had_nl && (nx.kind == .PlusPlus || nx.kind == .MinusMinus) {
+            p.refs[ridx].kind = .WriteTarget
+            p.pos += 1
+            return .None
+        }
+        if nx.kind == .Dot || nx.kind == .QuestionDot || nx.kind == .LBracket {
+            parse_postfix_tail(mut p, true)?
+            if !cur(p).had_nl && (cur(p).kind == .PlusPlus || cur(p).kind == .MinusMinus) {
+                p.pos += 1
+            }
+            return .None
+        }
+        return .Some(ridx)
+    }
+
+    parse_postfix_tail(mut p, true)?
+    if !cur(p).had_nl && (cur(p).kind == .PlusPlus || cur(p).kind == .MinusMinus) {
+        p.pos += 1
+    }
+    .None
+}
+
+/// Parses a `PrimaryExpression`. Returns `Some(ref_idx)` if the primary expression is an identifier reference (or `(ident)`).
+priv fn parse_primary(mut p: Parser) -> Option<u64> fails { SyntaxError } {
+    let t = cur(p)
+    match t.kind {
+        .Number | .String | .RegExp => {
+            if t.kind == .String {
+                let _ = decode_js_string(p.code, t, true)?
+            }
+            p.pos += 1
+            return .None
+        }
+        .TemplateNoSub | .TemplateHead => {
+            parse_template_chain(mut p)?
+            return .None
+        }
+        .LParen => {
+            p.pos += 1
+            if cur(p).kind == .RParen {
+                fail SyntaxError { message: "unexpected empty parentheses '()'", offset: t.start.to_u64() }
+            }
+            // Check if parenthesized expression is purely `(ident)`:
+            let single: Option<u64> = if cur(p).kind == .Ident && peek(p, 1).kind == .RParen {
+                parse_primary(mut p)?
+            } else {
+                parse_expr(mut p)?
+                .None
+            }
+            if cur(p).kind != .RParen {
+                fail SyntaxError { message: "expected ')'", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+            return single
+        }
+        .LBracket => {
+            p.pos += 1
+            while cur(p).kind != .RBracket && cur(p).kind != .Eof {
+                if cur(p).kind == .Comma {
+                    p.pos += 1
+                    continue
+                }
+                if cur(p).kind == .DotDotDot {
+                    p.pos += 1
+                }
+                parse_assign_expr(mut p)?
+                if cur(p).kind == .Comma {
+                    p.pos += 1
+                } else {
+                    break
+                }
+            }
+            if cur(p).kind != .RBracket {
+                fail SyntaxError { message: "expected ']' in array literal", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+            return .None
+        }
+        .LBrace => {
+            parse_object_literal(mut p)?
+            return .None
+        }
+        .PrivateIdent => {
+            // `#field in obj` private brand check
+            p.pos += 1
+            return .None
+        }
+        .Ident => {
+            match t.kw {
+                .This | .Super | .True | .False | .Null => {
+                    p.pos += 1
+                    return .None
+                }
+                .Function => {
+                    let _ = parse_function(mut p, false, true)?
+                    return .None
+                }
+                .Async => {
+                    if !peek(p, 1).had_nl && peek(p, 1).kw == .Function {
+                        let _ = parse_function(mut p, false, true)?
+                        return .None
+                    }
+                }
+                .Class => {
+                    let _ = parse_class(mut p, false, true)?
+                    return .None
+                }
+                .Import => {
+                    let nx = peek(p, 1)
+                    if nx.kind == .Dot {
+                        let meta_tok = peek(p, 2)
+                        if meta_tok.kind != .Ident || p.code[meta_tok.start.to_u64()..meta_tok.end.to_u64()] != "meta" {
+                            fail SyntaxError { message: "expected 'meta' after 'import.'", offset: meta_tok.start.to_u64() }
+                        }
+                        add_edit(mut p, t.start, meta_tok.end, "__meta")
+                        p.pos += 3
+                        return .None
+                    }
+                    if nx.kind == .LParen {
+                        add_edit(mut p, t.start, t.end, "__import")
+                        p.pos += 1
+                        if cur(p).close == (p.pos + 1).to_u32() {
+                            fail SyntaxError { message: "import() requires a specifier argument", offset: t.start.to_u64() }
+                        }
+                        parse_call_args(mut p)?
+                        return .None
+                    }
+                    fail SyntaxError { message: "unexpected 'import' in expression", offset: t.start.to_u64() }
+                }
+                _ => {}
+            }
+            if is_strict_reserved_binding(t.kw) {
+                fail SyntaxError { message: "unexpected reserved keyword in expression", offset: t.start.to_u64() }
+            }
+            let ridx = p.refs.len()
+            p.refs.push(RefSite {
+                tok_idx: p.pos.to_u32()
+                scope_id: p.cur_scope
+                kind: .Plain
+            })
+            p.pos += 1
+            return .Some(ridx)
+        }
+        _ => fail SyntaxError { message: "unexpected token in expression", offset: t.start.to_u64() }
+    }
+}
+
+/// Parses an object literal `{ ... }`, accurately distinguishing shorthand `{ foo }`,
+/// non-shorthand `{ foo: val }`, computed `{ [foo]: val }`, methods `{ foo() {} }`, getters/setters, and spread `{ ...foo }`.
+priv fn parse_object_literal(mut p: Parser) fails { SyntaxError } {
+    p.pos += 1 // consume `{`
+    while cur(p).kind != .RBrace && cur(p).kind != .Eof {
+        if cur(p).kind == .DotDotDot {
+            p.pos += 1
+            parse_assign_expr(mut p)?
+            if cur(p).kind == .Comma { p.pos += 1 } else { break }
+            continue
+        }
+
+        // Generator method `*[key]() {}` or `*key() {}`
+        let is_method_prefix = false
+        if cur(p).kw == .Async && !peek(p, 1).had_nl && peek(p, 1).kind != .Colon && peek(p, 1).kind != .LParen && peek(p, 1).kind != .Comma && peek(p, 1).kind != .RBrace {
+            p.pos += 1
+            is_method_prefix = true
+        } else if (cur(p).kw == .Get || cur(p).kw == .Set) && peek(p, 1).kind != .Colon && peek(p, 1).kind != .LParen && peek(p, 1).kind != .Comma && peek(p, 1).kind != .RBrace {
+            p.pos += 1
+            is_method_prefix = true
+        }
+        if cur(p).kind == .Star {
+            p.pos += 1
+            is_method_prefix = true
+        }
+
+        if cur(p).kind == .LBracket {
+            p.pos += 1
+            parse_assign_expr(mut p)?
+            if cur(p).kind != .RBracket {
+                fail SyntaxError { message: "expected ']' in computed object property", offset: cur(p).start.to_u64() }
+            }
+            p.pos += 1
+            if cur(p).kind == .LParen {
+                parse_fn_params_and_body(mut p, .None)?
+            } else if !is_method_prefix && cur(p).kind == .Colon {
+                p.pos += 1
+                parse_assign_expr(mut p)?
+            } else {
+                fail SyntaxError { message: "expected ':' or '(' after computed object key", offset: cur(p).start.to_u64() }
+            }
+        } else if cur(p).kind == .Ident || cur(p).kind == .String || cur(p).kind == .Number {
+            let key_tok = cur(p)
+            let key_idx = p.pos.to_u32()
+            if key_tok.kind == .String {
+                let _ = decode_js_string(p.code, key_tok, true)?
+            }
+            p.pos += 1
+            if cur(p).kind == .LParen {
+                // Method `{ foo() {} }` (including `{ import() {} }`!) -> `foo` is NOT a reference!
+                parse_fn_params_and_body(mut p, .None)?
+            } else if !is_method_prefix && cur(p).kind == .Colon {
+                // `{ foo: val }` -> `foo` is NOT a reference!
+                p.pos += 1
+                parse_assign_expr(mut p)?
+            } else if !is_method_prefix && key_tok.kind == .Ident && (cur(p).kind == .Comma || cur(p).kind == .RBrace) {
+                // Shorthand property `{ foo }`!
+                if is_strict_reserved_binding(key_tok.kw) {
+                    fail SyntaxError { message: "unexpected reserved word in shorthand object property", offset: key_tok.start.to_u64() }
+                }
+                p.refs.push(RefSite {
+                    tok_idx: key_idx
+                    scope_id: p.cur_scope
+                    kind: .ShorthandProp
+                })
+            } else {
+                fail SyntaxError { message: "invalid object literal property", offset: cur(p).start.to_u64() }
+            }
+        } else {
+            fail SyntaxError { message: "expected property name in object literal", offset: cur(p).start.to_u64() }
+        }
+
+        if cur(p).kind == .Comma {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    if cur(p).kind != .RBrace {
+        fail SyntaxError { message: "expected '}' at end of object literal", offset: cur(p).start.to_u64() }
+    }
+    p.pos += 1
+}
+
+priv fn find_or_add_dep(mut deps: Vec<str>, spec: str) -> u64 {
+    let i: u64 = 0
+    while i < deps.len() {
+        if deps[i] == spec {
+            return i
+        }
+        i += 1
+    }
+    let idx = deps.len()
+    deps.push(spec.clone())
+    idx
+}
+
+priv fn push_export_helper(mut head: std.bytes.Bytes, name: str, val: str) {
+    head.push_str("__e(")
+    push_quoted(mut head, name)
+    head.push_str(",()=>")
+    head.push_str(val)
+    head.push_str(");")
+}
+
+priv fn scope_has_name(s: Scope, name: str) -> bool {
+    s.lex_names.contains(name) || s.var_names.contains(name)
+}
+
+/// Core ES module transformer returning `(Module, SyntaxError)`.
+priv fn transform_module_inner(code: str) -> Module fails { SyntaxError } {
+    let lexed = lex_js(code, true)?
+    let p = new_parser(code, move lexed.tokens)
+
+    if lexed.hashbang_end > lexed.hashbang_start {
+        add_edit(mut p, lexed.hashbang_start, lexed.hashbang_end, "")
+    }
+
+    while cur(p).kind != .Eof {
+        parse_stmt(mut p, true)?
+    }
+
+    let deps: Vec<str> = []
+    let foreign: Map<str, str> = Map.new()
+    let head = std.bytes.Bytes.with_capacity(256)
+    let stars = std.bytes.Bytes.new()
+
+    // Pass 1: Process `import` declarations (assigning `deps` indices in source order, matching `src/module.rs`)
+    let foreign_first_mask: u64 = 0
+    let foreign_len_mask: u64 = 0
+    for imp in p.imports {
+        let n = find_or_add_dep(mut deps, imp.source)
+        add_edit(mut p, imp.span_start, imp.span_end, "")
+        for sp in imp.specs {
+            let to = if sp.is_default {
+                "__d[$n].default"
+            } else if sp.is_namespace {
+                "__d[$n]"
+            } else {
+                let q = quote_js(sp.imported)
+                "__d[$n][$q]"
+            }
+            if !sp.local.is_empty() {
+                foreign_first_mask = foreign_first_mask | (1u64 << (sp.local.byte(0) & 63u8).to_u64())
+                let lbit = if sp.local.len() < 63u64 { sp.local.len() } else { 63u64 }
+                foreign_len_mask = foreign_len_mask | (1u64 << lbit)
+            }
+            foreign.insert(sp.local.clone(), to)
+        }
+    }
+
+    // Pass 2: Process `export` declarations
+    for ex in p.exports {
+        match ex.kind {
+            .FromNamed => {
+                let n = find_or_add_dep(mut deps, ex.source)
+                for pair in ex.pairs {
+                    let q = quote_js(pair.local)
+                    push_export_helper(mut head, pair.exported, "__d[$n][$q]")
+                }
+                add_edit(mut p, ex.cut_start, ex.cut_end, "")
+            }
+            .AllNamespace => {
+                let n = find_or_add_dep(mut deps, ex.source)
+                push_export_helper(mut head, ex.single_name, "__d[$n]")
+                add_edit(mut p, ex.cut_start, ex.cut_end, "")
+            }
+            .AllStar => {
+                let n = find_or_add_dep(mut deps, ex.source)
+                stars.push_str("for(const k in __d[")
+                stars.push_u64(n)
+                stars.push_str("])if(k!==\"default\"&&!(k in __x))__e(k,()=>__d[")
+                stars.push_u64(n)
+                stars.push_str("][k]);")
+                add_edit(mut p, ex.cut_start, ex.cut_end, "")
+            }
+            .DeclNames => {
+                add_edit(mut p, ex.cut_start, ex.cut_end, "")
+                for pair in ex.pairs {
+                    push_export_helper(mut head, pair.exported, pair.local)
+                }
+            }
+            .LocalNamed => {
+                for pair in ex.pairs {
+                    // Verify `pair.local` is declared at module scope (`scopes[0]`)!
+                    if !scope_has_name(p.scopes[0], pair.local) {
+                        fail SyntaxError { message: "Export '${pair.local}' is not defined in module", offset: pair.tok_offset }
+                    }
+                    let val = foreign.get_cloned(pair.local) ?? pair.local.clone()
+                    push_export_helper(mut head, pair.exported, val)
+                }
+                add_edit(mut p, ex.cut_start, ex.cut_end, "")
+            }
+            .DefaultNamed => {
+                add_edit(mut p, ex.cut_start, ex.cut_end, "")
+                push_export_helper(mut head, "default", ex.single_name)
+            }
+            .DefaultAnonFn => {
+                add_edit(mut p, ex.cut_start, ex.cut_end, "")
+                add_edit(mut p, ex.aux_pos, ex.aux_pos, " __default")
+                push_export_helper(mut head, "default", "__default")
+            }
+            .DefaultExprOrAnonClass => {
+                add_edit(mut p, ex.cut_start, ex.cut_end, "const __default = (")
+                add_edit(mut p, ex.aux_pos, ex.end_pos, ");")
+                push_export_helper(mut head, "default", "__default")
+            }
+        }
+    }
+
+    // Pass 3: Rewrite live references to imported (`foreign`) bindings when unshadowed
+    if !foreign.is_empty() {
+        let raw_code: [u8] = code
+        for site in p.refs {
+            let tok = p.toks[site.tok_idx.to_u64()]
+            if !tok.has_esc {
+                let tstart = tok.start.to_u64()
+                let tend = tok.end.to_u64()
+                let tlen = tend - tstart
+                let lbit = if tlen < 63u64 { tlen } else { 63u64 }
+                if (foreign_len_mask & (1u64 << lbit)) == 0u64 {
+                    continue
+                }
+                if (foreign_first_mask & (1u64 << (raw_code[tstart] & 63u8).to_u64())) == 0u64 {
+                    continue
+                }
+                let raw_name = code[tstart..tend]
+                if foreign.get_view(raw_name) is .Some(to) {
+                    let shadowed = false
+                    let s = site.scope_id
+                    while s != 0u32 {
+                        if scope_has_name(p.scopes[s.to_u64()], raw_name) {
+                            shadowed = true
+                            break
+                        }
+                        s = p.scopes[s.to_u64()].parent
+                    }
+                    if !shadowed {
+                        let rep = match site.kind {
+                            .Plain => to.to_owned()
+                            .ShorthandProp => "$raw_name:$to"
+                            .DirectCall | .TaggedTemplate => "(0,$to)"
+                            .WriteTarget => "\"\".length"
+                            .ShorthandWriteTarget => "$raw_name:\"\".length"
+                        }
+                        add_edit(mut p, tok.start, tok.end, rep)
+                    }
+                }
+            } else {
+                let name = ident_text(code, tok)?
+                if foreign.get_view(name) is .Some(to) {
+                    let shadowed = false
+                    let s = site.scope_id
+                    while s != 0u32 {
+                        if scope_has_name(p.scopes[s.to_u64()], name) {
+                            shadowed = true
+                            break
+                        }
+                        s = p.scopes[s.to_u64()].parent
+                    }
+                    if !shadowed {
+                        let rep = match site.kind {
+                            .Plain => to.to_owned()
+                            .ShorthandProp => "$name:$to"
+                            .DirectCall | .TaggedTemplate => "(0,$to)"
+                            .WriteTarget => "\"\".length"
+                            .ShorthandWriteTarget => "$name:\"\".length"
+                        }
+                        add_edit(mut p, tok.start, tok.end, rep)
+                    }
+                }
+            }
+        }
+    }
+
+    // Assemble final single-line-header wrapper so line numbers in errors stay 100% intact
+    let out = std.bytes.Bytes.with_capacity(code.len() + head.len() + stars.len() + 256)
+    if p.awaits {
+        out.push_str("(async function(__d,__x,__import,__meta){\"use strict\";const __e=(k,g)=>Object.defineProperty(__x,k,{get:g,enumerable:true,configurable:true});")
+    } else {
+        out.push_str("(function(__d,__x,__import,__meta){\"use strict\";const __e=(k,g)=>Object.defineProperty(__x,k,{get:g,enumerable:true,configurable:true});")
+    }
+    out.push_bytes(head.view_of())
+    out.push_bytes(stars.view_of())
+    apply_edits_into(mut out, code, mut p.edits, true)
+    out.push_str("\n})")
+
+    let body = out.into_str() catch { std.Malformed { .. } => fail SyntaxError { message: "invalid UTF-8 output", offset: 0 } }
+    Module { body, deps }
+}
+
+/// Transforms an ES module into a live-binding JSC wrapper function and its dependency list.
+pub fn js_module(code: str) -> Result<Module, str> {
+    try {
+        .Ok(transform_module_inner(code)?)
+    } catch {
+        SyntaxError { message, offset } => .Err("$message (at byte $offset)")
+    }
+}
+
+// ============================================================================
+// C ABI Exports (`vk_js_script`, `vk_js_module`)
+// ============================================================================
+
+priv fn copy_to_slice(src: [u8], mut dst: [u8]) {
+    let i: u64 = 0
+    while i < src.len() {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+/// C ABI: `int32_t vk_js_script(const uint8_t *code, size_t code_len, uint8_t *out, size_t out_cap, uint64_t *out_len, size_t out_len_cap)`
+/// Returns:
+/// - `0`: unchanged (`None`)
+/// - `1`: rewritten into `out[0..out_len[0]]`
+/// - `2`: `out` too small; `out_len[0]` holds exact required byte length
+/// - `-1`: invalid UTF-8 or bad `out_len` slice
+@export("vk_js_script")
+pub fn vk_js_script(code: [u8], mut out: [u8], mut out_len: [u64]) -> i32 {
+    if out_len.is_empty() {
+        return -1i32
+    }
+    let src = std.text.from_utf8_slice(code) catch { std.Malformed { .. } => { out_len[0] = 0; return -1i32 } }
+    let .Some(rewritten) = js_script(src) else {
+        out_len[0] = 0
+        return 0i32
+    }
+    let rb: [u8] = rewritten
+    out_len[0] = rb.len()
+    if out.len() < rb.len() {
+        return 2i32
+    }
+    copy_to_slice(rb, mut out)
+    1i32
+}
+
+/// C ABI: `int32_t vk_js_module(const uint8_t *code, size_t code_len, uint8_t *out_body, size_t out_body_cap, uint8_t *out_deps, size_t out_deps_cap, uint64_t *out_lens, size_t out_lens_cap)`
+/// `out_lens` must have length >= 2 (`out_lens[0]` = body/error byte length, `out_lens[1]` = `\n`-joined deps byte length).
+/// Returns:
+/// - `1`: success (`out_body[0..out_lens[0]]` = body, `out_deps[0..out_lens[1]]` = `\n`-joined deps)
+/// - `2`: buffer too small (`out_lens[0]` and `out_lens[1]` hold exact required byte lengths)
+/// - `-1`: syntax error (`out_body[0..out_lens[0]]` holds UTF-8 error message)
+@export("vk_js_module")
+pub fn vk_js_module(code: [u8], mut out_body: [u8], mut out_deps: [u8], mut out_lens: [u64]) -> i32 {
+    if out_lens.len() < 2 {
+        return -1i32
+    }
+    let src = std.text.from_utf8_slice(code) catch {
+        std.Malformed { .. } => {
+            let msg = "invalid UTF-8 in ES module source"
+            let mb: [u8] = msg
+            let n = std.num.min(mb.len(), out_body.len())
+            copy_to_slice(mb[0..n], mut out_body)
+            out_lens[0] = n
+            out_lens[1] = 0
+            return -1i32
+        }
+    }
+    match js_module(src) {
+        .Ok(m) => {
+            let joined = std.text.join(m.deps, "\n")
+            let bb: [u8] = m.body
+            let db: [u8] = joined
+            out_lens[0] = bb.len()
+            out_lens[1] = db.len()
+            if out_body.len() < bb.len() || out_deps.len() < db.len() {
+                return 2i32
+            }
+            copy_to_slice(bb, mut out_body)
+            copy_to_slice(db, mut out_deps)
+            1i32
+        }
+        .Err(err) => {
+            let eb: [u8] = err
+            let n = std.num.min(eb.len(), out_body.len())
+            // Keep UTF-8 boundary valid on truncated error buffer
+            let safe_n = err.floor_char_boundary(n)
+            copy_to_slice(eb[0..safe_n], mut out_body)
+            out_lens[0] = safe_n
+            out_lens[1] = 0
+            -1i32
+        }
+    }
+}
+
+// ============================================================================
+// Benchmark: Realistic 500-Line ES Module Throughput
+// ============================================================================
+
+priv fn build_realistic_500_line_esm() -> str {
+    let out = std.bytes.Bytes.with_capacity(20480)
+    out.push_str("#!/usr/bin/env vein\n")
+    out.push_str("import defCfg, { createLogger as log, parseItem, formatRow, \"raw-key\" as rawKey } from './core/utils.mjs';\n")
+    out.push_str("import * as metrics from '@vein/metrics';\n")
+    out.push_str("import './polyfills/init.js';\n")
+    out.push_str("import schema from './schema.json' with { type: 'json' };\n")
+    out.push_str("export { formatRow, rawKey as \"public-key\" };\n")
+    out.push_str("export { helperA, helperB as aliasedB } from './helpers.mjs';\n")
+    out.push_str("export * from './constants.mjs';\n")
+    out.push_str("export * as extras from './extras.mjs';\n\n")
+    // Generate ~490 lines of realistic JS with classes, regexes, nested templates, destructuring, scopes & live refs
+    for idx in 0u64..48u64 {
+        out.push_str("// Section ")
+        out.push_u64(idx)
+        out.push_str(": pipeline stage with regex, template literals, and shadowed bindings\n")
+        out.push_str("export class Stage")
+        out.push_u64(idx)
+        out.push_str(" {\n")
+        out.push_str("  static pattern = /^[a-z0-9_\\/.-]+$$/i;\n")
+        out.push_str("  #count = 0;\n")
+        out.push_str("  async process(input, { limit = defCfg.limit, tags: [first = 'v1', ...rest] = [] } = {}) {\n")
+        out.push_str("    if (limit > 0) /^[A-Z]+\\/[0-9]+/.test(first);\n")
+        out.push_str("    const ratio = (limit + this.#count++) / 2;\n")
+        out.push_str("    const meta = { log, rawKey, schema, first, ratio, url: import.meta.url };\n")
+        out.push_str("    const msg = `stage-$${")
+        out.push_u64(idx)
+        out.push_str("}: $${first ? `tag($${formatRow(first)})` : { fallback: true }.fallback}`;\n")
+        out.push_str("    { const parseItem = (x) => x; parseItem(msg); }\n")
+        out.push_str("    metrics.record(parseItem(input), log`ok:$${ratio}`);\n")
+        out.push_str("    return meta;\n")
+        out.push_str("  }\n")
+        out.push_str("}\n")
+    }
+    out.push_str("export const { version, modes: [primaryMode = 'fast'] } = await import('./runtime-config.mjs');\n")
+    out.push_str("export default function(seed) { return log(seed, primaryMode, defCfg); }\n")
+    out.into_str() catch { std.Malformed { .. } => "export default 0;\n" }
+}
+
+/// Benchmarks full lexing, scope analysis, and ESM live-binding transformation on a realistic ~500-line ES module.
+pub fn bench_transform_large_esm(mut b: std.perf.Bencher) -> u64 {
+    let sample = build_realistic_500_line_esm()
+    b.set_bytes_per_iter(sample.len())
+    let total_bytes: u64 = 0
+    while b.step() {
+        if js_module(sample) is .Ok(m) {
+            total_bytes = total_bytes.wrapping_add(m.body.len() + m.deps.len())
+        }
+    }
+    total_bytes.black_box()
+}

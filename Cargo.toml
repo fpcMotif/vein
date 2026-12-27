@@ -14,18 +14,15 @@ anyrender = "0.16.0"
 anyrender_vello_cpu = { version = "0.20.0", features = ["multithreading", "filters"] }
 peniko = "0.6.0"
 png = "0.18"
-tokio = { version = "1", features = ["rt-multi-thread", "fs", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "macros", "time", "net", "io-util", "process", "sync"] }
 data-url = "0.3"
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 encoding_rs = "0.8"
 getrandom = "0.4"
-oxc_allocator = "0.164"
-oxc_ast = "0.164"
-oxc_ast_visit = "0.164"
-oxc_parser = "0.164"
-oxc_semantic = "0.164"
-oxc_span = "0.164"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "cookies", "gzip", "brotli"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws-lc-rs"] }
 bytes = "1"
 bytemuck = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }

@@ -1,5 +1,5 @@
 // Streams. This file only runs when a page first asks for one of these classes.
-(function (G) {
+(function (G, N) {
 "use strict";
 const later = () => { let ok, no; const p = new Promise((a, b) => { ok = a; no = b; }); p.catch(() => {}); return { p, ok, no }; };
 const sizeOf = (s, c) => s && s.size ? s.size(c) : 1;
@@ -134,5 +134,37 @@ class CountQueuingStrategy { constructor(o) { this.highWaterMark = o.highWaterMa
 class ByteLengthQueuingStrategy { constructor(o) { this.highWaterMark = o.highWaterMark; } size(c) { return c.byteLength; } }
 class TextEncoderStream extends TransformStream { constructor() { const e = new TextEncoder(); let high = ""; super({ transform(s, c) { s = high + s; high = ""; if (/[\ud800-\udbff]$/.test(s)) { high = s.slice(-1); s = s.slice(0, -1); } if (s) c.enqueue(e.encode(s)); }, flush(c) { if (high) c.enqueue(e.encode(high)); } }); this.encoding = "utf-8"; } }
 class TextDecoderStream extends TransformStream { constructor(l, o) { const d = new TextDecoder(l, o); super({ transform(b, c) { const s = d.decode(b, { stream: true }); if (s) c.enqueue(s); }, flush(c) { const s = d.decode(); if (s) c.enqueue(s); } }); this.encoding = d.encoding; } }
-return { ReadableStream, ReadableStreamDefaultReader, WritableStream, WritableStreamDefaultWriter, TransformStream, CountQueuingStrategy, ByteLengthQueuingStrategy, TextEncoderStream, TextDecoderStream };
+const FORMATS = { gzip: 1, deflate: 2, "deflate-raw": 3 };
+const isAB = (b) => b instanceof ArrayBuffer || Object.prototype.toString.call(b) === "[object ArrayBuffer]";
+const toChunk = (b) => {
+  if (isAB(b)) { if (b.detached) throw new TypeError("Detached ArrayBuffer"); return new Uint8Array(b.slice(0)); }
+  if (ArrayBuffer.isView(b)) { if (b.buffer.detached) throw new TypeError("Detached ArrayBuffer"); return new Uint8Array(b.buffer, b.byteOffset, b.byteLength).slice(); }
+  throw new TypeError("Expected BufferSource");
+};
+const concatChunks = (parts, total) => {
+  if (!parts.length) return new Uint8Array(0);
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(total); let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.byteLength; }
+  return out;
+};
+const makeCodecStream = (argc, format, compress) => {
+  if (!argc) throw new TypeError("1 argument required");
+  const key = String(format), fmt = Object.hasOwn(FORMATS, key) ? FORMATS[key] : 0;
+  if (!fmt) throw new TypeError("Unsupported compression format: " + key);
+  const parts = []; let total = 0;
+  return new TransformStream({
+    transform(chunk) { const u = toChunk(chunk); if (u.byteLength) { parts.push(u); total += u.byteLength; } },
+    flush(c) {
+      const all = concatChunks(parts, total); parts.length = 0;
+      const out = compress ? N.compress(fmt, all) : N.decompress(fmt, all);
+      if (!out) throw new TypeError(compress ? "Compression failed" : "Corrupt compressed stream");
+      if (out.byteLength) c.enqueue(out);
+    },
+  });
+};
+class CompressionStream { constructor(format) { this._t = makeCodecStream(arguments.length, format, true); } get readable() { return this._t.readable; } get writable() { return this._t.writable; } }
+class DecompressionStream { constructor(format) { this._t = makeCodecStream(arguments.length, format, false); } get readable() { return this._t.readable; } get writable() { return this._t.writable; } }
+for (const C of [CompressionStream, DecompressionStream]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+return { ReadableStream, ReadableStreamDefaultReader, WritableStream, WritableStreamDefaultWriter, TransformStream, CountQueuingStrategy, ByteLengthQueuingStrategy, TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream };
 })

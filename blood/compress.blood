@@ -1,0 +1,372 @@
+//! Pure-Blood compression, decompression, and checksums (`gzip`, `zlib`, `deflate-raw`,
+//! `brotli` decode, and `zstd`) with thread-safe `std.hot` FFI result buffers.
+namespace veinkit
+
+pub const COMPRESS_GZIP: u32 = 1
+pub const COMPRESS_ZLIB: u32 = 2
+pub const COMPRESS_DEFLATE_RAW: u32 = 3
+pub const COMPRESS_BROTLI: u32 = 4
+pub const COMPRESS_ZSTD: u32 = 5
+
+/// Default decompression cap when caller passes `max_out == 0` (256 MiB).
+pub const DEFAULT_DECOMPRESS_MAX_OUT: u64 = 268_435_456
+
+priv const BUF_KEY: std.hot.BoxKey<Vec<u8>> = std.hot.box_key<Vec<u8>>()
+
+@inline
+priv fn clamp_level(level: i32) -> Option<u8> {
+    if level < 0 {
+        return .None
+    }
+    let clamped = if level > 9 { 9 } else { level }
+    .Some(clamped.to_u8())
+}
+
+@inline
+priv fn effective_max_out(max_out: u64) -> u64 {
+    if max_out == 0 { DEFAULT_DECOMPRESS_MAX_OUT } else { max_out }
+}
+
+/// Stashes a non-empty `Vec<u8>` into a thread-safe `std.hot` slot and writes `(handle, len)`.
+/// Empty outputs return `handle = 0, len = 0` without allocating a slot.
+pub fn stash_output_buf(move bytes: Vec<u8>, mut out_handle: u64, mut out_len: u64) -> i32 {
+    let n = bytes.len()
+    out_len = n
+    if n == 0 {
+        out_handle = 0
+        return 0
+    }
+    match std.hot.try_box_new_shared_with_key(move bytes, BUF_KEY) {
+        .Ok(h) => {
+            out_handle = h
+            0
+        }
+        .Err(_) => {
+            out_handle = 0
+            out_len = 0
+            -1
+        }
+    }
+}
+
+/// Returns the byte length of a stashed FFI result buffer (0 for empty or invalid handle).
+pub fn buf_len(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let ticket = match std.hot.try_box_ticket(handle, BUF_KEY) {
+        .Busy => return 0,
+        .Invalid => return 0,
+        .Claimed(t) => move t,
+    }
+    let (lease, data) = std.hot.box_open(move ticket)
+    let n = data.len()
+    std.hot.box_restore(move lease, move data)
+    n
+}
+
+@export("vk_buf_len")
+pub fn vk_buf_len(handle: u64) -> u64 {
+    buf_len(handle)
+}
+
+/// Copies bytes starting at `offset` from a stashed FFI result buffer into `dst` without freeing it.
+/// Returns bytes copied or -1 on invalid/busy handle or out-of-range offset.
+pub fn buf_read(handle: u64, offset: u64, mut dst: [u8]) -> i64 {
+    if handle == 0 {
+        return if offset == 0 { 0 } else { -1 }
+    }
+    let ticket = match std.hot.try_box_ticket(handle, BUF_KEY) {
+        .Busy => return -1,
+        .Invalid => return -1,
+        .Claimed(t) => move t,
+    }
+    let (lease, data) = std.hot.box_open(move ticket)
+    let total = data.len()
+    if offset > total {
+        std.hot.box_restore(move lease, move data)
+        return -1
+    }
+    let avail = total - offset
+    let take = std.num.min(avail, dst.len())
+    if take > 0 {
+        let _ = std.slice.copy_bytes(mut dst[0..take], data.view_of()[offset..(offset + take)])
+    }
+    std.hot.box_restore(move lease, move data)
+    take.to_i64()
+}
+
+@export("vk_buf_read")
+pub fn vk_buf_read(handle: u64, offset: u64, mut dst: [u8]) -> i64 {
+    buf_read(handle, offset, mut dst)
+}
+
+/// Copies the entire stashed FFI result buffer into `dst` AND frees the handle in a single call.
+/// If `dst.len()` is smaller than the buffer, leaves the handle intact and returns -1.
+pub fn buf_take(handle: u64, mut dst: [u8]) -> i64 {
+    if handle == 0 {
+        return 0
+    }
+    let ticket = match std.hot.try_box_ticket(handle, BUF_KEY) {
+        .Busy => return -1,
+        .Invalid => return -1,
+        .Claimed(t) => move t,
+    }
+    let (lease, data) = std.hot.box_open(move ticket)
+    let total = data.len()
+    if dst.len() < total {
+        std.hot.box_restore(move lease, move data)
+        return -1
+    }
+    if total > 0 {
+        let _ = std.slice.copy_bytes(mut dst[0..total], data.view_of())
+    }
+    std.hot.box_retire(move lease)
+    total.to_i64()
+}
+
+@export("vk_buf_take")
+pub fn vk_buf_take(handle: u64, mut dst: [u8]) -> i64 {
+    buf_take(handle, mut dst)
+}
+
+/// Frees a stashed FFI result buffer without copying. `handle == 0` is a no-op returning 0.
+pub fn buf_free(handle: u64) -> i32 {
+    if handle == 0 {
+        return 0
+    }
+    let ticket = match std.hot.try_box_ticket(handle, BUF_KEY) {
+        .Busy => return -1,
+        .Invalid => return -1,
+        .Claimed(t) => move t,
+    }
+    let (lease, _data) = std.hot.box_open(move ticket)
+    std.hot.box_retire(move lease)
+    0
+}
+
+@export("vk_buf_free")
+pub fn vk_buf_free(handle: u64) -> i32 {
+    buf_free(handle)
+}
+
+/// Pure-Blood compression returning an owned `Vec<u8>`.
+/// Formats: 1=gzip, 2=zlib, 3=deflate-raw, 5=zstd (`4=brotli` is decode-only and returns `.None`).
+/// `level < 0` selects the format's default compression level; `0..=9` sets explicit DEFLATE/gzip level.
+pub fn compress_bytes(format: u32, level: i32, input: [u8]) -> Option<Vec<u8>> {
+    let lvl = clamp_level(level)
+    match format {
+        1 => {
+            let out = match lvl {
+                .Some(l) => std.compress.gzip.compress_level(input, l),
+                .None => std.compress.gzip.compress(input),
+            }
+            .Some(move out)
+        }
+        2 => {
+            let out = match lvl {
+                .Some(l) => std.compress.deflate.deflate_zlib_level(input, l),
+                .None => std.compress.deflate.deflate_zlib(input),
+            }
+            .Some(move out)
+        }
+        3 => {
+            let out = match lvl {
+                .Some(l) => std.compress.deflate.deflate_level(input, l),
+                .None => std.compress.deflate.deflate(input),
+            }
+            .Some(move out)
+        }
+        5 => .Some(std.compress.zstd.compress(input)),
+        _ => .None,
+    }
+}
+
+/// Pure-Blood decompression returning an owned `Vec<u8>` bounded by `max_out`
+/// (`0` applies `DEFAULT_DECOMPRESS_MAX_OUT`, `> 0` enforces that exact byte limit).
+/// Formats: 1=gzip, 2=zlib, 3=deflate-raw, 4=brotli, 5=zstd.
+pub fn decompress_bytes(format: u32, max_out: u64, input: [u8]) -> Option<Vec<u8>> {
+    let cap = effective_max_out(max_out)
+    match format {
+        1 => (try std.compress.gzip.decompress(input, cap)).ok(),
+        2 => {
+            let opts = std.compress.deflate.Options { max_out: cap, max_blocks: std.u64.MAX, size_hint: 0 }
+            (try std.compress.deflate.inflate_zlib(input, opts)).ok()
+        }
+        3 => (try std.compress.deflate.inflate_raw(input, cap)).ok(),
+        4 => (try brotli.decompress(input, cap)).ok(),
+        5 => (try std.compress.zstd.decompress(input, cap)).ok(),
+        _ => .None,
+    }
+}
+
+/// Compresses `input` and stashes the result in `(out_handle, out_len)`. Returns 0 or -1.
+pub fn compress_to_handle(format: u32, level: i32, input: [u8], mut out_handle: u64, mut out_len: u64) -> i32 {
+    out_handle = 0
+    out_len = 0
+    match compress_bytes(format, level, input) {
+        .Some(bytes) => stash_output_buf(move bytes, mut out_handle, mut out_len),
+        .None => -1,
+    }
+}
+
+@export("vk_compress")
+pub fn vk_compress(format: u32, level: i32, input: [u8], mut out_handle: u64, mut out_len: u64) -> i32 {
+    compress_to_handle(format, level, input, mut out_handle, mut out_len)
+}
+
+/// Decompresses `input` and stashes the result in `(out_handle, out_len)`. Returns 0 or -1.
+pub fn decompress_to_handle(format: u32, max_out: u64, input: [u8], mut out_handle: u64, mut out_len: u64) -> i32 {
+    out_handle = 0
+    out_len = 0
+    match decompress_bytes(format, max_out, input) {
+        .Some(bytes) => stash_output_buf(move bytes, mut out_handle, mut out_len),
+        .None => -1,
+    }
+}
+
+@export("vk_decompress")
+pub fn vk_decompress(format: u32, max_out: u64, input: [u8], mut out_handle: u64, mut out_len: u64) -> i32 {
+    decompress_to_handle(format, max_out, input, mut out_handle, mut out_len)
+}
+
+priv fn finish_into_or_stash(move bytes: Vec<u8>, mut out: [u8], mut out_handle: u64, mut out_len: u64) -> i32 {
+    let n = bytes.len()
+    out_len = n
+    if n <= out.len() {
+        out_handle = 0
+        if n > 0 {
+            let _ = std.slice.copy_bytes(mut out[0..n], bytes.view_of())
+        }
+        return 0
+    }
+    if stash_output_buf(move bytes, mut out_handle, mut out_len) == 0 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Fast single-call compression into caller buffer `out`, spilling without recomputation into
+/// `out_handle` (`return 1`) only if the compressed result exceeds `out.len()`.
+/// Returns 0 when written directly to `out`, 1 when stashed in `out_handle`, or -1 on error.
+pub fn compress_into_or_handle(
+    format: u32,
+    level: i32,
+    input: [u8],
+    mut out: [u8],
+    mut out_handle: u64,
+    mut out_len: u64,
+) -> i32 {
+    out_handle = 0
+    out_len = 0
+    match compress_bytes(format, level, input) {
+        .Some(bytes) => finish_into_or_stash(move bytes, mut out, mut out_handle, mut out_len),
+        .None => -1,
+    }
+}
+
+@export("vk_compress_into")
+pub fn vk_compress_into(
+    format: u32,
+    level: i32,
+    input: [u8],
+    mut out: [u8],
+    mut out_handle: u64,
+    mut out_len: u64,
+) -> i32 {
+    compress_into_or_handle(format, level, input, mut out, mut out_handle, mut out_len)
+}
+
+/// Fast single-call decompression into caller buffer `out`, spilling without recomputation into
+/// `out_handle` (`return 1`) only if the decompressed output exceeds `out.len()`.
+/// Returns 0 when written directly to `out`, 1 when stashed in `out_handle`, or -1 on error.
+pub fn decompress_into_or_handle(
+    format: u32,
+    max_out: u64,
+    input: [u8],
+    mut out: [u8],
+    mut out_handle: u64,
+    mut out_len: u64,
+) -> i32 {
+    out_handle = 0
+    out_len = 0
+    match decompress_bytes(format, max_out, input) {
+        .Some(bytes) => finish_into_or_stash(move bytes, mut out, mut out_handle, mut out_len),
+        .None => -1,
+    }
+}
+
+@export("vk_decompress_into")
+pub fn vk_decompress_into(
+    format: u32,
+    max_out: u64,
+    input: [u8],
+    mut out: [u8],
+    mut out_handle: u64,
+    mut out_len: u64,
+) -> i32 {
+    decompress_into_or_handle(format, max_out, input, mut out, mut out_handle, mut out_len)
+}
+
+/// IEEE 802.3 CRC-32 (`init = 0` for fresh computation; pass prior return value to chain chunks).
+@inline
+pub fn crc32_update(init: u32, data: [u8]) -> u32 {
+    std.hash.crc32_from(init, data)
+}
+
+@export("vk_crc32")
+pub fn vk_crc32(init: u32, data: [u8]) -> u32 {
+    crc32_update(init, data)
+}
+
+/// RFC 1950 Adler-32 (`init = 1` for fresh computation; pass prior return value to chain chunks).
+@inline
+pub fn adler32_update(init: u32, data: [u8]) -> u32 {
+    std.compress.deflate.adler32_from(init, data)
+}
+
+@export("vk_adler32")
+pub fn vk_adler32(init: u32, data: [u8]) -> u32 {
+    adler32_update(init, data)
+}
+
+// ---- Benchmarks ----
+
+pub fn bench_gzip_roundtrip_16k(mut b: std.perf.Bencher) -> u64 {
+    let src = Vec.with_capacity<u8>(16384)
+    for i in 0u64..16384u64 {
+        src.push(((i * 31u64) & 63u64).to_u8() + 32u8)
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let .Some(enc) = compress_bytes(COMPRESS_GZIP, -1, src.view_of()) else { return 0 }
+        let .Some(dec) = decompress_bytes(COMPRESS_GZIP, 32768, enc.view_of()) else { return 0 }
+        acc = acc.wrapping_add(enc.len() + dec.len())
+    }
+    acc
+}
+
+pub fn bench_zstd_roundtrip_16k(mut b: std.perf.Bencher) -> u64 {
+    let src = Vec.with_capacity<u8>(16384)
+    for i in 0u64..16384u64 {
+        src.push(((i * 17u64) & 31u64).to_u8() + 65u8)
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let .Some(enc) = compress_bytes(COMPRESS_ZSTD, -1, src.view_of()) else { return 0 }
+        let .Some(dec) = decompress_bytes(COMPRESS_ZSTD, 32768, enc.view_of()) else { return 0 }
+        acc = acc.wrapping_add(enc.len() + dec.len())
+    }
+    acc
+}
+
+pub fn bench_crc32_64k(mut b: std.perf.Bencher) -> u64 {
+    let data = Vec.filled<u8>(65536, 0x37u8)
+    let acc: u64 = 0
+    while b.step() {
+        let c = crc32_update(0, data.view_of())
+        acc = acc.wrapping_add(c.to_u64())
+    }
+    acc
+}

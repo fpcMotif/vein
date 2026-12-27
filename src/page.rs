@@ -1,5 +1,4 @@
 //! One page: the native tree with its styles and layout, and the JavaScript heap that owns the DOM.
-use crate::crypt;
 use crate::jsc::{Ctx, Js, Obj, Val};
 use crate::broker::AGENT;
 use crate::canvas::{self, Canvases};
@@ -626,7 +625,10 @@ impl Page {
                 }
                 4 => {
                     let n = ops[i + 2] as usize;
-                    let want: Vec<NodeId> = ops[i + 3..i + 3 + n].iter().filter_map(|k| ids[*k as usize]).collect();
+                    let want: Vec<NodeId> = ops[i + 3..i + 3 + n]
+                        .iter()
+                        .filter_map(|k| ids[*k as usize].filter(|id| m.doc.get_node(*id).is_some()))
+                        .collect();
                     if let Some(p) = ids[ops[i + 1] as usize].filter(|p| m.doc.get_node(*p).is_some()) {
                         set_children(&mut m, p, &want);
                     }
@@ -674,37 +676,64 @@ fn set_children(m: &mut blitz_dom::DocumentMutator<'_>, p: NodeId, want: &[NodeI
     }
     let z = have[a..].iter().rev().zip(want[a..].iter().rev()).take_while(|(x, y)| x == y).count();
     let (old, new) = (&have[a..have.len() - z], &want[a..want.len() - z]);
-    let after = (z > 0).then(|| have[have.len() - z]);
-    let place: HashMap<NodeId, usize> = new.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-    // The longest run of children that is already in order can stay where it is
-    let mut at = vec![];
-    for n in old {
-        match place.get(n) {
-            Some(i) => at.push(*i),
-            None => m.remove_node(*n),
+    if new.is_empty() {
+        for n in old {
+            m.remove_node(*n);
         }
+        return;
     }
-    let mut stay = vec![false; new.len()];
-    let (mut tails, mut prev): (Vec<usize>, Vec<Option<usize>>) = (vec![], vec![None; at.len()]);
-    for i in 0..at.len() {
-        let k = tails.partition_point(|t| at[*t] < at[i]);
-        prev[i] = k.checked_sub(1).map(|k| tails[k]);
-        if k == tails.len() { tails.push(i) } else { tails[k] = i }
+    let after = (z > 0).then(|| have[have.len() - z]);
+    // Every live NodeId in Blitz's SlotMap has a unique 32-bit slot index (`as_u64() as u32`).
+    let mut old_stack = [0u32; 32];
+    let mut new_stack = [0u32; 32];
+    let mut stay_stack = [0u8; 32];
+    let mut keep_stack = [0u8; 32];
+    let (mut old_heap, mut new_heap, mut stay_heap, mut keep_heap);
+    let old_ids: &mut [u32] = if old.len() <= 32 {
+        &mut old_stack[..old.len()]
+    } else {
+        old_heap = vec![0u32; old.len()];
+        &mut old_heap
+    };
+    let new_ids: &mut [u32] = if new.len() <= 32 {
+        &mut new_stack[..new.len()]
+    } else {
+        new_heap = vec![0u32; new.len()];
+        &mut new_heap
+    };
+    let stay: &mut [u8] = if new.len() <= 32 {
+        &mut stay_stack[..new.len()]
+    } else {
+        stay_heap = vec![0u8; new.len()];
+        &mut stay_heap
+    };
+    let keep: &mut [u8] = if old.len() <= 32 {
+        &mut keep_stack[..old.len()]
+    } else {
+        keep_heap = vec![0u8; old.len()];
+        &mut keep_heap
+    };
+    for (dst, id) in old_ids.iter_mut().zip(old) {
+        *dst = id.as_u64() as u32;
     }
-    let mut t = tails.last().copied();
-    while let Some(i) = t {
-        stay[at[i]] = true;
-        t = prev[i];
+    for (dst, id) in new_ids.iter_mut().zip(new) {
+        *dst = id.as_u64() as u32;
+    }
+    crate::veinkit::dom_reconcile(old_ids, new_ids, stay, keep);
+    for (id, &kept) in old.iter().zip(keep.iter()) {
+        if kept == 0 {
+            m.remove_node(*id);
+        }
     }
     // Put the others in, from the back, a run at a time
     let (mut end, mut next) = (new.len(), after);
     while end > 0 {
-        if stay[end - 1] {
+        if stay[end - 1] != 0 {
             next = Some(new[end - 1]);
             end -= 1;
             continue;
         }
-        let from = (0..end).rev().find(|i| stay[*i]).map_or(0, |i| i + 1);
+        let from = (0..end).rev().find(|i| stay[*i] != 0).map_or(0, |i| i + 1);
         match next {
             Some(n) => m.insert_nodes_before(n, &new[from..end]),
             None => m.append_children(p, &new[from..end]),
@@ -771,6 +800,83 @@ macro_rules! native {
 }
 fn area(js: Js, v: Val) -> Area {
     if js.to_bool(v) { Area::Session } else { Area::Local }
+}
+fn idna_host(host: &str) -> Option<String> {
+    if host.is_empty() || host.is_ascii() || host.starts_with('[') {
+        return Some(host.to_string());
+    }
+    crate::veinkit::idna_to_ascii(host).filter(|s| !s.is_empty())
+}
+fn idna_url(raw: &str, base_special: bool, base_is_file: bool) -> Option<String> {
+    if raw.is_ascii() {
+        return Some(raw.to_string());
+    }
+    let s = raw.trim_matches(|c: char| c <= ' ');
+    let scheme_end = s.find(':').filter(|&i| {
+        i > 0
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.as_bytes()[..i].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    let (special, is_file, after_scheme) = match scheme_end {
+        Some(i) => {
+            let sc = &s[..i];
+            let f = sc.eq_ignore_ascii_case("file");
+            let sp = f
+                || sc.eq_ignore_ascii_case("http")
+                || sc.eq_ignore_ascii_case("https")
+                || sc.eq_ignore_ascii_case("ws")
+                || sc.eq_ignore_ascii_case("wss")
+                || sc.eq_ignore_ascii_case("ftp");
+            (sp, f, i + 1)
+        }
+        None => (base_special, base_is_file, 0),
+    };
+    let rest = &s[after_scheme..];
+    let is_slash = |c: u8| c == b'/' || (special && c == b'\\');
+    let max_slashes = if special && !is_file { usize::MAX } else { 2 };
+    let slashes = rest.bytes().take_while(|&b| is_slash(b)).take(max_slashes).count();
+    let has_auth = if scheme_end.is_some() {
+        if special { !is_file || slashes == 2 } else { slashes == 2 }
+    } else {
+        slashes == 2 || (special && !is_file && slashes >= 2)
+    };
+    if !has_auth || (scheme_end.is_some() && special && slashes == 0 && base_special) {
+        return Some(raw.to_string());
+    }
+    let auth_start = after_scheme + slashes;
+    let auth_tail = &s[auth_start..];
+    let auth_len = auth_tail
+        .find(|c: char| c == '/' || c == '?' || c == '#' || (special && c == '\\'))
+        .unwrap_or(auth_tail.len());
+    let auth = &auth_tail[..auth_len];
+    let hp_off = auth.rfind('@').map_or(0, |i| i + 1);
+    let hp = &auth[hp_off..];
+    if hp.starts_with('[') {
+        return Some(raw.to_string());
+    }
+    let host_len = hp.find(':').unwrap_or(hp.len());
+    let host = &hp[..host_len];
+    if host.is_ascii() {
+        return Some(raw.to_string());
+    }
+    let ascii = idna_host(host)?;
+    let host_abs_start = auth_start + hp_off;
+    let host_abs_end = host_abs_start + host_len;
+    let mut out = String::with_capacity(s.len() + ascii.len());
+    out.push_str(&s[..host_abs_start]);
+    out.push_str(&ascii);
+    out.push_str(&s[host_abs_end..]);
+    Some(out)
+}
+fn parse_url(u: &str, b: &str) -> Option<Url> {
+    if b.is_empty() {
+        Url::parse(&idna_url(u, false, false)?).ok()
+    } else {
+        let base = Url::parse(&idna_url(b, false, false)?).ok()?;
+        let is_file = base.scheme() == "file";
+        let sp = is_file || matches!(base.scheme(), "http" | "https" | "ws" | "wss" | "ftp");
+        base.join(&idna_url(u, sp, is_file)?).ok()
+    }
 }
 fn url_parts(js: Js, u: &Url) -> Val {
     let q = |s: Option<&str>, c: char| s.filter(|s| !s.is_empty()).map_or(String::new(), |s| format!("{c}{s}"));
@@ -919,20 +1025,25 @@ native! {
     "media" => |js, a, _e| js.bool(blitz_dom::parse_media_query(&js.to_string(a[0])).matches(&mut page().doc));
     "url" => |js, a, _e| {
         let (u, b) = (js.to_string(a[0]), js.to_string(a[1]));
-        let r = if b.is_empty() { Url::parse(&u) } else { Url::parse(&b).and_then(|b| b.join(&u)) };
-        r.map_or(js.null(), |u| url_parts(js, &u))
+        parse_url(&u, &b).map_or(js.null(), |u| url_parts(js, &u))
     };
     "urlSet" => |js, a, _e| {
-        let Ok(mut u) = Url::parse(&js.to_string(a[0])) else { return js.null() };
+        let Some(mut u) = parse_url(&js.to_string(a[0]), "") else { return js.null() };
         let v = js.to_string(a[2]);
         let tail = |c: char| { let t = v.strip_prefix(c).unwrap_or(&v); (!t.is_empty()).then_some(t) };
         match js.to_string(a[1]).as_str() {
-            "href" => match Url::parse(&v) { Ok(n) => u = n, Err(_) => return js.null() },
+            "href" => match parse_url(&v, "") { Some(n) => u = n, None => return js.null() },
             "protocol" => { let _ = u.set_scheme(v.trim_end_matches(':')); }
             "username" => { let _ = u.set_username(&v); }
             "password" => { let _ = u.set_password((!v.is_empty()).then_some(v.as_str())); }
-            "host" => { let (h, p) = v.split_once(':').unwrap_or((&v, "")); let _ = u.set_host(Some(h)); if let Ok(p) = p.parse() { let _ = u.set_port(Some(p)); } }
-            "hostname" => { let _ = u.set_host(Some(&v)); }
+            "host" => {
+                let (h, p) = v.split_once(':').unwrap_or((&v, ""));
+                if let Some(ah) = idna_host(h) {
+                    let _ = u.set_host(Some(&ah));
+                    if let Ok(p) = p.parse() { let _ = u.set_port(Some(p)); }
+                }
+            }
+            "hostname" => if let Some(ah) = idna_host(&v) { let _ = u.set_host(Some(&ah)); },
             "port" => { let _ = u.set_port(v.parse().ok()); }
             "pathname" => u.set_path(&v),
             "search" => u.set_query(tail('?')),
@@ -1047,37 +1158,184 @@ native! {
     };
     "run" => |js, a, exc| {
         let (code, url) = (js.to_string(a[0]), js.to_string(a[1]));
-        let new = crate::module::script(&code);
+        let new = crate::veinkit::js_script(&code);
         match js.eval(new.as_deref().unwrap_or(&code), &url) {
             Ok(v) => v,
             // JavaScriptCore gives up if the end of a worker is thrown again
-            Err(_) if page().ended() => js.undefined(),
+            Err(_) if !PAGE.get().is_null() && page().ended() => js.undefined(),
             Err(e) => { unsafe { *exc = e }; js.undefined() }
         }
     };
-    "module" => |js, a, exc| match crate::module::module(&js.to_string(a[0])) {
-        Ok(m) => js.array(&[js.str(&m.body), js.str(&m.deps.join("\n"))]),
+    "module" => |js, a, exc| match crate::veinkit::js_module(&js.to_string(a[0])) {
+        Ok(m) => {
+            let url = if js.is_nullish(a[1]) { "vein:module".into() } else { js.to_string(a[1]) };
+            match js.eval(&m.body, &url) {
+                Ok(_) => js.array(&[js.str(&m.body), js.str(&m.deps.join("\n"))]),
+                Err(_) if !PAGE.get().is_null() && page().ended() => js.undefined(),
+                Err(e) => { unsafe { *exc = e }; js.undefined() }
+            }
+        }
         Err(e) => {
-            let code = format!("new SyntaxError({:?})", e);
+            let code = format!("new SyntaxError({e:?})");
             unsafe { *exc = js.eval(&code, "vein").unwrap_or(js.undefined()) };
             js.undefined()
         }
     };
-    "digest" => |js, a, _e| js.bytes(&crypt::hash(js.to_num(a[0]) as u32, unsafe { js.view(a[1]) }));
-    "hmac" => |js, a, _e| js.bytes(&crypt::sign(js.to_num(a[0]) as u32, unsafe { js.view(a[1]) }, unsafe { js.view(a[2]) }));
-    "seal" => |js, a, _e| match unsafe { crypt::gcm(js.to_bool(a[0]), js.view(a[1]), js.view(a[2]), js.view(a[3]), js.view(a[4])) } {
+    "digest" => |js, a, _e| {
+        let kind = js.to_num(a[0]) as u32;
+        let len = match kind {
+            1 => 20,
+            2 | 6 | 7 => 32,
+            3 => 48,
+            4 | 5 => 64,
+            _ => return js.null(),
+        };
+        let (val, dst) = js.make_bytes(len);
+        match crate::veinkit::hash_into(kind, unsafe { js.view(a[1]) }, dst) {
+            Some(_) => val,
+            None => js.null(),
+        }
+    };
+    "hmac" => |js, a, _e| {
+        let kind = js.to_num(a[0]) as u32;
+        let len = match kind {
+            1 => 20,
+            2 => 32,
+            3 => 48,
+            4 => 64,
+            _ => return js.null(),
+        };
+        let (val, dst) = js.make_bytes(len);
+        match crate::veinkit::hmac_into(kind, unsafe { js.view(a[1]) }, unsafe { js.view(a[2]) }, dst) {
+            Some(_) => val,
+            None => js.null(),
+        }
+    };
+    "seal" => |js, a, _e| {
+        let seal = js.to_bool(a[0]);
+        let key: &[u8] = unsafe { js.view(a[1]) };
+        let iv: &[u8] = unsafe { js.view(a[2]) };
+        let aad: &[u8] = unsafe { js.view(a[3]) };
+        let data: &[u8] = unsafe { js.view(a[4]) };
+        let Some(out_len) = (if seal { data.len().checked_add(16) } else { data.len().checked_sub(16) }) else {
+            return js.null();
+        };
+        let (arr, out) = js.make_bytes(out_len);
+        if crate::veinkit::aes_gcm_into(seal, key, iv, aad, data, out) == Some(out_len) {
+            arr
+        } else {
+            js.null()
+        }
+    };
+    "derive" => |js, a, _e| match crate::veinkit::derive(js.to_num(a[0]) as u32, unsafe { js.view(a[1]) }, unsafe { js.view(a[2]) }, unsafe { js.view(a[3]) }, js.to_num(a[4]) as u32, js.to_num(a[5]) as usize) {
         Some(b) => js.bytes(&b),
         None => js.null(),
     };
-    "derive" => |js, a, _e| match unsafe { crypt::derive(js.to_num(a[0]) as u32, js.view(a[1]), js.view(a[2]), js.view(a[3]), js.to_num(a[4]) as u32, js.to_num(a[5]) as usize) } {
+    "ed25519Pub" => |js, a, _e| match crate::veinkit::ed25519_public(unsafe { js.view(a[0]) }) {
         Some(b) => js.bytes(&b),
         None => js.null(),
     };
-    "utf8" => |js, a, _e| js.bytes(js.to_string(a[0]).as_bytes());
-    "fromUtf8" => |js, a, _e| js.str(&String::from_utf8_lossy(unsafe { js.view::<u8>(a[0]) }));
+    "ed25519Sign" => |js, a, _e| match crate::veinkit::ed25519_sign(unsafe { js.view(a[0]) }, unsafe { js.view(a[1]) }) {
+        Some(b) => js.bytes(&b),
+        None => js.null(),
+    };
+    "ed25519Verify" => |js, a, _e| js.bool(crate::veinkit::ed25519_verify(unsafe { js.view(a[0]) }, unsafe { js.view(a[1]) }, unsafe { js.view(a[2]) }));
+    "x25519Pub" => |js, a, _e| match crate::veinkit::x25519_public(unsafe { js.view(a[0]) }) {
+        Some(b) => js.bytes(&b),
+        None => js.null(),
+    };
+    "x25519Shared" => |js, a, _e| match crate::veinkit::x25519_shared(unsafe { js.view(a[0]) }, unsafe { js.view(a[1]) }) {
+        Some(b) => js.bytes(&b),
+        None => js.null(),
+    };
+    "compress" => |js, a, _e| match crate::veinkit::compress(js.to_num(a[0]) as u32, -1, unsafe { js.view(a[1]) }) {
+        Some(b) => js.bytes(&b),
+        None => js.null(),
+    };
+    "decompress" => |js, a, _e| match crate::veinkit::decompress(js.to_num(a[0]) as u32, 0, unsafe { js.view(a[1]) }) {
+        Some(b) => js.bytes(&b),
+        None => js.null(),
+    };
+    "btoa" => |js, a, _e| js.with_utf16(a[0], |u16s| {
+        thread_local!(static BTOA_IN: Cell<Vec<u8>> = const { Cell::new(Vec::new()) });
+        let n = u16s.len();
+        let enc_len = crate::veinkit::base64_encoded_len(n, true);
+        if n <= 512 {
+            let mut stack = [0u8; 512];
+            if crate::veinkit::u16_pack_latin1(u16s, &mut stack[..n]).is_none() {
+                return js.null();
+            }
+            return js
+                .make_ascii_str_with(enc_len, |dst| {
+                    crate::veinkit::base64_encode_into(&stack[..n], false, true, dst)
+                })
+                .unwrap_or_else(|| js.null());
+        }
+        let mut buf = BTOA_IN.take();
+        if buf.len() < n {
+            buf.resize(n, 0);
+        }
+        let res = if crate::veinkit::u16_pack_latin1(u16s, &mut buf[..n]).is_some() {
+            js.make_ascii_str_with(enc_len, |dst| {
+                crate::veinkit::base64_encode_into(&buf[..n], false, true, dst)
+            })
+            .unwrap_or_else(|| js.null())
+        } else {
+            js.null()
+        };
+        if buf.capacity() <= (8 << 20) {
+            BTOA_IN.set(buf);
+        }
+        res
+    });
+    "atob" => |js, a, _e| js.with_utf16(a[0], |u16s| {
+        thread_local! {
+            static ATOB_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+            static ATOB_OUT: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+        }
+        let n_chars = u16s.len();
+        let max_len = crate::veinkit::base64_max_decoded_len(n_chars);
+        if n_chars <= 512 {
+            let mut scratch = [0u8; 512];
+            let mut stack = [0u8; 387];
+            return match crate::veinkit::base64_decode_u16(u16s, crate::veinkit::BASE64_ATOB, &mut scratch[..n_chars], &mut stack[..max_len]) {
+                Some(n) => js.latin1_str(&stack[..n]),
+                None => js.null(),
+            };
+        }
+        let mut scratch = ATOB_SCRATCH.take();
+        if scratch.len() < n_chars {
+            scratch.resize(n_chars, 0);
+        }
+        let mut out = ATOB_OUT.take();
+        if out.len() < max_len {
+            out.resize(max_len, 0);
+        }
+        let res = match crate::veinkit::base64_decode_u16(u16s, crate::veinkit::BASE64_ATOB, &mut scratch[..n_chars], &mut out[..max_len]) {
+            Some(n) => js.latin1_str(&out[..n]),
+            None => js.null(),
+        };
+        if scratch.capacity() <= (8 << 20) {
+            ATOB_SCRATCH.set(scratch);
+        }
+        if out.capacity() <= (8 << 20) {
+            ATOB_OUT.set(out);
+        }
+        res
+    });
+    "utf8" => |js, a, _e| js.utf8_bytes(a[0]);
+    "fromUtf8" => |js, a, _e| js.str_from_utf8_bytes(unsafe { js.view::<u8>(a[0]) });
+    "encoding" => |js, a, _e| {
+        let s = js.to_string(a[0]);
+        let t = s.trim_matches(['\t', '\n', '\x0c', '\r', ' ']);
+        match encoding_rs::Encoding::for_label_no_replacement(t.as_bytes()) {
+            Some(enc) => js.str(&enc.name().to_ascii_lowercase()),
+            None => js.null(),
+        }
+    };
     "decode" => |js, a, _e| {
         let b: &mut [u8] = unsafe { js.view(a[0]) };
-        let Some(enc) = encoding_rs::Encoding::for_label(js.to_string(a[1]).as_bytes()) else { return js.null() };
+        let Some(enc) = encoding_rs::Encoding::for_label_no_replacement(js.to_string(a[1]).as_bytes()) else { return js.null() };
         let (s, bad) = enc.decode_without_bom_handling(b);
         if bad && js.to_bool(a[2]) { js.null() } else { js.str(&s) }
     };
@@ -1350,5 +1608,42 @@ impl blitz_dom::Document for Page {
             None => EventDriver::new(self, NoopEventHandler).flush_pending_events(),
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::veinkit::{js_module, js_script};
+
+    #[test]
+    fn rewrites() {
+        let m = js_module("import d, {a as b, c} from './x'; import * as n from 'y'; export {b, k as default}; export * from 'z'; let k = {b, q: c}; b(1); { let c = 2; c } c`t`; n.z(import.meta.url); import('w')").unwrap();
+        assert_eq!(m.deps, ["./x", "y", "z"]);
+        for part in [
+            "{b:__d[0][\"a\"], q: __d[0][\"c\"]}",
+            "(0,__d[0][\"a\"])(1)",
+            "{ let c = 2; c }",
+            "(0,__d[0][\"c\"])`t`",
+            "__d[1].z(__meta.url)",
+            "__import('w')",
+            "__e(\"b\",()=>__d[0][\"a\"]);",
+            "__e(\"default\",()=>k);",
+            "for(const k in __d[2])",
+        ] {
+            assert!(m.body.contains(part), "{part}\n{}", m.body);
+        }
+        let m = js_module("export default function(a){return a}\nexport default_;").err();
+        assert!(m.is_some());
+        let m = js_module("export default function(a){return a}\nexport const {x, y: [z]} = {}, w = await 1").unwrap();
+        assert!(
+            m.body.starts_with("(async function")
+                && m.body.contains("function __default(a){return a}")
+                && m.body.contains("__e(\"z\",()=>z)"),
+            "{}",
+            m.body
+        );
+        assert!(js_module("export default class {}").unwrap().body.contains("const __default = (class {});"));
+        assert_eq!(js_script("x('import');"), None);
+        assert_eq!(js_script("import('a')").unwrap(), "__import('a')");
     }
 }

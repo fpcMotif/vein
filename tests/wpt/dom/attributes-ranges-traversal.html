@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>DOM Attributes, NamedNodeMap, TreeWalker, Range, and DOMImplementation</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="attr-root"></div>
+<script>
+"use strict";
+
+test(() => {
+  const el = document.createElement("div");
+  assert_equals(el.getAttribute("missing"), null);
+  assert_false(el.hasAttribute("missing"));
+
+  el.setAttribute("DATA-Mixed", "hello");
+  assert_true(el.hasAttribute("data-mixed"));
+  assert_equals(el.getAttribute("data-mixed"), "hello");
+  assert_array_equals(el.getAttributeNames(), ["data-mixed"]);
+
+  el.removeAttribute("DATA-MIXED");
+  assert_false(el.hasAttribute("data-mixed"));
+}, "HTML Element ASCII-lowercases attribute names across set/get/has/remove");
+
+test(() => {
+  const el = document.createElement("button");
+  assert_true(el.toggleAttribute("disabled"));
+  assert_equals(el.getAttribute("disabled"), "");
+  assert_false(el.toggleAttribute("disabled"));
+  assert_false(el.hasAttribute("disabled"));
+  assert_false(el.toggleAttribute("disabled", false));
+  assert_true(el.toggleAttribute("disabled", true));
+  assert_true(el.hasAttribute("disabled"));
+}, "Element.prototype.toggleAttribute with and without force boolean");
+
+test(() => {
+  const d = document.createElement("div");
+  d.innerHTML = '<p a="1" b="2" c="3"></p>';
+  const p = d.firstElementChild;
+  assert_equals(p.attributes.length, 3);
+  assert_equals(p.attributes.b.value, "2");
+  assert_array_equals([...p.attributes].map((a) => `${a.name}=${a.value}`), ["a=1", "b=2", "c=3"]);
+}, "NamedNodeMap live attributes length, named access, and iteration");
+
+test(() => {
+  const svgG = document.createElementNS("http://www.w3.org/2000/svg", "g");
+  assert_equals(svgG.namespaceURI, "http://www.w3.org/2000/svg");
+  assert_equals(svgG.tagName, "g", "Non-HTML namespace preserves tagName case");
+
+  const htmlDiv = document.createElement("div");
+  assert_equals(htmlDiv.namespaceURI, "http://www.w3.org/1999/xhtml");
+  assert_equals(htmlDiv.tagName, "DIV", "HTML namespace uppercases tagName");
+}, "Namespace URI and tagName casing for HTML vs SVG elements");
+
+test(() => {
+  const root = document.createElement("div");
+  root.innerHTML = "<span>a</span><!--comment--><b><i>b</i><u>c</u></b>";
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  const tags = [];
+  while (walker.nextNode()) {
+    tags.push(walker.currentNode.tagName);
+  }
+  assert_array_equals(tags, ["SPAN", "B", "I", "U"]);
+}, "Document.createTreeWalker with NodeFilter.SHOW_ELEMENT traverses in tree order");
+
+test(() => {
+  const root = document.createElement("div");
+  root.innerHTML = '<p class="keep">1</p><p class="skip">2</p><p class="keep">3</p>';
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, (node) =>
+    node.classList.contains("keep") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
+  );
+  const texts = [];
+  while (walker.nextNode()) {
+    texts.push(walker.currentNode.textContent);
+  }
+  assert_array_equals(texts, ["1", "3"]);
+}, "TreeWalker custom filter function accepts matching elements and skips non-matching");
+
+test(() => {
+  const host = document.getElementById("attr-root");
+  host.innerHTML = "<div id='ctx'><span>old</span></div>";
+  const range = document.createRange();
+  range.selectNodeContents(host.firstElementChild);
+  const frag = range.createContextualFragment("<em>fresh-1</em><strong>fresh-2</strong>");
+  assert_equals(frag.childNodes.length, 2);
+  assert_equals(frag.firstElementChild.tagName, "EM");
+}, "Range.selectNodeContents and Range.createContextualFragment");
+
+test(() => {
+  const subDoc = document.implementation.createHTMLDocument("SubTitle");
+  assert_equals(subDoc.title, "SubTitle");
+  assert_equals(subDoc.documentElement.tagName, "HTML");
+  assert_equals(subDoc.head.tagName, "HEAD");
+  assert_equals(subDoc.body.tagName, "BODY");
+}, "DOMImplementation.createHTMLDocument creates complete head/body skeleton");
+
+test(() => {
+  assert_throws_js(TypeError, () => {
+    new HTMLDivElement();
+  }, "Direct invocation of HTMLDivElement constructor throws TypeError");
+  assert_true(document.createElement("custom-unknown") instanceof HTMLElement);
+  assert_true(document.createElement("notastandardtag") instanceof HTMLUnknownElement);
+}, "HTML element constructor brand checks and HTMLUnknownElement fallback");
+
+test(() => {
+  const c = document.createComment("hello comment");
+  assert_equals(c.nodeType, Node.COMMENT_NODE);
+  assert_equals(c.data, "hello comment");
+  assert_equals(c.length, 13);
+}, "Document.createComment produces COMMENT_NODE CharacterData");
+</script>

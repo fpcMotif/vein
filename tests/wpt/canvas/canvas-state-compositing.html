@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Canvas 2D Path2D, compositing, alpha, gradients, and DOMMatrix geometry</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+"use strict";
+
+function make2d(w = 32, h = 32) {
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  return c.getContext("2d");
+}
+
+test(() => {
+  const ctx = make2d(30, 30);
+  const p = new Path2D();
+  p.rect(5, 5, 20, 20);
+  assert_true(ctx.isPointInPath(p, 15, 15));
+  assert_false(ctx.isPointInPath(p, 2, 2));
+
+  ctx.fillStyle = "#00ff00";
+  ctx.fill(p);
+  assert_array_equals(ctx.getImageData(15, 15, 1, 1).data, [0, 255, 0, 255]);
+  assert_array_equals(ctx.getImageData(2, 2, 1, 1).data, [0, 0, 0, 0]);
+}, "Path2D reusable path object with isPointInPath(path, x, y) and fill(path)");
+
+test(() => {
+  const ctx = make2d(20, 20);
+  const svgPath = new Path2D("M 2 2 L 18 2 L 18 18 L 2 18 Z");
+  ctx.fillStyle = "#ff0000";
+  ctx.fill(svgPath);
+  assert_array_equals(ctx.getImageData(10, 10, 1, 1).data, [255, 0, 0, 255]);
+}, "Path2D SVG path data constructor ('M ... L ... Z')");
+
+test(() => {
+  const ctx = make2d(16, 16);
+  ctx.fillStyle = "#ffffff";
+  ctx.globalAlpha = 0.5;
+  ctx.fillRect(0, 0, 16, 16);
+  const px = ctx.getImageData(8, 8, 1, 1).data;
+  assert_approx_equals(px[0], 255, 2);
+  assert_approx_equals(px[3], 128, 2);
+}, "CanvasRenderingContext2D globalAlpha modulates painted alpha channel");
+
+test(() => {
+  const ctx = make2d(20, 20);
+  ctx.fillStyle = "#ff0000";
+  ctx.fillRect(0, 0, 20, 20);
+  ctx.globalCompositeOperation = "destination-out";
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(5, 5, 10, 10);
+
+  assert_array_equals(ctx.getImageData(2, 2, 1, 1).data, [255, 0, 0, 255], "Outside punch-out stays red");
+  assert_array_equals(ctx.getImageData(10, 10, 1, 1).data, [0, 0, 0, 0], "destination-out clears punched region");
+}, "globalCompositeOperation 'destination-out' punches transparent region");
+
+test(() => {
+  const ctx = make2d(40, 10);
+  const grad = ctx.createLinearGradient(0, 0, 40, 0);
+  grad.addColorStop(0, "#ff0000");
+  grad.addColorStop(1, "#0000ff");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 40, 10);
+
+  const left = ctx.getImageData(1, 5, 1, 1).data;
+  const right = ctx.getImageData(39, 5, 1, 1).data;
+  assert_greater_than(left[0], 220, "Left edge dominated by red stop");
+  assert_less_than(left[2], 35);
+  assert_greater_than(right[2], 220, "Right edge dominated by blue stop");
+  assert_less_than(right[0], 35);
+}, "CanvasGradient createLinearGradient interpolates color stops");
+
+test(() => {
+  const ctx = make2d(16, 16);
+  ctx.fillStyle = "#112233";
+  ctx.lineWidth = 5;
+  ctx.save();
+  ctx.fillStyle = "#aabbcc";
+  ctx.lineWidth = 12;
+  assert_equals(ctx.lineWidth, 12);
+  ctx.restore();
+  assert_equals(ctx.fillStyle, "#112233");
+  assert_equals(ctx.lineWidth, 5);
+}, "Context state stack save() and restore() preserves fillStyle and lineWidth");
+
+test(() => {
+  const m = new DOMMatrix().translate(10, 20).scale(2, 3);
+  const pt = new DOMPoint(5, 4).matrixTransform(m);
+  assert_approx_equals(pt.x, 20, 1e-6);
+  assert_approx_equals(pt.y, 32, 1e-6);
+}, "DOMMatrix translate/scale chaining and DOMPoint.prototype.matrixTransform");
+
+test(() => {
+  const r = new DOMRect(10, 20, 100, 50);
+  assert_equals(r.left, 10);
+  assert_equals(r.top, 20);
+  assert_equals(r.right, 110);
+  assert_equals(r.bottom, 70);
+}, "DOMRect left, top, right, bottom geometry getters");
+</script>

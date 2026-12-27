@@ -2,7 +2,7 @@
 //! Only sound that is ready to play leaves the process.
 use crate::canvas;
 use crate::link::{Heard, Link};
-use crate::mp4::{self, Bits, Codec, Movie, Sample, Track};
+use crate::veinkit::mp4::{self, Bits, Codec, Movie, Sample, Track};
 use crate::wire::{ToBrowser, ToPage};
 use blitz_traits::net::Bytes;
 use std::cmp::Reverse;

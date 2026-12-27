@@ -980,13 +980,7 @@ pub fn read(px: &Pixmap, x: i64, y: i64, w: i64, h: i64, out: &mut [u8]) {
         let from = &data[((row * pw + l) * 4) as usize..((row * pw + r) * 4) as usize];
         let at = (((row - y) * w + l - x) * 4) as usize;
         let to = &mut out[at..at + from.len()];
-        for (t, f) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
-            *t = match f[3] {
-                255 => *f,
-                0 => [0; 4],
-                a => { let u = |v: u8| ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8; [u(f[0]), u(f[1]), u(f[2]), a] }
-            };
-        }
+        crate::veinkit::unpremultiply_row(from, to);
     }
 }
 /// Copies a rectangle in.
@@ -1011,7 +1005,8 @@ pub fn encode(px: &Pixmap, quality: f64) -> Option<Vec<u8>> {
     let mut out = vec![];
     if quality >= 0.0 {
         // Without transparency, on black
-        let rgb: Vec<u8> = px.data().iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        let mut rgb = vec![0u8; w as usize * h as usize * 3];
+        crate::veinkit::rgba_to_rgb(px.data_as_u8_slice(), &mut rgb);
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, (quality as u8).clamp(1, 100)).encode(&rgb, w, h, image::ExtendedColorType::Rgb8).ok()?;
     } else {
         let mut data = vec![0; w as usize * h as usize * 4];
@@ -1044,16 +1039,35 @@ pub fn svg(s: &blitz_dom::node::SvgImageData) -> Option<Pixmap> {
 
 /// Reads a picture file.
 pub fn decode(bytes: &[u8]) -> Option<Pixmap> {
-    match image::load_from_memory(bytes) {
-        Ok(i) => { let i = i.into_rgba8(); pixmap(i.width(), i.height(), i.into_raw()) }
-        Err(_) => svg(&blitz_dom::node::SvgImageData::from_data(bytes, &Default::default(), &Default::default()).ok()?),
+    let from_premul = |dec: crate::veinkit::DecodedImage| -> Option<Pixmap> {
+        let mut p = Pixmap::new(dec.width.try_into().ok()?, dec.height.try_into().ok()?);
+        let n = p.data_as_u8_slice().len();
+        p.data_as_u8_slice_mut().copy_from_slice(dec.pixels.get(..n)?);
+        p.set_may_have_transparency(true);
+        Some(p)
+    };
+    if let Ok(info) = crate::veinkit::image_inspect(bytes, MOST)
+        && info.format != crate::veinkit::ImageFormat::Svg
+        && let Ok(dec) = crate::veinkit::image_decode_premul(bytes, MOST)
+    {
+        return from_premul(dec);
     }
+    if let Ok(i) = image::load_from_memory(bytes) {
+        let i = i.into_rgba8();
+        return pixmap(i.width(), i.height(), i.into_raw());
+    }
+    if let Ok(s) = blitz_dom::node::SvgImageData::from_data(bytes, &Default::default(), &Default::default())
+        && let Some(p) = svg(&s)
+    {
+        return Some(p);
+    }
+    crate::veinkit::image_decode_premul(bytes, MOST).ok().and_then(from_premul)
 }
 pub fn pixmap(w: u32, h: u32, rgba: Vec<u8>) -> Option<Pixmap> {
     let mut p = Pixmap::new(w.try_into().ok()?, h.try_into().ok()?);
     let n = p.data_as_u8_slice().len();
     p.data_as_u8_slice_mut().copy_from_slice(rgba.get(..n)?);
-    vello_common::pixmap::premultiply_rgba8(p.data_as_u8_slice_mut());
+    crate::veinkit::premultiply_in_place(p.data_as_u8_slice_mut());
     p.set_may_have_transparency(true);
     Some(p)
 }

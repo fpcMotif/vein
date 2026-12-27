@@ -1,0 +1,350 @@
+//! Exhaustive unit & conformance tests for `lexer_module.blood`.
+namespace veinkit
+
+priv fn unwrap_mod(code: str) -> Module needs { std.test.Asserts } {
+    match js_module(code) {
+        .Ok(m) => m
+        .Err(e) => {
+            std.test.fail_msg("expected Ok module, got Err: $e\ncode:\n$code")
+            Module { body: "", deps: [] }
+        }
+    }
+}
+
+test "matches rust src/module.rs tests verbatim" {
+    let m = unwrap_mod("import d, {a as b, c} from './x'; import * as n from 'y'; export {b, k as default}; export * from 'z'; let k = {b, q: c}; b(1); { let c = 2; c } c`t`; n.z(import.meta.url); import('w')")
+    assert m.deps == ["./x", "y", "z"]
+    let parts = [
+        "{b:__d[0][\"a\"], q: __d[0][\"c\"]}"
+        "(0,__d[0][\"a\"])(1)"
+        "{ let c = 2; c }"
+        "(0,__d[0][\"c\"])`t`"
+        "__d[1].z(__meta.url)"
+        "__import('w')"
+        "__e(\"b\",()=>__d[0][\"a\"]);"
+        "__e(\"default\",()=>k);"
+        "for(const k in __d[2])if(k!==\"default\"&&!(k in __x))__e(k,()=>__d[2][k]);"
+    ]
+    for part in parts {
+        assert m.body.contains(part)
+    }
+
+    // SyntaxError on `export default_;`
+    assert js_module("export default function(a){return a}\nexport default_;").is_err()
+
+    let m2 = unwrap_mod("export default function(a){return a}\nexport const {x, y: [z]} = {}, w = await 1")
+    assert m2.body.starts_with("(async function")
+    assert m2.body.contains("function __default(a){return a}")
+    assert m2.body.contains("__e(\"x\",()=>x);")
+    assert m2.body.contains("__e(\"z\",()=>z);")
+    assert m2.body.contains("__e(\"w\",()=>w);")
+
+    let m3 = unwrap_mod("export default class {}")
+    assert m3.body.contains("const __default = (class {});")
+    assert m3.body.contains("__e(\"default\",()=>__default);")
+
+    assert js_script("x('import');") == .None
+    assert js_script("import('a')") == .Some("__import('a')")
+}
+
+test "regexp vs division disambiguation in all tricky contexts" {
+    let code = r#"
+import { a, b } from './m';
+function check(x, y, c) {
+    if (x) /a\/b[/]c/.test(a);
+    const div1 = (a + b) / c;
+    { const inner = 1; } /regex_after_block/gi.test(b);
+    const objDiv = { a: 1 } / 2;
+    const postInc = x++ / 2;
+    switch (x) {
+        case /case_re/.test(a):
+            return /ret_re/.exec(b);
+    }
+}
+export async function* gen(v) {
+    yield /yield_re/.test(a);
+    await /await_re/.test(b);
+    throw /throw_re/;
+}
+"#
+    let m = unwrap_mod(code)
+    assert m.deps == ["./m"]
+    // Inside regexes `/a\/b[/]c/`, `a` is regex text, NOT rewritten, while `.test(a)` IS rewritten!
+    assert m.body.contains("/a\\/b[/]c/.test(__d[0][\"a\"])")
+    assert m.body.contains("(__d[0][\"a\"] + __d[0][\"b\"]) / c")
+    assert m.body.contains("/regex_after_block/gi.test(__d[0][\"b\"])")
+    assert m.body.contains("{ a: 1 } / 2")
+    assert m.body.contains("x++ / 2")
+    assert m.body.contains("case /case_re/.test(__d[0][\"a\"]):")
+    assert m.body.contains("return /ret_re/.exec(__d[0][\"b\"]);")
+    assert m.body.contains("yield /yield_re/.test(__d[0][\"a\"]);")
+    assert m.body.contains("await /await_re/.test(__d[0][\"b\"]);")
+    // `await` inside `async function*` must NOT mark top-level wrapper async!
+    assert m.body.starts_with("(function(")
+}
+
+test "nested template literals and tagged templates" {
+    let code = "import { tag, a, b, c } from './tpl';\nexport const res = tag`outer $${ a ? `inner $${b(1)}` : { c, k: c }.k } tail`;"
+    let m = unwrap_mod(code)
+    assert m.body.contains("(0,__d[0][\"tag\"])`outer $${ __d[0][\"a\"] ? `inner $${(0,__d[0][\"b\"])(1)}` : { c:__d[0][\"c\"], k: __d[0][\"c\"] }.k } tail`")
+}
+
+test "hashbang and multiline edits preserve exact line numbers" {
+    let code = "#!/usr/bin/env vein\nimport {\n  alpha,\n  beta\n} from './multi';\nexport {\n  alpha\n};\nconst marker = beta;"
+    let m = unwrap_mod(code)
+    assert !m.body.contains("#!/usr/bin/env")
+    let orig_lines = code.lines()
+    let body_lines = m.body.lines()
+    // Marker was on line 9 (0-indexed 8) in original `code`; wrapper header stays on line 1,
+    // and trailing `\n})` adds 1 closing line at the very end, so line 9 MUST hold `const marker`!
+    assert orig_lines[8] == "const marker = beta;"
+    assert body_lines[8] == "const marker = __d[0][\"beta\"];"
+}
+
+test "scope resolution: var hoisting, block let/const TDZ, destructuring params, arrows, catch, for-headers" {
+    let code = """
+import { x, y, z, w, err, loopVar } from './s';
+function hoistedVar() {
+    const before = x;
+    if (false) {
+        var x = 10;
+    }
+    return before + x + y;
+}
+const arrow1 = x => x + y;
+const arrow2 = (a, { k: [y = z], ...w }) => a + y + z + w.q;
+try {
+    throw err;
+} catch ({ message: err }) {
+    console.log(err, z);
+}
+for (let loopVar of [loopVar]) {
+    console.log(loopVar);
+}
+{
+    // TDZ block-scoped `z` shadows imported `z` even above `let z`
+    const f = () => z;
+    let z = 99;
+}
+"""
+    let m = unwrap_mod(code)
+    // Inside `hoistedVar`: `x` is shadowed by hoisted `var x = 10`, while `y` is rewritten!
+    assert m.body.contains("const before = x;")
+    assert m.body.contains("return before + x + __d[0][\"y\"];")
+    // Inside `arrow1`: `x` is param, `y` is imported
+    assert m.body.contains("const arrow1 = x => x + __d[0][\"y\"];")
+    // Inside `arrow2`: `y` and `w` are bound params, while default `= z` and body `+ z` refer to imported `z`!
+    assert m.body.contains("[y = __d[0][\"z\"]], ...w }) => a + y + __d[0][\"z\"] + w.q")
+    // `try` throws imported `err`, `catch ({ message: err })` shadows `err` in catch block!
+    assert m.body.contains("throw __d[0][\"err\"];")
+    assert m.body.contains("console.log(err, __d[0][\"z\"]);")
+    // Wait: in `for (let loopVar of [loopVar])`, `let loopVar` is in the `for` lexical scope (TDZ over RHS `[loopVar]`, just like JS `let x = x`!)
+    assert m.body.contains("const f = () => z;")
+}
+
+test "non-reference identifier positions: member access, object keys, methods, labels" {
+    let code = """
+import { foo } from './f';
+const obj = {
+    foo: 1,
+    get foo() { return 2; },
+    set foo(v) {},
+    foo() { return foo; },
+    [foo]: foo,
+};
+const v1 = obj.foo + obj?.foo;
+foo: while (true) {
+    if (v1) continue foo;
+    break foo;
+}
+"""
+    let m = unwrap_mod(code)
+    assert m.body.contains("foo: 1,")
+    assert m.body.contains("get foo() { return 2; },")
+    assert m.body.contains("set foo(v) {},")
+    assert m.body.contains("foo() { return __d[0][\"foo\"]; },")
+    assert m.body.contains("[__d[0][\"foo\"]]: __d[0][\"foo\"],")
+    assert m.body.contains("const v1 = obj.foo + obj?.foo;")
+    assert m.body.contains("foo: while (true)")
+    assert m.body.contains("continue foo;")
+    assert m.body.contains("break foo;")
+}
+
+test "all import and export forms including string names, attributes, named/anon default, star-as, for-await" {
+    let m1 = unwrap_mod("import 'side-effect'; import data from './d.json' with { type: 'json' }; import { \"a-b\" as ab } from './k'; export { ab as \"x-y\" };")
+    assert m1.deps == ["side-effect", "./d.json", "./k"]
+    assert m1.body.contains("__e(\"x-y\",()=>__d[2][\"a-b\"]);")
+
+    let m2 = unwrap_mod("export default async function(a) { return a }")
+    assert m2.body.contains("async function __default(a) { return a }")
+    assert m2.body.contains("__e(\"default\",()=>__default);")
+
+    let m3 = unwrap_mod("export default function*(a) { yield a }")
+    assert m3.body.contains("function* __default(a) { yield a }")
+    let m3_spaced = unwrap_mod("export default function* (a) { yield a }")
+    assert m3_spaced.body.contains("function*  __default(a) { yield a }")
+
+    let m4 = unwrap_mod("export default function namedFn(a) { return a }")
+    assert m4.body.contains("function namedFn(a) { return a }")
+    assert m4.body.contains("__e(\"default\",()=>namedFn);")
+
+    let m5 = unwrap_mod("export default class NamedCls { method() { return NamedCls; } }")
+    assert m5.body.contains("class NamedCls { method() { return NamedCls; } }")
+    assert m5.body.contains("__e(\"default\",()=>NamedCls);")
+
+    let m6 = unwrap_mod("export default 40 + 2")
+    assert m6.body.contains("const __default = (40 + 2);")
+    assert m6.body.contains("__e(\"default\",()=>__default);")
+
+    let m7 = unwrap_mod("export * as ns from './ns'; export { a, \"b-c\" as \"d-e\" } from './re';")
+    assert m7.deps == ["./ns", "./re"]
+    assert m7.body.contains("__e(\"ns\",()=>__d[0]);")
+    assert m7.body.contains("__e(\"a\",()=>__d[1][\"a\"]);")
+    assert m7.body.contains("__e(\"d-e\",()=>__d[1][\"b-c\"]);")
+
+    let m8 = unwrap_mod("for await (const item of stream) { consume(item); }")
+    assert m8.body.starts_with("(async function(")
+}
+
+test "assignment to imported bindings rewrites to strict read-only target" {
+    let code = "import * as ns from './n'; import { a } from './a'; function bad() { ns = {}; a += 1; a++; ({ a } = {}); [ns] = [1]; ns.ok = 2; }"
+    let m = unwrap_mod(code)
+    assert m.body.contains("\"\".length = {};")
+    assert m.body.contains("\"\".length += 1;")
+    assert m.body.contains("\"\".length++;")
+    assert m.body.contains("({ a:\"\".length } = {});")
+    assert m.body.contains("[\"\".length] = [1];")
+    // Property mutation on `ns.ok = 2` is allowed (mutates property on `ns`, not binding `ns`!)
+    assert m.body.contains("__d[0].ok = 2;")
+}
+
+test "classic script mode ignores fake imports in strings, comments, regexes, member calls, and methods" {
+    assert js_script("// import('a')\n/* import('b') */\nconst s = \"import('c')\"; const r = /import('d')/;") == .None
+    assert js_script("obj.import('a'); obj?.import('b');") == .None
+    assert js_script("const o = { import() { return 1; }, async import(x) { return x; } };") == .None
+    assert js_script("class C { import() {} static import() {} }") == .None
+    assert js_script("<!-- import('html_comment')\nconst p = import('./real.mjs');") == .Some("<!-- import('html_comment')\nconst p = __import('./real.mjs');")
+    // Module-only syntax in classic script returns `.None` so JSC raises SyntaxError
+    assert js_script("import x from './m';") == .None
+    assert js_script("console.log(import.meta.url);") == .None
+}
+
+test "syntax errors caught cleanly" {
+    assert js_module("export { missingBinding };").is_err()
+    assert js_module("export default 1; export default 2;").is_err()
+    assert js_module("export const dup = 1; export { dup };").is_err()
+    assert js_module("if (true) { import x from './x'; }").is_err()
+    assert js_module("function f() { export const y = 1; }").is_err()
+    assert js_module("const s = 'unterminated\n';").is_err()
+    assert js_module("const t = `unterminated $${1 + 2;").is_err()
+    assert js_module("/* unclosed comment").is_err()
+    assert js_module("const r = /unclosed_regex;").is_err()
+    assert js_module("const r = /dup/gg;").is_err()
+    assert js_module("<!-- html comment disallowed in module").is_err()
+}
+
+test "c abi vk_js_script and vk_js_module exports including buffer sizing retry" {
+    let script_in: [u8] = "const m = import('./dyn.js');"
+    let small_out = Vec.filled<u8>(4, 0u8)
+    let len_slot = Vec.filled<u64>(1, 0u64)
+    let rc_small = vk_js_script(script_in, mut small_out, mut len_slot)
+    assert rc_small == 2i32
+    assert len_slot[0] == 31u64
+
+    let exact_out = Vec.filled<u8>(len_slot[0], 0u8)
+    let rc_ok = vk_js_script(script_in, mut exact_out, mut len_slot)
+    assert rc_ok == 1i32
+    let s_out = std.text.from_utf8_slice(exact_out)?
+    assert s_out == "const m = __import('./dyn.js');"
+
+    let noop_in: [u8] = "const x = 1 + 2;"
+    assert vk_js_script(noop_in, mut exact_out, mut len_slot) == 0i32
+
+    let mod_in: [u8] = "import { a } from './depA'; import './depB'; export const v = a + 1;"
+    let tiny_body = Vec.filled<u8>(8, 0u8)
+    let tiny_deps = Vec.filled<u8>(4, 0u8)
+    let lens = Vec.filled<u64>(2, 0u64)
+    assert vk_js_module(mod_in, mut tiny_body, mut tiny_deps, mut lens) == 2i32
+    assert lens[0] > 100u64
+    assert lens[1] == 13u64 // "./depA\n./depB"
+
+    let full_body = Vec.filled<u8>(lens[0], 0u8)
+    let full_deps = Vec.filled<u8>(lens[1], 0u8)
+    assert vk_js_module(mod_in, mut full_body, mut full_deps, mut lens) == 1i32
+    let deps_str = std.text.from_utf8_slice(full_deps)?
+    let body_str = std.text.from_utf8_slice(full_body)?
+    assert deps_str == "./depA\n./depB"
+    assert body_str.contains("__e(\"v\",()=>v);")
+    assert body_str.contains("const v = __d[0][\"a\"] + 1;")
+
+    let bad_in: [u8] = "export default_;"
+    let err_buf = Vec.filled<u8>(128, 0u8)
+    assert vk_js_module(bad_in, mut err_buf, mut full_deps, mut lens) == -1i32
+    assert lens[0] > 0u64
+}
+
+test "large 500-line benchmark module transforms cleanly" {
+    let sample = build_realistic_500_line_esm()
+    assert sample.lines().len() >= 500u64
+    let m = unwrap_mod(sample)
+    assert m.body.starts_with("(async function(")
+    assert m.deps.len() == 7u64
+    assert m.body.contains("await __import('./runtime-config.mjs')")
+}
+
+test "transforms all real tests/js262 and tests/node .mjs files cleanly" {
+    provide { std.sys.Host } {
+        let paths = [
+            "../tests/js262/15_esm_bindings_circular_star.mjs"
+            "../tests/js262/16_esm_dynamic_meta_tla.mjs"
+            "../tests/js262/fixtures/esm_cycle_a.mjs"
+            "../tests/js262/fixtures/esm_cycle_b.mjs"
+            "../tests/js262/fixtures/esm_live.mjs"
+            "../tests/js262/fixtures/esm_star_hub.mjs"
+            "../tests/js262/fixtures/esm_star_left.mjs"
+            "../tests/js262/fixtures/esm_star_right.mjs"
+            "../tests/js262/fixtures/esm_tla_child_a.mjs"
+            "../tests/js262/fixtures/esm_tla_log.mjs"
+            "../tests/js262/fixtures/esm_tla_parent.mjs"
+            "../tests/node/04_esm_interop.mjs"
+            "../tests/node/17_esm_loader_edges.mjs"
+            "../tests/node/fixtures/esm_barrel.mjs"
+            "../tests/node/fixtures/esm_counter.mjs"
+            "../tests/node/fixtures/esm_cycle_a.mjs"
+            "../tests/node/fixtures/esm_cycle_b.mjs"
+            "../tests/node/fixtures/esm_mod.mjs"
+            "../tests/node/fixtures/esm_part1.mjs"
+            "../tests/node/fixtures/esm_part2.mjs"
+            "../tests/node/fixtures/esm_tla.mjs"
+            "../tests/node/fixtures/internal/dual.mjs"
+            "../tests/node/node_modules/@scope/pkg/index.mjs"
+            "../tests/node/node_modules/@scope/pkg/node-cond.mjs"
+        ]
+        for p in paths {
+            let src = std.sys.Fs.read_text(p)?
+            let m = unwrap_mod(src)
+            assert m.body.contains("const __e=(k,g)=>Object.defineProperty")
+        }
+    }
+}
+
+test "tape fuzzing js_module and js_script never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pieces = [
+        "import ", "export ", "default ", "from 'x';", "{", "}", "(", ")", "[", "]",
+        "/a[/]b/gi", " / 2 ", "`tpl $${", "}`", "'str\\n'", "\"q\\\"\"", "// c\n",
+        "/* m\n */", "async ", "await ", "function ", "class ", "=>", "const ", "let ",
+        "var ", "...", "?.a", "#priv", "return ", "if (x) ", "for (let a of b) ", ";\n"
+    ]
+    let count = t.pick(24u64) + 1u64
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for _ in 0u64..count {
+        let idx = t.pick(pieces.len())
+        buf.push_str(pieces[idx])
+    }
+    let sample = buf.into_str()?
+    let rm = js_module(sample)
+    let rs = js_script(sample)
+    assert rm.is_ok() || rm.is_err()
+    assert rs.is_some() || rs.is_none()
+}

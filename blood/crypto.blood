@@ -1,0 +1,522 @@
+//! Pure-Blood cryptographic primitives replacing `aws-lc-rs` (`src/crypt.rs`) and powering
+//! Browser `crypto.subtle` (including Ed25519 and X25519) and Node `node:crypto`.
+namespace veinkit
+
+pub const HASH_SHA1: u32 = 1
+pub const HASH_SHA256: u32 = 2
+pub const HASH_SHA384: u32 = 3
+pub const HASH_SHA512: u32 = 4
+pub const HASH_BLAKE2B_512: u32 = 5
+pub const HASH_BLAKE2S_256: u32 = 6
+pub const HASH_BLAKE3: u32 = 7
+
+priv const SHA1_LEN: u64 = 20
+priv const SHA256_LEN: u64 = 32
+priv const SHA384_LEN: u64 = 48
+priv const SHA512_LEN: u64 = 64
+priv const AEAD_NONCE_BYTES: u64 = 12
+priv const AEAD_TAG_BYTES: u64 = 16
+priv const ED25519_KEY_BYTES: u64 = 32
+priv const ED25519_SIG_BYTES: u64 = 64
+priv const X25519_KEY_BYTES: u64 = 32
+priv const MAX_I32_LEN: u64 = 2_147_483_647
+priv const MAX_I64_LEN: u64 = 9_223_372_036_854_775_807
+
+@inline
+priv fn slice_to_12(b: [u8]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    let _ = std.slice.copy_bytes(mut out, b[0..12])
+    out
+}
+
+@inline
+priv fn slice_to_32(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, b[0..32])
+    out
+}
+
+/// Computes a cryptographic digest into `out`.
+/// Kinds: 1=SHA-1 (20B), 2=SHA-256 (32B), 3=SHA-384 (48B), 4=SHA-512 (64B),
+/// 5=BLAKE2b-512 (64B), 6=BLAKE2s-256 (32B), 7=BLAKE3 (32B).
+/// Returns digest byte length or -1 on unknown kind / insufficient output capacity.
+pub fn hash_into(kind: u32, data: [u8], mut out: [u8]) -> i32 {
+    match kind {
+        1 => {
+            if out.len() < SHA1_LEN || data.len() >= (1u64 << 61u64) { return -1 }
+            std.crypto.sha1_into(data, mut out[0..SHA1_LEN])
+            20
+        }
+        2 => {
+            if out.len() < SHA256_LEN { return -1 }
+            std.crypto.sha256_into(data, mut out[0..SHA256_LEN])
+            32
+        }
+        3 => {
+            if out.len() < SHA384_LEN { return -1 }
+            std.crypto.sha384_into(data, mut out[0..SHA384_LEN])
+            48
+        }
+        4 => {
+            if out.len() < SHA512_LEN { return -1 }
+            std.crypto.sha512_into(data, mut out[0..SHA512_LEN])
+            64
+        }
+        5 => {
+            if out.len() < SHA512_LEN { return -1 }
+            let d = std.crypto.blake2b_512(data)
+            let _ = std.slice.copy_bytes(mut out[0..SHA512_LEN], d)
+            64
+        }
+        6 => {
+            if out.len() < SHA256_LEN { return -1 }
+            let d = std.crypto.blake2s_256(data)
+            let _ = std.slice.copy_bytes(mut out[0..SHA256_LEN], d)
+            32
+        }
+        7 => {
+            if out.len() < SHA256_LEN { return -1 }
+            let h = std.hash.Blake3.new()
+            h.update(data)
+            h.finish_into(mut out[0..SHA256_LEN])
+            32
+        }
+        _ => -1,
+    }
+}
+
+@export("vk_hash")
+pub fn vk_hash(kind: u32, data: [u8], mut out: [u8]) -> i32 {
+    hash_into(kind, data, mut out)
+}
+
+/// Computes HMAC into `out` for 1=SHA-1 (20B), 2=SHA-256 (32B), 3=SHA-384 (48B), 4=SHA-512 (64B).
+/// Returns MAC byte length or -1.
+pub fn hmac_into(kind: u32, key: [u8], data: [u8], mut out: [u8]) -> i32 {
+    match kind {
+        1 => {
+            if out.len() < SHA1_LEN { return -1 }
+            std.crypto.hmac_sha1_into(key, data, mut out[0..SHA1_LEN])
+            20
+        }
+        2 => {
+            if out.len() < SHA256_LEN { return -1 }
+            std.crypto.hmac_sha256_into(key, data, mut out[0..SHA256_LEN])
+            32
+        }
+        3 => {
+            if out.len() < SHA384_LEN { return -1 }
+            std.crypto.hmac_sha384_into(key, data, mut out[0..SHA384_LEN])
+            48
+        }
+        4 => {
+            if out.len() < SHA512_LEN { return -1 }
+            std.crypto.hmac_sha512_into(key, data, mut out[0..SHA512_LEN])
+            64
+        }
+        _ => -1,
+    }
+}
+
+@export("vk_hmac")
+pub fn vk_hmac(kind: u32, key: [u8], data: [u8], mut out: [u8]) -> i32 {
+    hmac_into(kind, key, data, mut out)
+}
+
+/// AES-128-GCM and AES-256-GCM seal (`seal != 0`, appends 16-byte tag) and open (`seal == 0`,
+/// verifies 16-byte tag in constant time and writes plaintext).
+/// Returns bytes written or -1 on auth/parameter failure.
+pub fn aes_gcm_into(seal: u32, key: [u8], nonce: [u8], aad: [u8], data: [u8], mut out: [u8]) -> i64 {
+    if (key.len() != 16 && key.len() != 32) || nonce.len() != AEAD_NONCE_BYTES {
+        return -1
+    }
+    if aad.len() > std.crypto.AES_GCM_MAX_AAD {
+        return -1
+    }
+    if seal != 0 {
+        if data.len() > std.crypto.AES_GCM_MAX_LEN || data.len() > MAX_I64_LEN - AEAD_TAG_BYTES {
+            return -1
+        }
+        let need = data.len() + AEAD_TAG_BYTES
+        if out.len() < need {
+            return -1
+        }
+        let n12 = slice_to_12(nonce)
+        let k = match (try std.crypto.AesGcmKey.new(key)) {
+            .Ok(v) => v,
+            .Err(_) => return -1,
+        }
+        defer k.wipe()
+        let rounds = k.rounds()
+        if rounds != 10u8 && rounds != 14u8 {
+            return -1
+        }
+        match (try k.seal_into(n12, aad, data, mut out[0..need])) {
+            .Ok(_) => need.to_i64(),
+            .Err(_) => -1,
+        }
+    } else {
+        if data.len() < AEAD_TAG_BYTES {
+            return -1
+        }
+        let pt_len = data.len() - AEAD_TAG_BYTES
+        if pt_len > std.crypto.AES_GCM_MAX_LEN || pt_len > MAX_I64_LEN || out.len() < pt_len {
+            return -1
+        }
+        let plain = std.bytes.Bytes.with_capacity(pt_len)
+        match (try std.crypto.aes_gcm_open(key, nonce, aad, data, mut plain)) {
+            .Ok(_) => {
+                let view_bytes = plain.view_of()
+                if view_bytes.len() != pt_len {
+                    return -1
+                }
+                if pt_len > 0 {
+                    let _ = std.slice.copy_bytes(mut out[0..pt_len], view_bytes)
+                }
+                pt_len.to_i64()
+            }
+            .Err(_) => -1,
+        }
+    }
+}
+
+@export("vk_aes_gcm")
+pub fn vk_aes_gcm(seal: u32, key: [u8], nonce: [u8], aad: [u8], data: [u8], mut out: [u8]) -> i64 {
+    aes_gcm_into(seal, key, nonce, aad, data, mut out)
+}
+
+/// RFC 8439 ChaCha20-Poly1305 AEAD seal (`seal != 0`) and open (`seal == 0`).
+/// Returns bytes written or -1 on auth/parameter failure.
+pub fn chacha20_poly1305_into(seal: u32, key: [u8], nonce: [u8], aad: [u8], data: [u8], mut out: [u8]) -> i64 {
+    if key.len() != 32 || nonce.len() != AEAD_NONCE_BYTES {
+        return -1
+    }
+    let k32 = slice_to_32(key)
+    defer std.mem.volatile_zero(mut k32)
+    let n12 = slice_to_12(nonce)
+    if seal != 0 {
+        if data.len() > std.crypto.CHACHA20_POLY1305_MAX_LEN || data.len() > MAX_I64_LEN - AEAD_TAG_BYTES {
+            return -1
+        }
+        let need = data.len() + AEAD_TAG_BYTES
+        if out.len() < need {
+            return -1
+        }
+        match (try std.crypto.chacha20_poly1305_seal_into(k32, n12, aad, data, mut out[0..need])) {
+            .Ok(_) => need.to_i64(),
+            .Err(_) => -1,
+        }
+    } else {
+        if data.len() < AEAD_TAG_BYTES {
+            return -1
+        }
+        let pt_len = data.len() - AEAD_TAG_BYTES
+        if pt_len > std.crypto.CHACHA20_POLY1305_MAX_LEN || pt_len > MAX_I64_LEN || out.len() < pt_len {
+            return -1
+        }
+        match (try std.crypto.chacha20_poly1305_open_into(k32, n12, aad, data, mut out[0..pt_len])) {
+            .Ok(_) => pt_len.to_i64(),
+            .Err(_) => -1,
+        }
+    }
+}
+
+@export("vk_chacha20_poly1305")
+pub fn vk_chacha20_poly1305(seal: u32, key: [u8], nonce: [u8], aad: [u8], data: [u8], mut out: [u8]) -> i64 {
+    chacha20_poly1305_into(seal, key, nonce, aad, data, mut out)
+}
+
+/// Zero-allocation PBKDF2-HMAC-SHA-384 (RFC 8018 §5.2) complementing `std.crypto.pbkdf2_hmac_sha{1,256,512}_into`.
+priv fn pbkdf2_hmac_sha384_into(password: [u8], salt: [u8], iterations: u32, mut out: [u8]) -> bool {
+    let out_len = out.len()
+    if iterations == 0 {
+        return false
+    }
+    if out_len == 0 {
+        return true
+    }
+    let max_len = 0xFFFF_FFFFu64 * SHA384_LEN
+    if out_len > max_len {
+        return false
+    }
+    let base = std.crypto.HmacSha384.new(password)
+    defer base.wipe()
+    let base_salt = base.fork()
+    defer base_salt.wipe()
+    base_salt.update(salt)
+
+    let u: [u8; 48] = [0u8; 48]
+    defer std.mem.volatile_zero(mut u)
+    let t: [u8; 48] = [0u8; 48]
+    defer std.mem.volatile_zero(mut t)
+    let ctr: [u8; 4] = [0u8; 4]
+    defer std.mem.volatile_zero(mut ctr)
+
+    let at: u64 = 0
+    let block_idx: u32 = 1
+    while at < out_len {
+        std.bytes.store_u32_be_slice(mut ctr, 0, block_idx)
+        let mac0 = base_salt.fork()
+        mac0.update(ctr)
+        mac0.finish_into_wipe(mut u)
+        for k in 0..SHA384_LEN {
+            t[k] = u[k]
+        }
+        for _iter in 1u32..iterations {
+            let mac = base.fork()
+            mac.update(u)
+            mac.finish_into_wipe(mut u)
+            for k in 0..SHA384_LEN {
+                t[k] = t[k] ^ u[k]
+            }
+        }
+        let rem = out_len - at
+        let take = if rem < SHA384_LEN { rem } else { SHA384_LEN }
+        let _ = std.slice.copy_bytes(mut out[at..(at + take)], t[0..take])
+        at += take
+        if at < out_len {
+            block_idx += 1
+        }
+    }
+    true
+}
+
+/// RFC 5869 HKDF-SHA-1 complementing `std.crypto.hkdf_sha{256,384,512}_*`.
+priv fn hkdf_sha1_into(salt: [u8], ikm: [u8], info: [u8], mut out: [u8]) -> bool {
+    let out_len = out.len()
+    if out_len > 255u64 * SHA1_LEN {
+        return false
+    }
+    if out_len == 0 {
+        return true
+    }
+    let prk = std.crypto.hmac_sha1(salt, ikm)
+    defer std.mem.volatile_zero(mut prk)
+
+    let prev: [u8; 20] = [0u8; 20]
+    defer std.mem.volatile_zero(mut prev)
+    let msg = std.bytes.Bytes.with_capacity(SHA1_LEN + info.len() + 1)
+
+    let at: u64 = 0
+    let counter: u8 = 1
+    while at < out_len {
+        msg.clear()
+        if counter > 1 {
+            msg.push_bytes(prev)
+        }
+        msg.push_bytes(info)
+        msg.push_byte(counter)
+        std.crypto.hmac_sha1_into(prk, msg.view_of(), mut prev)
+        let rem = out_len - at
+        let take = if rem < SHA1_LEN { rem } else { SHA1_LEN }
+        let _ = std.slice.copy_bytes(mut out[at..(at + take)], prev[0..take])
+        at += take
+        if at < out_len {
+            counter += 1
+        }
+    }
+    true
+}
+
+/// Key derivation for 1=SHA-1, 2=SHA-256, 3=SHA-384, 4=SHA-512:
+/// - `turns > 0`: PBKDF2-HMAC with `turns` iterations (`key` = password, `salt` = salt).
+/// - `turns == 0`: HKDF (`key` = IKM, `salt` = salt, `info` = info).
+/// Returns derived byte count (`out.len()`) or -1 on invalid parameters.
+pub fn derive_into(kind: u32, key: [u8], salt: [u8], info: [u8], turns: u32, mut out: [u8]) -> i32 {
+    if kind < 1 || kind > 4 || out.len() > MAX_I32_LEN {
+        return -1
+    }
+    let out_len = out.len()
+    if out_len == 0 {
+        return 0
+    }
+    if turns > 0 {
+        let ok = match kind {
+            1 => (try std.crypto.pbkdf2_hmac_sha1_into(key, salt, turns, mut out)).is_ok(),
+            2 => (try std.crypto.pbkdf2_hmac_sha256_into(key, salt, turns, mut out)).is_ok(),
+            3 => pbkdf2_hmac_sha384_into(key, salt, turns, mut out),
+            4 => (try std.crypto.pbkdf2_hmac_sha512_into(key, salt, turns, mut out)).is_ok(),
+            _ => false,
+        }
+        if ok { out_len.to_i32() } else { -1 }
+    } else {
+        let ok = match kind {
+            1 => hkdf_sha1_into(salt, key, info, mut out),
+            2 => {
+                let prk = std.crypto.hkdf_sha256_extract(salt, key)
+                defer std.mem.volatile_zero(mut prk)
+                (try std.crypto.hkdf_sha256_expand_into(prk, info, mut out)).is_ok()
+            }
+            3 => {
+                let prk = std.crypto.hkdf_sha384_extract(salt, key)
+                defer std.mem.volatile_zero(mut prk)
+                (try std.crypto.hkdf_sha384_expand_into(prk, info, mut out)).is_ok()
+            }
+            4 => {
+                let prk = std.crypto.hkdf_sha512_extract(salt, key)
+                defer std.mem.volatile_zero(mut prk)
+                (try std.crypto.hkdf_sha512_expand_into(prk, info, mut out)).is_ok()
+            }
+            _ => false,
+        }
+        if ok { out_len.to_i32() } else { -1 }
+    }
+}
+
+@export("vk_derive")
+pub fn vk_derive(kind: u32, key: [u8], salt: [u8], info: [u8], turns: u32, mut out: [u8]) -> i32 {
+    derive_into(kind, key, salt, info, turns, mut out)
+}
+
+/// Derives a 32-byte Ed25519 public key from a 32-byte private seed. Returns 32 or -1.
+pub fn ed25519_public_into(seed: [u8], mut pub_out: [u8]) -> i32 {
+    if seed.len() != ED25519_KEY_BYTES || pub_out.len() < ED25519_KEY_BYTES {
+        return -1
+    }
+    let pk = std.crypto.ed25519_public_slice(seed)
+    let _ = std.slice.copy_bytes(mut pub_out[0..ED25519_KEY_BYTES], pk)
+    32
+}
+
+@export("vk_ed25519_public")
+pub fn vk_ed25519_public(seed: [u8], mut pub_out: [u8]) -> i32 {
+    ed25519_public_into(seed, mut pub_out)
+}
+
+/// Signs `msg` under a 32-byte Ed25519 private seed, writing 64-byte signature to `sig_out`.
+/// Returns 64 or -1.
+pub fn ed25519_sign_into(seed: [u8], msg: [u8], mut sig_out: [u8]) -> i32 {
+    if seed.len() != ED25519_KEY_BYTES || sig_out.len() < ED25519_SIG_BYTES {
+        return -1
+    }
+    let sig = std.crypto.ed25519_sign_slice(seed, msg)
+    let _ = std.slice.copy_bytes(mut sig_out[0..ED25519_SIG_BYTES], sig)
+    64
+}
+
+@export("vk_ed25519_sign")
+pub fn vk_ed25519_sign(seed: [u8], msg: [u8], mut sig_out: [u8]) -> i32 {
+    ed25519_sign_into(seed, msg, mut sig_out)
+}
+
+/// Verifies an RFC 8032 Ed25519 signature.
+/// Returns 1 if valid, 0 if signature is invalid, or -1 if `pub_key` is not 32 bytes.
+pub fn ed25519_verify_sig(pub_key: [u8], msg: [u8], sig: [u8]) -> i32 {
+    if pub_key.len() != ED25519_KEY_BYTES {
+        return -1
+    }
+    if sig.len() != ED25519_SIG_BYTES {
+        return 0
+    }
+    let pk32 = slice_to_32(pub_key)
+    match std.crypto.ed25519_verify_bytes(pk32, msg, sig) {
+        .Valid => 1,
+        .Invalid => 0,
+    }
+}
+
+@export("vk_ed25519_verify")
+pub fn vk_ed25519_verify(pub_key: [u8], msg: [u8], sig: [u8]) -> i32 {
+    ed25519_verify_sig(pub_key, msg, sig)
+}
+
+/// Derives a 32-byte X25519 public key from a 32-byte private key. Returns 32 or -1.
+pub fn x25519_public_into(priv_key: [u8], mut pub_out: [u8]) -> i32 {
+    if priv_key.len() != X25519_KEY_BYTES || pub_out.len() < X25519_KEY_BYTES {
+        return -1
+    }
+    let k32 = slice_to_32(priv_key)
+    defer std.mem.volatile_zero(mut k32)
+    let pk = std.crypto.x25519_public(k32)
+    let _ = std.slice.copy_bytes(mut pub_out[0..X25519_KEY_BYTES], pk)
+    32
+}
+
+@export("vk_x25519_public")
+pub fn vk_x25519_public(priv_key: [u8], mut pub_out: [u8]) -> i32 {
+    x25519_public_into(priv_key, mut pub_out)
+}
+
+/// Computes an RFC 7748 X25519 shared secret into `shared_out`, rejecting all-zero low-order
+/// shared secrets in constant time. Returns 32 or -1.
+pub fn x25519_shared_into(priv_key: [u8], peer_pub: [u8], mut shared_out: [u8]) -> i32 {
+    if priv_key.len() != X25519_KEY_BYTES || peer_pub.len() != X25519_KEY_BYTES || shared_out.len() < X25519_KEY_BYTES {
+        return -1
+    }
+    let k32 = slice_to_32(priv_key)
+    defer std.mem.volatile_zero(mut k32)
+    let peer32 = slice_to_32(peer_pub)
+    match (try std.crypto.x25519_shared_into(k32, peer32, mut shared_out[0..X25519_KEY_BYTES])) {
+        .Ok(_) => 32,
+        .Err(_) => -1,
+    }
+}
+
+@export("vk_x25519_shared")
+pub fn vk_x25519_shared(priv_key: [u8], peer_pub: [u8], mut shared_out: [u8]) -> i32 {
+    x25519_shared_into(priv_key, peer_pub, mut shared_out)
+}
+
+/// Constant-time byte slice equality (`timingSafeEqual`). Returns 1 if equal, 0 otherwise.
+@inline
+pub fn ct_eq_bytes(a: [u8], b: [u8]) -> i32 {
+    if std.crypto.ct_eq(a, b) { 1 } else { 0 }
+}
+
+@export("vk_ct_eq")
+pub fn vk_ct_eq(a: [u8], b: [u8]) -> i32 {
+    ct_eq_bytes(a, b)
+}
+
+// ---- Benchmarks ----
+
+pub fn bench_sha256_4k(mut b: std.perf.Bencher) -> u64 {
+    let data = Vec.filled<u8>(4096, 0x61u8)
+    let out: [u8; 32] = [0u8; 32]
+    let acc: u64 = 0
+    while b.step() {
+        let rc = hash_into(HASH_SHA256, data.view_of(), mut out)
+        acc = acc.wrapping_add(out[0].to_u64() + rc.to_u64())
+    }
+    acc
+}
+
+pub fn bench_blake3_4k(mut b: std.perf.Bencher) -> u64 {
+    let data = Vec.filled<u8>(4096, 0x61u8)
+    let out: [u8; 32] = [0u8; 32]
+    let acc: u64 = 0
+    while b.step() {
+        let rc = hash_into(HASH_BLAKE3, data.view_of(), mut out)
+        acc = acc.wrapping_add(out[0].to_u64() + rc.to_u64())
+    }
+    acc
+}
+
+pub fn bench_aes256_gcm_4k(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 32] = [0x42u8; 32]
+    let nonce: [u8; 12] = [0x07u8; 12]
+    let aad: [u8; 16] = [0xAAu8; 16]
+    let plain = Vec.filled<u8>(4096, 0x5Au8)
+    let sealed = Vec.filled<u8>(4112, 0u8)
+    let acc: u64 = 0
+    while b.step() {
+        let n = aes_gcm_into(1, key, nonce, aad, plain.view_of(), mut sealed.items.slice_mut(0, 4112))
+        acc = acc.wrapping_add(n.to_u64() + sealed[0].to_u64())
+    }
+    acc
+}
+
+pub fn bench_ed25519_sign_verify(mut b: std.perf.Bencher) -> u64 {
+    let seed: [u8; 32] = [0x11u8; 32]
+    let pk: [u8; 32] = [0u8; 32]
+    let _ = ed25519_public_into(seed, mut pk)
+    let msg = b"benchmarking pure-Blood Ed25519 sign + verify"
+    let sig: [u8; 64] = [0u8; 64]
+    let acc: u64 = 0
+    while b.step() {
+        let _ = ed25519_sign_into(seed, msg, mut sig)
+        let ok = ed25519_verify_sig(pk, msg, sig)
+        acc = acc.wrapping_add(ok.to_u64())
+    }
+    acc
+}

@@ -1125,7 +1125,14 @@ class Document extends Node {
   importNode(n, d) { return n.cloneNode(d); } adoptNode(n) { if (n._p) n.remove(); return n; }
   createTreeWalker(root, show = 0xFFFFFFFF, filter = null) { return new TreeWalker(root, show, filter); }
   createNodeIterator(root, show = 0xFFFFFFFF, filter = null) { const w = new TreeWalker(root, show, filter); let first = true; return { root, whatToShow: show, filter, get referenceNode() { return w.currentNode; }, nextNode() { if (first) { first = false; if (w._ok(root) === 1) return root; } return w.nextNode(); }, previousNode() { return w.previousNode(); }, detach() {} }; }
-  getElementById(i) { const e = ids.get(String(i)); if (e === undefined) return null; if (!Array.isArray(e)) return e; let first = null; walk(this, (n) => { if (!first && n.id === i) first = n; }); return first; }
+  getElementById(i) {
+    i = String(i); if (!i) return null;
+    if (this !== document) { let first = null; walk(this, (n) => { if (!first && n.id === i) first = n; }); return first; }
+    const e = ids.get(i); if (e === undefined) return null;
+    if (!Array.isArray(e)) return e.getRootNode() === this ? e : null;
+    if (e.every((x) => x.getRootNode() !== this)) return null;
+    let first = null; walk(this, (n) => { if (!first && n.id === i) first = n; }); return first;
+  }
   getElementsByName(n) { return this.querySelectorAll('[name="' + n + '"]'); }
   get activeElement() { return active || this.body; } hasFocus() { return true; }
   get timeline() { return motion().timeline; } getAnimations() { return moves ? moves.list(null) : []; } get URL() { return location.href; } get documentURI() { return location.href; } get baseURI() { const b = this._f && this.querySelector("base[href]"), u = b && N.url(b.getAttribute("href"), location.href); return u && !/^(data|javascript):/.test(u[0]) ? u[0] : location.href; } get location() { return location; } set location(v) { location.href = v; } get domain() { return location.hostname; } get referrer() { return ""; } get characterSet() { return "UTF-8"; } get charset() { return "UTF-8"; } get contentType() { return "text/html"; } get compatMode() { return "CSS1Compat"; } get doctype() { return { name: "html", nodeType: 10, publicId: "", systemId: "" }; }
@@ -1255,19 +1262,25 @@ const mediaLists = []; G.matchMedia = (q) => { const m = new EventTarget(); m.me
 G.Image = function (w, h) { const i = make("img", 1); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; }; G.Option = function (t, v, d, s) { const o = make("option", 1); if (t !== undefined) o.textContent = t; if (v !== undefined) o.value = v; if (s) o.selected = true; return o; }; G.Audio = function (s) { const a = make("audio", 1); if (s) a.src = s; return a; };
 
 // ---- bytes, blobs, and requests
-const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-def(G, "btoa", (s) => { s = String(s); let o = ""; for (let i = 0; i < s.length; i += 3) { const a = s.charCodeAt(i), b = s.charCodeAt(i + 1), c = s.charCodeAt(i + 2); if (a > 255 || b > 255 || c > 255) throw new DOMException("Character out of range", "InvalidCharacterError"); o += b64[a >> 2] + b64[(a & 3) << 4 | b >> 4] + (i + 1 < s.length ? b64[(b & 15) << 2 | c >> 6] : "=") + (i + 2 < s.length ? b64[c & 63] : "="); } return o; });
-def(G, "atob", (s) => { s = String(s).replace(/[\s=]/g, ""); let o = "", b = 0, n = 0; for (const c of s) { const v = b64.indexOf(c); if (v < 0) throw new DOMException("Bad base64", "InvalidCharacterError"); b = b << 6 | v; n += 6; if (n >= 8) { n -= 8; o += String.fromCharCode(b >> n & 255); } } return o; });
+def(G, "btoa", function (s) { if (!arguments.length) throw new TypeError("1 argument required"); const o = N.btoa(String(s)); if (o === null) throw new DOMException("Character out of range", "InvalidCharacterError"); return o; });
+def(G, "atob", function (s) { if (!arguments.length) throw new TypeError("1 argument required"); const o = N.atob(String(s)); if (o === null) throw new DOMException("Bad base64", "InvalidCharacterError"); return o; });
 class TextEncoder { get encoding() { return "utf-8"; } encode(s = "") { return N.utf8(String(s)); } encodeInto(s, d) { const b = N.utf8(String(s)); let n = b.length, read = s.length; if (n > d.length) { n = d.length; while (n > 0 && (b[n] & 192) === 128) n--; read = N.fromUtf8(b.slice(0, n)).length; } d.set(b.subarray(0, n)); return { read, written: n }; } }
 class TextDecoder {
-  constructor(l = "utf-8", o) { this.encoding = String(l).trim().toLowerCase(); if (this.encoding === "utf8") this.encoding = "utf-8"; this.fatal = !!(o && o.fatal); this.ignoreBOM = !!(o && o.ignoreBOM); this._rest = null; this._begun = false; }
+  constructor(l = "utf-8", o) {
+    if (o !== undefined && o !== null && typeof o !== "object" && typeof o !== "function") throw new TypeError("Options must be an object");
+    const enc = N.encoding(String(l));
+    if (!enc) throw new RangeError("The encoding label provided ('" + l + "') is invalid.");
+    this.encoding = enc; this.fatal = !!(o && o.fatal); this.ignoreBOM = !!(o && o.ignoreBOM); this._rest = null; this._begun = false;
+  }
   decode(b, o) {
-    let u = b === undefined ? new Uint8Array(0) : b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    let u = b === undefined ? new Uint8Array(0) : b instanceof ArrayBuffer || Object.prototype.toString.call(b) === "[object ArrayBuffer]" ? new Uint8Array(b) : ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : (() => { throw new TypeError("Not bytes"); })();
     if (this._rest) { const j = new Uint8Array(this._rest.length + u.length); j.set(this._rest); j.set(u, this._rest.length); u = j; this._rest = null; }
     const stream = !!(o && o.stream);
     if (stream && this.encoding === "utf-8") { // keep a character that is not complete yet
       let i = u.length - 1, k = 0; while (i >= 0 && k < 3 && (u[i] & 192) === 128) { i--; k++; }
       if (i >= 0 && u[i] >= 192 && k + 1 < (u[i] >= 240 ? 4 : u[i] >= 224 ? 3 : 2)) { this._rest = u.slice(i); u = u.subarray(0, i); }
+    } else if (stream && (this.encoding === "utf-16le" || this.encoding === "utf-16be") && (u.length & 1)) {
+      this._rest = u.slice(u.length - 1); u = u.subarray(0, u.length - 1);
     }
     let s = N.decode(u, this.encoding, this.fatal);
     if (s === null) throw new TypeError("The data is not valid " + this.encoding);
@@ -1418,7 +1431,7 @@ class AbortSignal extends EventTarget {
   _go(r) { if (this._on2) return; this._on2 = true; this._why = r === undefined ? new DOMException("The operation was aborted", "AbortError") : r; const l = this._kids || []; for (const k of l) k._on2 || (k._on2 = true, k._why = this._why, k._later = true); fire(this, new Event("abort")); for (const k of l) if (k._later) { k._later = false; fire(k, new Event("abort")); for (const x of k._kids || []) x._go(this._why); } }
   static abort(r) { const s = new AbortSignal(); s._go(r); return s; } static timeout(ms) { const s = new AbortSignal(); timer(() => s._go(new DOMException("The operation timed out", "TimeoutError")), ms, [], false); return s; } static any(l) { const s = new AbortSignal(), all = [...l]; for (const x of all) if (x._on2) { s._go(x._why); return s; } for (const x of all) (x._kids || (def(x, "_kids", []), x._kids)).push(s); return s; }
 } on(AbortSignal.prototype, "abort"); def(G, "AbortSignal", AbortSignal); def(G, "AbortController", class AbortController { constructor() { def(this, "_s", new AbortSignal()); } get signal() { return this._s; } abort(r) { this._s._go(r); } });
-G.crypto = { getRandomValues(a) { N.random(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), a.byteOffset); return a; }, randomUUID() { const b = this.getRandomValues(new Uint8Array(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join(""); return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20); }, get subtle() { if (/^http:$/.test(here[1]) && !/^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|.*\.localhost)$/.test(here[5])) return undefined; const s = N.lib("crypto")(G, N); def(this, "subtle", s); return s; } };
+G.crypto = { getRandomValues(a) { if (!ArrayBuffer.isView(a)) throw new TypeError("Not an ArrayBufferView"); if (a instanceof DataView || a instanceof Float32Array || a instanceof Float64Array || G.Float16Array && a instanceof G.Float16Array) throw new DOMException("Not an integer TypedArray", "TypeMismatchError"); if (a.byteLength > 65536) throw new DOMException("The ArrayBufferView exceeds 65536 bytes", "QuotaExceededError"); if (a.byteLength) N.random(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), a.byteOffset); return a; }, randomUUID() { const b = this.getRandomValues(new Uint8Array(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join(""); return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20); }, get subtle() { if (/^http:$/.test(here[1]) && !/^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|.*\.localhost)$/.test(here[5])) return undefined; const s = N.lib("crypto")(G, N); def(this, "subtle", s); return s; } };
 const sockets = new Map(); let socketId = 1;
 class WebSocket extends EventTarget { constructor(u, protocols = []) { super(); const r = N.url(String(u), document.baseURI); if (!r || !/^(wss?|https?):$/.test(r[1]) || r[9]) throw new DOMException("Not a WebSocket address: " + u, "SyntaxError"); const p = typeof protocols === "string" ? [protocols] : [...protocols].map(String); if (new Set(p).size !== p.length || p.some((x) => !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(x))) throw new DOMException("Not a list of protocols", "SyntaxError"); this._id = socketId++; this.url = r[0].replace(/^http/, "ws"); this.readyState = 0; this.protocol = ""; this.extensions = ""; this.bufferedAmount = 0; this.binaryType = "blob"; sockets.set(this._id, this); N.socketOpen(this._id, this.url, p.join(",")); }
   send(d) { if (this.readyState === 0) throw new DOMException("The connection is not open yet", "InvalidStateError"); if (this.readyState > 1) return; if (d instanceof G.Blob) { d.arrayBuffer().then((b) => N.socketSend(this._id, new Uint8Array(b), false)); return; } if (d instanceof ArrayBuffer) N.socketSend(this._id, new Uint8Array(d), false); else if (ArrayBuffer.isView(d)) N.socketSend(this._id, new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice(), false); else N.socketSend(this._id, String(d), true); }
@@ -1427,12 +1440,12 @@ for (const [i, k] of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].entries()) WebS
 def(G, "CloseEvent", class CloseEvent extends Event { constructor(t, o = {}) { super(t, o); this.code = o.code || 0; this.reason = o.reason || ""; this.wasClean = !!o.wasClean; } });
 
 // Classes that few pages need run on first use
-for (const k of ["ReadableStream", "ReadableStreamDefaultReader", "WritableStream", "WritableStreamDefaultWriter", "TransformStream", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream"]) Object.defineProperty(G, k, { configurable: true, enumerable: false, get() { const all = N.lib("streams")(G); for (const n in all) def(G, n, all[n]); return all[k]; }, set(v) { def(G, k, v); } });
+for (const k of ["ReadableStream", "ReadableStreamDefaultReader", "WritableStream", "WritableStreamDefaultWriter", "TransformStream", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream"]) Object.defineProperty(G, k, { configurable: true, enumerable: false, get() { const all = N.lib("streams")(G, N); for (const n in all) def(G, n, all[n]); return all[k]; }, set(v) { def(G, k, v); } });
 
 // ---- scripts
 const jsType = (t) => t === null || t === "" || /^(text|application)\/(x-)?(java|ecma)script/i.test(t);
 // Every id is also a global name, unless the page has its own use for that name
-const nameIds = () => { for (const k of freshIds.splice(0)) if (!(k in G) && /^[A-Za-z_$][\w$]*$/.test(k)) Object.defineProperty(G, k, { configurable: true, enumerable: false, get: () => document.getElementById(k) || undefined, set(v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: true }); } }); };
+const nameIds = () => { for (const k of freshIds.splice(0)) if (!(k in G) && /^[A-Za-z_$][\w$]*$/.test(k) && document.getElementById(k)) Object.defineProperty(G, k, { configurable: true, enumerable: false, get: () => document.getElementById(k) || undefined, set(v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: true }); } }); };
 const perform = (s, code, url) => { nameIds(); const old = document.currentScript; document.currentScript = s; try { N.run(code, url); } catch (e) { report(e); } finally { document.currentScript = old; } };
 const done = (s, ok) => fire(s, new Event(ok ? "load" : "error"));
 const deferred = []; let parsing = false, blocking = 0;
@@ -1450,7 +1463,7 @@ function runScript(s) {
 let modId = 1, imports = {}; const mods2 = new Map();
 const specifier = (s, base) => { if (imports[s]) return N.url(imports[s], document.baseURI)[0]; for (const k in imports) if (k.endsWith("/") && s.startsWith(k)) return N.url(imports[k] + s.slice(k.length), document.baseURI)[0]; const bare = !/^(\.{0,2}\/|[a-z][a-z+.-]*:)/i.test(s), r = bare ? null : N.url(s, base); if (!r) throw new TypeError('Module "' + s + '" could not be resolved'); return r[0]; };
 const fetchModule = (url) => { let m = mods2.get(url); if (!m) { m = new Promise((ok, no) => load(url, "GET", "", null, (st, u, h, b) => st >= 200 && st < 300 ? ok(prepare(url, /content-type:\s*application\/json/i.test(h) ? "export default " + N.fromUtf8(b) : N.fromUtf8(b), u, true)) : no(new TypeError("Failed to load module " + url)), true)); mods2.set(url, m); } return m; };
-async function prepare(key, code, url) { const [body, deps] = N.module(code), m = { url, ns: Object.create(null), deps: [], state: 0, body, wait: null }; if (mods2.get(key) === undefined) mods2.set(key, Promise.resolve(m)); m.pending = (deps ? deps.split("\n") : []).map((d) => specifier(d, url)); m.links = m.pending.map((u) => fetchModule(u)); return m; }
+async function prepare(key, code, url) { const [body, deps] = N.module(code, url), m = { url, ns: Object.create(null), deps: [], state: 0, body, wait: null }; if (mods2.get(key) === undefined) mods2.set(key, Promise.resolve(m)); m.pending = (deps ? deps.split("\n") : []).map((d) => specifier(d, url)); m.links = m.pending.map((u) => fetchModule(u)); return m; }
 async function linkAll(m, seen) { if (seen.has(m)) return; seen.add(m); m.deps = await Promise.all(m.links); await Promise.all(m.deps.map((d) => linkAll(d, seen))); }
 function evaluateOne(m) { if (m.state) return m.wait; m.state = 1; const w = m.deps.map(evaluateOne).filter(Boolean); const start = () => { nameIds(); const f = N.run(m.body, m.url), meta = { url: m.url, resolve: (s) => specifier(s, m.url) }; return f(m.deps.map((d) => d.ns), m.ns, (s) => dynamic(s, m.url), meta); }; m.wait = w.length ? Promise.all(w).then(start) : start(); if (m.wait && m.wait.then) m.wait = m.wait.then(() => { m.wait = null; }); return m.wait; }
 const evaluate = async (m) => { await linkAll(m, new Set()); await evaluateOne(m); return m.ns; };

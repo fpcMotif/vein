@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>MutationObserver records/microtask delivery and HTMLElement.innerText</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="mo-area"></div>
+<script>
+"use strict";
+
+function resetArea() {
+  const el = document.getElementById("mo-area");
+  el.replaceChildren();
+  return el;
+}
+
+promise_test(async (t) => {
+  const root = resetArea();
+  const records = [];
+  const mo = new MutationObserver((list) => records.push(...list));
+  t.add_cleanup(() => mo.disconnect());
+
+  mo.observe(root, { childList: true });
+  const a = document.createElement("span");
+  const b = document.createElement("b");
+  root.appendChild(a);
+  root.appendChild(b);
+  root.removeChild(a);
+
+  assert_equals(records.length, 0, "MutationObserver delivers asynchronously as microtask");
+  await Promise.resolve();
+  assert_equals(records.length, 3);
+  assert_equals(records[0].type, "childList");
+  assert_array_equals([...records[0].addedNodes], [a]);
+  assert_array_equals([...records[2].removedNodes], [a]);
+}, "MutationObserver childList microtask batching for addedNodes and removedNodes");
+
+promise_test(async (t) => {
+  const root = resetArea();
+  const target = document.createElement("div");
+  target.setAttribute("data-state", "idle");
+  target.setAttribute("title", "hello");
+  root.appendChild(target);
+
+  const records = [];
+  const mo = new MutationObserver((list) => records.push(...list));
+  t.add_cleanup(() => mo.disconnect());
+
+  mo.observe(target, {
+    attributes: true,
+    attributeOldValue: true,
+    attributeFilter: ["data-state"],
+  });
+
+  target.setAttribute("title", "ignored-by-filter");
+  target.setAttribute("data-state", "running");
+  target.setAttribute("data-state", "done");
+
+  await Promise.resolve();
+  assert_equals(records.length, 2);
+  assert_equals(records[0].attributeName, "data-state");
+  assert_equals(records[0].oldValue, "idle");
+  assert_equals(records[1].oldValue, "running");
+}, "MutationObserver attributes with attributeFilter and attributeOldValue");
+
+promise_test(async (t) => {
+  const root = resetArea();
+  const holder = document.createElement("p");
+  const textNode = document.createTextNode("before");
+  holder.appendChild(textNode);
+  root.appendChild(holder);
+
+  const records = [];
+  const mo = new MutationObserver((list) => records.push(...list));
+  t.add_cleanup(() => mo.disconnect());
+
+  mo.observe(root, { characterData: true, characterDataOldValue: true, subtree: true });
+  textNode.data = "after";
+
+  await Promise.resolve();
+  assert_equals(records.length, 1);
+  assert_equals(records[0].type, "characterData");
+  assert_equals(records[0].target, textNode);
+  assert_equals(records[0].oldValue, "before");
+}, "MutationObserver subtree characterData and characterDataOldValue");
+
+promise_test(async () => {
+  const root = resetArea();
+  let callbackInvoked = false;
+  const mo = new MutationObserver(() => {
+    callbackInvoked = true;
+  });
+  mo.observe(root, { childList: true });
+  root.appendChild(document.createElement("i"));
+
+  const taken = mo.takeRecords();
+  assert_equals(taken.length, 1, "takeRecords drains pending queue synchronously");
+  await Promise.resolve();
+  assert_false(callbackInvoked, "Drained records do not invoke observer callback");
+
+  root.appendChild(document.createElement("u"));
+  mo.disconnect();
+  await Promise.resolve();
+  assert_false(callbackInvoked, "disconnect() discards queued records and halts observation");
+}, "MutationObserver takeRecords() and disconnect()");
+
+test(() => {
+  const root = resetArea();
+  const box = document.createElement("div");
+  root.appendChild(box);
+  box.innerText = "line one\nline two";
+  assert_true(box.innerHTML.includes("<br>"), "innerText setter converts newline to <br>");
+  assert_equals(box.innerText.trim(), "line one\nline two");
+}, "HTMLElement.innerText newline conversion and roundtrip");
+
+test(() => {
+  const root = resetArea();
+  root.innerHTML = '<div>Visible <span style="display:none">HiddenSecret</span>World</div>';
+  const div = root.firstElementChild;
+  assert_true(div.textContent.includes("HiddenSecret"), "textContent includes display:none text");
+  assert_false(div.innerText.includes("HiddenSecret"), "innerText omits display:none subtree");
+}, "HTMLElement.innerText excludes display:none elements unlike textContent");
+</script>

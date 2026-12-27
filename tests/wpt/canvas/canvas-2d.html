@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Canvas 2D Context: pixel buffers, getImageData/putImageData, paths, winding rules, and transforms</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<canvas id="c" width="64" height="64"></canvas>
+<script>
+"use strict";
+
+function freshCanvas(w = 32, h = 32) {
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  return { c, ctx: c.getContext("2d") };
+}
+
+test(() => {
+  const { c, ctx } = freshCanvas(20, 10);
+  assert_equals(c.width, 20);
+  assert_equals(c.height, 10);
+  assert_array_equals(ctx.getImageData(0, 0, 1, 1).data, [0, 0, 0, 0], "Fresh canvas starts transparent black");
+
+  ctx.fillStyle = "#ff0000";
+  ctx.fillRect(0, 0, 20, 10);
+  assert_array_equals(ctx.getImageData(5, 5, 1, 1).data, [255, 0, 0, 255]);
+
+  // Assigning canvas.width resets bitmap to transparent black and resets state
+  c.width = 20;
+  assert_array_equals(ctx.getImageData(5, 5, 1, 1).data, [0, 0, 0, 0]);
+}, "Canvas initialization, fillRect RGBA pixel readback, and dimension reset");
+
+test(() => {
+  const { ctx } = freshCanvas(16, 16);
+  ctx.fillStyle = "rgb(20, 140, 220)";
+  ctx.fillRect(2, 2, 12, 12);
+  ctx.clearRect(4, 4, 4, 4);
+
+  assert_array_equals(ctx.getImageData(3, 3, 1, 1).data, [20, 140, 220, 255], "Border outside clearRect intact");
+  assert_array_equals(ctx.getImageData(5, 5, 1, 1).data, [0, 0, 0, 0], "clearRect erases interior to transparent black");
+}, "CanvasRenderingContext2D fillRect and clearRect");
+
+test(() => {
+  const { ctx } = freshCanvas(10, 10);
+  assert_throws_dom("IndexSizeError", () => {
+    ctx.getImageData(0, 0, 0, 5);
+  }, "getImageData with zero width throws IndexSizeError");
+
+  const img = new ImageData(4, 4);
+  for (let i = 0; i < img.data.length; i += 4) {
+    img.data[i] = 10;
+    img.data[i + 1] = 200;
+    img.data[i + 2] = 50;
+    img.data[i + 3] = 255;
+  }
+  // Put only a 2x2 dirty sub-rectangle at dirty=(1,1) into destination (3,3) -> pixels (4..5, 4..5)
+  ctx.putImageData(img, 3, 3, 1, 1, 2, 2);
+  assert_array_equals(ctx.getImageData(3, 3, 1, 1).data, [0, 0, 0, 0], "Outside dirty sub-rect stays untouched");
+  assert_array_equals(ctx.getImageData(4, 4, 1, 1).data, [10, 200, 50, 255], "Inside dirty sub-rect written accurately");
+  assert_array_equals(ctx.getImageData(5, 5, 1, 1).data, [10, 200, 50, 255]);
+  assert_array_equals(ctx.getImageData(6, 6, 1, 1).data, [0, 0, 0, 0]);
+}, "getImageData IndexSizeError guard and putImageData with dirty sub-rectangle");
+
+test(() => {
+  const { ctx } = freshCanvas(40, 40);
+  // Concentric same-winding squares: nonzero fills inner hole, evenodd leaves inner hole empty
+  ctx.beginPath();
+  ctx.rect(2, 2, 36, 36);
+  ctx.rect(10, 10, 20, 20);
+
+  assert_true(ctx.isPointInPath(20, 20, "nonzero"), "Center is inside under nonzero winding");
+  assert_false(ctx.isPointInPath(20, 20, "evenodd"), "Center is outside under evenodd winding");
+  assert_true(ctx.isPointInPath(5, 5, "evenodd"), "Outer ring is inside under evenodd");
+
+  ctx.fillStyle = "#00ff00";
+  ctx.fill("evenodd");
+  assert_array_equals(ctx.getImageData(5, 5, 1, 1).data, [0, 255, 0, 255], "Outer ring filled");
+  assert_array_equals(ctx.getImageData(20, 20, 1, 1).data, [0, 0, 0, 0], "Inner hole unpainted under evenodd fill");
+}, "Path construction, isPointInPath, and nonzero vs evenodd fill rule");
+
+test(() => {
+  const { ctx } = freshCanvas(32, 32);
+  ctx.beginPath();
+  ctx.moveTo(4, 4);
+  ctx.lineTo(28, 4);
+  ctx.lineTo(28, 28);
+  ctx.closePath();
+  ctx.fillStyle = "#0000ff";
+  ctx.fill();
+
+  assert_array_equals(ctx.getImageData(24, 8, 1, 1).data, [0, 0, 255, 255], "Upper-right triangle interior painted");
+  assert_array_equals(ctx.getImageData(8, 24, 1, 1).data, [0, 0, 0, 0], "Lower-left exterior unpainted");
+}, "Polygon path moveTo/lineTo/closePath rasterization");
+
+test(() => {
+  const { ctx } = freshCanvas(40, 40);
+  ctx.save();
+  ctx.translate(10, 15);
+  ctx.scale(2, 3);
+
+  const m = ctx.getTransform();
+  assert_approx_equals(m.a, 2, 1e-6);
+  assert_approx_equals(m.d, 3, 1e-6);
+  assert_approx_equals(m.e, 10, 1e-6);
+  assert_approx_equals(m.f, 15, 1e-6);
+
+  ctx.fillStyle = "#ff00ff";
+  ctx.fillRect(0, 0, 5, 4); // Maps to [10..20, 15..27]
+  assert_array_equals(ctx.getImageData(19, 26, 1, 1).data, [255, 0, 255, 255]);
+  assert_array_equals(ctx.getImageData(21, 26, 1, 1).data, [0, 0, 0, 0]);
+
+  ctx.restore();
+  const id = ctx.getTransform();
+  assert_approx_equals(id.a, 1, 1e-6);
+  assert_approx_equals(id.e, 0, 1e-6);
+}, "2D affine transforms: save, translate, scale, getTransform, and restore");
+
+test(() => {
+  const off = new OffscreenCanvas(8, 8);
+  const octx = off.getContext("2d");
+  octx.fillStyle = "#123456";
+  octx.fillRect(0, 0, 8, 8);
+  assert_array_equals(octx.getImageData(4, 4, 1, 1).data, [0x12, 0x34, 0x56, 255]);
+}, "OffscreenCanvas 2D rendering context pixel readback");
+</script>

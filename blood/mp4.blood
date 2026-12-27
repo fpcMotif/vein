@@ -1,0 +1,1138 @@
+//! Complete, zero-trust, bit-exact pure-Blood MP4 & fragmented MP4 (`fMP4`) demuxer
+//! (`head`, `movie`, `avc`, `index`, `piece`), plus `@repr(C)` / flat binary `vk_mp4_*` C-ABI exports.
+namespace veinkit
+
+/// Hard per-track sample ceiling matching `src/mp4.rs` (`8,000,000` samples).
+pub const MP4_MOST_SAMPLES: u64 = 8_000_000
+
+/// Wire magic `"VMP4"` (`0x34504D56` little-endian) for `vk_mp4_parse_moov`.
+pub const VK_MP4_MOVIE_MAGIC: u32 = 0x3450_4D56
+
+pub const VK_MP4_CODEC_OTHER: u8 = 0
+pub const VK_MP4_CODEC_AVC: u8 = 1
+pub const VK_MP4_CODEC_VP9: u8 = 2
+pub const VK_MP4_CODEC_AV1: u8 = 3
+pub const VK_MP4_CODEC_AAC: u8 = 4
+pub const VK_MP4_CODEC_OPUS: u8 = 5
+pub const VK_MP4_CODEC_FLAC: u8 = 6
+pub const VK_MP4_CODEC_MP3: u8 = 7
+
+@derive(Copy)
+priv struct ParseNone {}
+
+@derive(Copy, Eq, Show)
+pub struct BoxSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Eq, Show)
+pub enum Codec {
+    /// H.264 with Annex-B `[0, 0, 0, 1]` SPS/PPS `head` and NAL length prefix size `len` (`1..=4`).
+    Avc { head: Vec<u8>, len: u64 },
+    Vp9,
+    Av1(Vec<u8>),
+    Aac(Vec<u8>),
+    Opus(Vec<u8>),
+    Flac(Vec<u8>),
+    Mp3,
+    Other(str),
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    pub at: u64,
+    pub size: u32,
+    pub dts: f64,
+    pub pts: f64,
+    pub dur: f64,
+    pub key: bool,
+}
+
+pub struct Track {
+    pub id: u32,
+    pub video: bool,
+    pub codec: Codec,
+    pub scale: f64,
+    pub size_w: u32,
+    pub size_h: u32,
+    pub rate: u32,
+    pub channels: u16,
+    pub turn: u8,
+    pub shift: f64,
+    pub samples: Vec<Sample>,
+    pub default_dur: u32,
+    pub default_size: u32,
+    pub default_flags: u32,
+}
+
+pub struct Movie {
+    pub tracks: Vec<Track>,
+    pub duration: f64,
+    pub pieces: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TrackClock {
+    pub id: u32,
+    pub next: u64,
+}
+
+pub struct TrackPiece {
+    pub id: u32,
+    pub samples: Vec<Sample>,
+}
+
+/// 40-byte `@repr(C)` per-track state for `vk_mp4_parse_moof` (zero implicit padding).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Mp4TrackState {
+    pub id: u32,
+    pub default_dur: u32,
+    pub default_size: u32,
+    pub default_flags: u32,
+    pub scale: f64,
+    pub shift: f64,
+    pub next_ticks: u64,
+}
+
+/// 40-byte `@repr(C)` sample record for zero-friction C/Rust decoding.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Mp4AbiSample {
+    pub at: u64,
+    pub dts: f64,
+    pub pts: f64,
+    pub dur: f64,
+    pub size: u32,
+    pub key: u32,
+}
+
+// ---- Bounded `BoxSpan` cursor ----
+
+@inline
+priv fn span_rem(s: BoxSpan) -> u64 {
+    s.end - s.start
+}
+
+@inline
+priv fn take_span(mut s: BoxSpan, n: u64) -> BoxSpan fails { ParseNone } {
+    if n > s.end - s.start { fail ParseNone {} }
+    let out = BoxSpan { start: s.start, end: s.start + n }
+    s.start += n
+    out
+}
+
+@inline
+priv fn skip_span(mut s: BoxSpan, n: u64) fails { ParseNone } {
+    if n > s.end - s.start { fail ParseNone {} }
+    s.start += n
+}
+
+@inline
+priv fn read_u8_req(data: [u8], mut s: BoxSpan) -> u8 fails { ParseNone } {
+    let sp = take_span(mut s, 1u64)?
+    data[sp.start]
+}
+
+@inline
+priv fn read_u16_req(data: [u8], mut s: BoxSpan) -> u16 fails { ParseNone } {
+    let sp = take_span(mut s, 2u64)?
+    std.bytes.load_u16_be(data, sp.start)
+}
+
+@inline
+priv fn read_u32_req(data: [u8], mut s: BoxSpan) -> u32 fails { ParseNone } {
+    let sp = take_span(mut s, 4u64)?
+    std.bytes.load_u32_be(data, sp.start)
+}
+
+@inline
+priv fn read_u32_opt(data: [u8], mut s: BoxSpan) -> Option<u32> {
+    if s.end - s.start < 4u64 { return .None }
+    let v = std.bytes.load_u32_be(data, s.start)
+    s.start += 4u64
+    .Some(v)
+}
+
+@inline
+priv fn read_u64_req(data: [u8], mut s: BoxSpan) -> u64 fails { ParseNone } {
+    let sp = take_span(mut s, 8u64)?
+    std.bytes.load_u64_be(data, sp.start)
+}
+
+@inline
+priv fn read_wide_req(data: [u8], mut s: BoxSpan, version: u8) -> u64 fails { ParseNone } {
+    if version == 1u8 {
+        read_u64_req(data, mut s)?
+    } else {
+        read_u32_req(data, mut s)?.to_u64()
+    }
+}
+
+@inline
+priv fn read_full_req(data: [u8], mut s: BoxSpan) -> (u8, u32) fails { ParseNone } {
+    let v = read_u32_req(data, mut s)?
+    ((v >> 24u32).to_u8(), v & 0xFF_FFFFu32)
+}
+
+@inline
+priv fn read_fourcc_req(data: [u8], mut s: BoxSpan) -> [u8; 4] fails { ParseNone } {
+    let sp = take_span(mut s, 4u64)?
+    [data[sp.start], data[sp.start + 1u64], data[sp.start + 2u64], data[sp.start + 3u64]]
+}
+
+priv fn span_to_vec(data: [u8], s: BoxSpan) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.end - s.start)
+    out.push_bytes(data[s.start..s.end])
+    out
+}
+
+@inline
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { ParseNone } {
+    a.checked_add(b) catch { std.Overflow { .. } => fail ParseNone {} }
+}
+
+@inline
+priv fn checked_add_signed_u64(base: u64, delta: i64) -> u64 fails { ParseNone } {
+    if delta >= 0i64 {
+        checked_add_u64(base, delta.cast_unsigned())?
+    } else {
+        let mag = delta.unsigned_abs()
+        if base < mag { fail ParseNone {} }
+        base - mag
+    }
+}
+
+// ---- Box Header & Navigation ----
+
+priv fn head_span(data: [u8], s: BoxSpan) -> Option<([u8; 4], u64, u64)> {
+    try {
+        let r = s
+        let size32 = read_u32_req(data, mut r)?.to_u64()
+        let kind = read_fourcc_req(data, mut r)?
+        let (head_len, size) = if size32 == 1u64 {
+            (16u64, read_u64_req(data, mut r)?)
+        } else {
+            (8u64, size32)
+        }
+        if size == 0u64 || size >= head_len {
+            .Some((kind, head_len, size))
+        } else {
+            .None
+        }
+    } catch {
+        ParseNone { .. } => .None,
+    }
+}
+
+/// Parses an ISO-BMFF / MP4 box header at the start of `b`: returns `(fourcc, header_len, total_size)`.
+/// `total_size == 0` means the box extends to EOF; handles `size == 1` 64-bit extended box headers.
+pub fn mp4_head(b: [u8]) -> Option<([u8; 4], u64, u64)> {
+    head_span(b, BoxSpan { start: 0u64, end: b.len() })
+}
+
+priv fn next_box(data: [u8], mut s: BoxSpan) -> Option<([u8; 4], BoxSpan)> {
+    let .Some((kind, head_len, size)) = head_span(data, s) else { return .None }
+    let rem = s.end - s.start
+    let actual = if size == 0u64 { rem } else { std.num.min(size, rem) }
+    if actual < head_len { return .None }
+    let start = s.start
+    s.start += actual
+    .Some((kind, BoxSpan { start: start + head_len, end: start + actual }))
+}
+
+priv fn next_box_req(data: [u8], mut s: BoxSpan) -> ([u8; 4], BoxSpan) fails { ParseNone } {
+    match next_box(data, mut s) {
+        .Some(pair) => pair,
+        .None => fail ParseNone {},
+    }
+}
+
+priv fn find_box(data: [u8], s: BoxSpan, want: [u8; 4]) -> Option<BoxSpan> {
+    let cur = s
+    while next_box(data, mut cur) is .Some((k, inner)) {
+        if k == want { return .Some(inner) }
+    }
+    .None
+}
+
+priv fn find_box_req(data: [u8], s: BoxSpan, want: [u8; 4]) -> BoxSpan fails { ParseNone } {
+    match find_box(data, s, want) {
+        .Some(inner) => inner,
+        .None => fail ParseNone {},
+    }
+}
+
+// ---- `avc` & `esds` Codec Config Parsers ----
+
+priv fn parse_avc_inner(data: [u8], c_in: BoxSpan) -> Codec fails { ParseNone } {
+    let c = c_in
+    skip_span(mut c, 4u64)?
+    let len = ((read_u8_req(data, mut c)? & 3u8) + 1u8).to_u64()
+    let head: Vec<u8> = []
+    let masks: [u8; 2] = [31u8, 255u8]
+    for mask in masks {
+        let count = (read_u8_req(data, mut c)? & mask).to_u64()
+        for _ in 0..count {
+            let n = read_u16_req(data, mut c)?.to_u64()
+            let nal = take_span(mut c, n)?
+            head.push_bytes([0u8, 0u8, 0u8, 1u8])
+            head.push_bytes(data[nal.start..nal.end])
+        }
+    }
+    .Avc { head: move head, len }
+}
+
+/// Converts an `avcC` configuration record into Annex-B SPS/PPS bytes and NAL length size (`1..=4`).
+pub fn mp4_avc(avcc: [u8]) -> Option<Codec> {
+    try {
+        .Some(parse_avc_inner(avcc, BoxSpan { start: 0u64, end: avcc.len() })?)
+    } catch {
+        ParseNone { .. } => .None,
+    }
+}
+
+priv fn esds_part(data: [u8], mut b: BoxSpan) -> (u8, BoxSpan) fails { ParseNone } {
+    let tag = read_u8_req(data, mut b)?
+    let n: u64 = 0u64
+    for _ in 0u64..4u64 {
+        let v = read_u8_req(data, mut b)?
+        n = (n << 7u64) | (v & 127u8).to_u64()
+        if v < 128u8 { break }
+    }
+    let clamped = std.num.min(n, span_rem(b))
+    let inner = take_span(mut b, clamped)?
+    (tag, inner)
+}
+
+priv fn parse_esds(data: [u8], e_in: BoxSpan) -> (u8, Vec<u8>) fails { ParseNone } {
+    let e = e_in
+    skip_span(mut e, 4u64)?
+    let (_, es_start) = esds_part(data, mut e)?
+    let es = es_start
+    skip_span(mut es, 2u64)?
+    let flags = read_u8_req(data, mut es)?
+    if (flags & 0x80u8) != 0u8 { skip_span(mut es, 2u64)? }
+    if (flags & 0x40u8) != 0u8 {
+        let n = read_u8_req(data, mut es)?.to_u64()
+        skip_span(mut es, n)?
+    }
+    if (flags & 0x20u8) != 0u8 { skip_span(mut es, 2u64)? }
+    let (_, d_start) = esds_part(data, mut es)?
+    let d = d_start
+    let kind = read_u8_req(data, mut d)?
+    skip_span(mut d, 12u64)?
+    let info: Vec<u8> = try {
+        let (_, inner) = esds_part(data, mut d)?
+        span_to_vec(data, inner)
+    } catch {
+        ParseNone { .. } => [],
+    }
+    (kind, move info)
+}
+
+// ---- `stsd` Entry, Sample Table (`stbl`), Track (`trak`), and Movie (`moov`) ----
+
+priv fn parse_entry(data: [u8], mut t: Track, name: [u8; 4], e_in: BoxSpan) fails { ParseNone } {
+    t.codec = .Other(std.text.from_utf8_lossy(name))
+    let e = e_in
+    if t.video {
+        skip_span(mut e, 24u64)?
+        t.size_w = read_u16_req(data, mut e)?.to_u32()
+        t.size_h = read_u16_req(data, mut e)?.to_u32()
+        skip_span(mut e, 50u64)?
+        if name == ['a', 'v', 'c', '1'] || name == ['a', 'v', 'c', '3'] {
+            let avcc = find_box_req(data, e, ['a', 'v', 'c', 'C'])?
+            t.codec = parse_avc_inner(data, avcc)?
+        } else if name == ['v', 'p', '0', '9'] {
+            t.codec = .Vp9
+        } else if name == ['a', 'v', '0', '1'] {
+            let av1c = find_box_req(data, e, ['a', 'v', '1', 'C'])?
+            skip_span(mut av1c, 4u64)?
+            t.codec = .Av1(span_to_vec(data, av1c))
+        } else {
+            fail ParseNone {}
+        }
+        return
+    }
+    skip_span(mut e, 8u64)?
+    let version = read_u16_req(data, mut e)?
+    skip_span(mut e, 6u64)?
+    t.channels = read_u16_req(data, mut e)?
+    skip_span(mut e, 6u64)?
+    t.rate = read_u32_req(data, mut e)? >> 16u32
+    let extra_skip = if version == 1u16 { 16u64 } else if version == 2u16 { 36u64 } else { 0u64 }
+    skip_span(mut e, extra_skip)?
+    if name == ['m', 'p', '4', 'a'] {
+        let es = match find_box(data, e, ['e', 's', 'd', 's']) {
+            .Some(s) => s,
+            .None => {
+                let wave = find_box_req(data, e, ['w', 'a', 'v', 'e'])?
+                find_box_req(data, wave, ['e', 's', 'd', 's'])?
+            },
+        }
+        let (kind, info) = parse_esds(data, es)?
+        if kind == 0x40u8 || (kind >= 0x66u8 && kind <= 0x68u8) {
+            t.codec = .Aac(move info)
+        } else if kind == 0x69u8 || kind == 0x6bu8 {
+            t.codec = .Mp3
+        } else {
+            fail ParseNone {}
+        }
+    } else if name == ['O', 'p', 'u', 's'] {
+        let d = find_box_req(data, e, ['d', 'O', 'p', 's'])?
+        let _ = read_u8_req(data, mut d)?
+        let channels = read_u8_req(data, mut d)?
+        let pre_skip = read_u16_req(data, mut d)?
+        let input_rate = read_u32_req(data, mut d)?
+        let gain = read_u16_req(data, mut d)?
+        let h = std.bytes.Bytes.with_capacity(19u64 + span_rem(d))
+        h.push_str("OpusHead")
+        h.push_byte(1u8)
+        h.push_byte(channels)
+        h.push_u16_le(pre_skip)
+        h.push_u32_le(input_rate)
+        h.push_u16_le(gain)
+        h.push_bytes(data[d.start..d.end])
+        t.rate = 48_000u32
+        t.codec = .Opus(h.into_vec())
+    } else if name == ['f', 'L', 'a', 'C'] {
+        let dfla = find_box_req(data, e, ['d', 'f', 'L', 'a'])?
+        skip_span(mut dfla, 8u64)?
+        t.codec = .Flac(span_to_vec(data, dfla))
+    } else if name == ['.', 'm', 'p', '3'] {
+        t.codec = .Mp3
+    } else {
+        fail ParseNone {}
+    }
+}
+
+priv fn parse_samples(data: [u8], table: BoxSpan, scale: f64, shift: f64) -> Vec<Sample> fails { ParseNone } {
+    let sz = find_box_req(data, table, ['s', 't', 's', 'z'])?
+    let _ = read_full_req(data, mut sz)?
+    let same = read_u32_req(data, mut sz)?
+    let count = read_u32_req(data, mut sz)?.to_u64()
+    if count > MP4_MOST_SAMPLES || (same == 0u32 && span_rem(sz) < count * 4u64) {
+        fail ParseNone {}
+    }
+    let (co_init, wide) = match find_box(data, table, ['s', 't', 'c', 'o']) {
+        .Some(c) => (c, false),
+        .None => (find_box_req(data, table, ['c', 'o', '6', '4'])?, true),
+    }
+    let co = co_init
+    let _ = read_full_req(data, mut co)?
+    let chunks = read_u32_req(data, mut co)?.to_u64()
+
+    let sc = find_box_req(data, table, ['s', 't', 's', 'c'])?
+    let _ = read_full_req(data, mut sc)?
+    let run_count = read_u32_req(data, mut sc)?.to_u64()
+    let runs: Vec<(u32, u32)> = Vec.with_capacity(std.num.min(run_count, span_rem(sc) / 12u64))
+    for _ in 0..run_count {
+        let .Some(first_chunk) = read_u32_opt(data, mut sc) else { break }
+        let .Some(per_chunk) = read_u32_opt(data, mut sc) else { break }
+        let .Some(_) = read_u32_opt(data, mut sc) else { break }
+        runs.push((first_chunk, per_chunk))
+    }
+
+    let all: Vec<Sample> = Vec.with_capacity(std.num.min(count, 65536u64))
+    let run: u64 = 0u64
+    for c in 0..chunks {
+        if all.len() == count { break }
+        let at = if wide { read_u64_req(data, mut co)? } else { read_u32_req(data, mut co)?.to_u64() }
+        while run + 1u64 < runs.len() && runs[run + 1u64].0.to_u64() <= c + 1u64 {
+            run += 1u64
+        }
+        if run >= runs.len() { fail ParseNone {} }
+        let per_chunk = runs[run].1.to_u64()
+        for _ in 0..per_chunk {
+            if all.len() == count { break }
+            let size = if same > 0u32 { same } else { read_u32_req(data, mut sz)? }
+            all.push(Sample { at, size, dts: 0.0, pts: 0.0, dur: 0.0, key: true })
+            at = checked_add_u64(at, size.to_u64())?
+        }
+    }
+
+    let ts = find_box_req(data, table, ['s', 't', 't', 's'])?
+    let _ = read_full_req(data, mut ts)?
+    let ts_entries = read_u32_req(data, mut ts)?.to_u64()
+    let i: u64 = 0u64
+    let now: u64 = 0u64
+    for _ in 0..ts_entries {
+        let .Some(n) = read_u32_opt(data, mut ts) else { break }
+        let .Some(d) = read_u32_opt(data, mut ts) else { break }
+        if i >= all.len() { break }
+        let dur_sec = d.to_f64() / scale
+        let step_u64 = d.to_u64()
+        for _ in 0..n.to_u64() {
+            if i >= all.len() { break }
+            let dts = now.to_f64() / scale + shift
+            all[i].dts = dts
+            all[i].pts = dts
+            all[i].dur = dur_sec
+            now = now.wrapping_add(step_u64)
+            i += 1u64
+        }
+    }
+
+    if find_box(data, table, ['c', 't', 't', 's']) is .Some(ct_init) {
+        let ct = ct_init
+        let _ = read_full_req(data, mut ct)?
+        let ct_entries = read_u32_req(data, mut ct)?.to_u64()
+        let ci: u64 = 0u64
+        for _ in 0..ct_entries {
+            let .Some(n) = read_u32_opt(data, mut ct) else { break }
+            let .Some(o) = read_u32_opt(data, mut ct) else { break }
+            if ci >= all.len() { break }
+            let off_sec = o.cast_signed().to_f64() / scale
+            for _ in 0..n.to_u64() {
+                if ci >= all.len() { break }
+                all[ci].pts += off_sec
+                ci += 1u64
+            }
+        }
+    }
+
+    if find_box(data, table, ['s', 't', 's', 's']) is .Some(ss_init) {
+        let ss = ss_init
+        let _ = read_full_req(data, mut ss)?
+        let ss_entries = read_u32_req(data, mut ss)?.to_u64()
+        for k in 0..all.len() { all[k].key = false }
+        for _ in 0..ss_entries {
+            let .Some(n) = read_u32_opt(data, mut ss) else { break }
+            let idx = n.to_u64().wrapping_sub(1u64)
+            if idx < all.len() { all[idx].key = true }
+        }
+    }
+    all
+}
+
+@inline
+priv fn signum_i32(x: i32) -> i32 {
+    if x > 0i32 { 1i32 } else if x < 0i32 { -1i32 } else { 0i32 }
+}
+
+priv fn parse_track_inner(data: [u8], trak: BoxSpan, movie_scale: f64) -> Track fails { ParseNone } {
+    let tk = find_box_req(data, trak, ['t', 'k', 'h', 'd'])?
+    let (tv, _) = read_full_req(data, mut tk)?
+    skip_span(mut tk, if tv == 1u8 { 16u64 } else { 8u64 })?
+    let id = read_u32_req(data, mut tk)?
+    skip_span(mut tk, 4u64 + (if tv == 1u8 { 8u64 } else { 4u64 }) + 8u64 + 8u64)?
+    let mat: [i32; 9] = [0i32; 9]
+    for k in 0u64..9u64 {
+        mat[k] = read_u32_req(data, mut tk)?.cast_signed()
+    }
+    let (s0, s1, s3, s4) = (signum_i32(mat[0]), signum_i32(mat[1]), signum_i32(mat[3]), signum_i32(mat[4]))
+    let turn = if s0 == 0i32 && s1 == 1i32 && s3 == -1i32 && s4 == 0i32 {
+        1u8
+    } else if s0 == -1i32 && s1 == 0i32 && s3 == 0i32 && s4 == -1i32 {
+        2u8
+    } else if s0 == 0i32 && s1 == -1i32 && s3 == 1i32 && s4 == 0i32 {
+        3u8
+    } else {
+        0u8
+    }
+
+    let media = find_box_req(data, trak, ['m', 'd', 'i', 'a'])?
+    let mh = find_box_req(data, media, ['m', 'd', 'h', 'd'])?
+    let (mv, _) = read_full_req(data, mut mh)?
+    skip_span(mut mh, if mv == 1u8 { 16u64 } else { 8u64 })?
+    let scale = std.num.max(read_u32_req(data, mut mh)?, 1u32).to_f64()
+
+    let hdlr = find_box_req(data, media, ['h', 'd', 'l', 'r'])?
+    skip_span(mut hdlr, 8u64)?
+    let kind = read_fourcc_req(data, mut hdlr)?
+    let video = if kind == ['v', 'i', 'd', 'e'] {
+        true
+    } else if kind == ['s', 'o', 'u', 'n'] {
+        false
+    } else {
+        fail ParseNone {}
+    }
+
+    let minf = find_box_req(data, media, ['m', 'i', 'n', 'f'])?
+    let table = find_box_req(data, minf, ['s', 't', 'b', 'l'])?
+    let t = Track {
+        id,
+        video,
+        codec: .Other(""),
+        scale,
+        size_w: 0u32,
+        size_h: 0u32,
+        rate: 0u32,
+        channels: 0u16,
+        turn,
+        shift: 0.0,
+        samples: [],
+        default_dur: 0u32,
+        default_size: 0u32,
+        default_flags: 0u32,
+    }
+    let sd = find_box_req(data, table, ['s', 't', 's', 'd'])?
+    skip_span(mut sd, 8u64)?
+    let (name, entry_span) = next_box_req(data, mut sd)?
+    // Matches `entry(&mut t, &name, e);` (unpropagated) in `src/mp4.rs`: unknown codecs stay `.Other(name)`.
+    let _ = try {
+        parse_entry(data, mut t, name, entry_span)?
+        true
+    } catch {
+        ParseNone { .. } => false,
+    }
+
+    if find_box(data, trak, ['e', 'd', 't', 's']) is .Some(edts) {
+        if find_box(data, edts, ['e', 'l', 's', 't']) is .Some(elst_init) {
+            let l = elst_init
+            let (ev, _) = read_full_req(data, mut l)?
+            let edits = std.num.min(read_u32_req(data, mut l)?, 16u32)
+            for _ in 0u32..edits {
+                let dur = read_wide_req(data, mut l, ev)?.to_f64()
+                let at: i64 = if ev == 1u8 {
+                    read_u64_req(data, mut l)?.cast_signed()
+                } else {
+                    read_u32_req(data, mut l)?.cast_signed().to_i64()
+                }
+                skip_span(mut l, 4u64)?
+                if at < 0i64 {
+                    t.shift += dur / movie_scale
+                } else {
+                    t.shift -= at.to_f64() / scale
+                    break
+                }
+            }
+        }
+    }
+
+    t.samples = try {
+        parse_samples(data, table, scale, t.shift)?
+    } catch {
+        ParseNone { .. } => [],
+    }
+    t
+}
+
+priv fn parse_movie_inner(data: [u8]) -> Movie fails { ParseNone } {
+    let root = BoxSpan { start: 0u64, end: data.len() }
+    let b = root
+    let tracks: Vec<Track> = []
+    let duration: f64 = 0.0
+    let pieces = false
+    let scale: f64 = 1000.0
+
+    while next_box(data, mut b) is .Some((kind, inner_init)) {
+        if kind == ['m', 'v', 'h', 'd'] {
+            let inner = inner_init
+            let (v, _) = read_full_req(data, mut inner)?
+            skip_span(mut inner, if v == 1u8 { 16u64 } else { 8u64 })?
+            scale = std.num.max(read_u32_req(data, mut inner)?, 1u32).to_f64()
+            duration = read_wide_req(data, mut inner, v)?.to_f64() / scale
+        } else if kind == ['t', 'r', 'a', 'k'] {
+            let tr_opt: Option<Track> = try {
+                .Some(parse_track_inner(data, inner_init, scale)?)
+            } catch {
+                ParseNone { .. } => .None,
+            }
+            if tr_opt is .Some(tr) {
+                tracks.push(move tr)
+            }
+        }
+    }
+
+    if find_box(data, root, ['m', 'v', 'e', 'x']) is .Some(mvex_init) {
+        pieces = true
+        let x = mvex_init
+        while next_box(data, mut x) is .Some((kind, t_init)) {
+            if kind == ['t', 'r', 'e', 'x'] {
+                let t = t_init
+                let _ = read_full_req(data, mut t)?
+                let id = read_u32_req(data, mut t)?
+                let _ = read_u32_req(data, mut t)?
+                let d0 = read_u32_req(data, mut t)?
+                let d1 = read_u32_req(data, mut t)?
+                let d2 = read_u32_req(data, mut t)?
+                for k in 0..tracks.len() {
+                    if tracks[k].id == id {
+                        tracks[k].default_dur = d0
+                        tracks[k].default_size = d1
+                        tracks[k].default_flags = d2
+                    }
+                }
+            } else if kind == ['m', 'e', 'h', 'd'] {
+                let t = t_init
+                let (v, _) = read_full_req(data, mut t)?
+                duration = read_wide_req(data, mut t, v)?.to_f64() / scale
+            }
+        }
+    }
+
+    let end: f64 = 0.0
+    for k in 0..tracks.len() {
+        let sn = tracks[k].samples.len()
+        if sn > 0u64 {
+            let last = tracks[k].samples[sn - 1u64]
+            end = std.f64.max(end, last.pts + last.dur)
+        }
+    }
+    if duration == 0.0 || duration > 1e9 {
+        duration = end
+    }
+    if tracks.is_empty() {
+        fail ParseNone {}
+    }
+    Movie { tracks: move tracks, duration, pieces }
+}
+
+/// Parses a `moov` box payload into a `Movie`.
+pub fn mp4_movie(moov: [u8]) -> Option<Movie> {
+    try {
+        .Some(parse_movie_inner(moov)?)
+    } catch {
+        ParseNone { .. } => .None,
+    }
+}
+
+// ---- `sidx` Segment Index ----
+
+priv fn parse_index_inner(data: [u8]) -> f64 fails { ParseNone } {
+    let b = BoxSpan { start: 0u64, end: data.len() }
+    let (v, _) = read_full_req(data, mut b)?
+    let _ = read_u32_req(data, mut b)?
+    let scale = std.num.max(read_u32_req(data, mut b)?, 1u32).to_f64()
+    let _ = read_wide_req(data, mut b, v)?
+    let _ = read_wide_req(data, mut b, v)?
+    skip_span(mut b, 2u64)?
+    let count = read_u16_req(data, mut b)?.to_u64()
+    let all: u64 = 0u64
+    for _ in 0..count {
+        let _ = read_u32_req(data, mut b)?
+        all = all.wrapping_add(read_u32_req(data, mut b)?.to_u64())
+        let _ = read_u32_req(data, mut b)?
+    }
+    all.to_f64() / scale
+}
+
+/// Computes total segment duration in seconds from a `sidx` box payload.
+pub fn mp4_index(sidx: [u8]) -> Option<f64> {
+    try {
+        .Some(parse_index_inner(sidx)?)
+    } catch {
+        ParseNone { .. } => .None,
+    }
+}
+
+// ---- `moof` / `traf` Fragmented MP4 Pieces ----
+
+priv fn parse_fragment_state(
+    data: [u8],
+    traf: BoxSpan,
+    from: u64,
+    mut states: [Mp4TrackState],
+) -> TrackPiece fails { ParseNone } {
+    let h = find_box_req(data, traf, ['t', 'f', 'h', 'd'])?
+    let (_, tf_flags) = read_full_req(data, mut h)?
+    let id = read_u32_req(data, mut h)?
+
+    let found_idx: u64 = states.len()
+    for k in 0..states.len() {
+        if states[k].id == id {
+            found_idx = k
+            break
+        }
+    }
+    if found_idx >= states.len() { fail ParseNone {} }
+    let st = states[found_idx]
+
+    let base = if (tf_flags & 1u32) != 0u32 { read_u64_req(data, mut h)? } else { from }
+    if (tf_flags & 2u32) != 0u32 { let _ = read_u32_req(data, mut h)? }
+    let def_dur = if (tf_flags & 8u32) != 0u32 { read_u32_req(data, mut h)? } else { st.default_dur }
+    let def_size = if (tf_flags & 16u32) != 0u32 { read_u32_req(data, mut h)? } else { st.default_size }
+    let def_flags = if (tf_flags & 32u32) != 0u32 { read_u32_req(data, mut h)? } else { st.default_flags }
+
+    let now = st.next_ticks
+    if find_box(data, traf, ['t', 'f', 'd', 't']) is .Some(tfdt_init) {
+        let d = tfdt_init
+        let (dv, _) = read_full_req(data, mut d)?
+        now = read_wide_req(data, mut d, dv)?
+    }
+
+    let all: Vec<Sample> = []
+    let at = base
+    let b = traf
+    while next_box(data, mut b) is .Some((kind, r_init)) {
+        if kind == ['t', 'r', 'u', 'n'] {
+            let r = r_init
+            let (_, tr_flags) = read_full_req(data, mut r)?
+            let n = read_u32_req(data, mut r)?.to_u64()
+            if (tr_flags & 1u32) != 0u32 {
+                let delta = read_u32_req(data, mut r)?.cast_signed().to_i64()
+                at = checked_add_signed_u64(base, delta)?
+            }
+            let has_first = (tr_flags & 4u32) != 0u32
+            let first_flags = if has_first { read_u32_req(data, mut r)? } else { 0u32 }
+            for i in 0..n {
+                if all.len() > MP4_MOST_SAMPLES { fail ParseNone {} }
+                let dur = if (tr_flags & 0x100u32) != 0u32 { read_u32_req(data, mut r)? } else { def_dur }
+                let size = if (tr_flags & 0x200u32) != 0u32 { read_u32_req(data, mut r)? } else { def_size }
+                let own_flags = if (tr_flags & 0x400u32) != 0u32 { read_u32_req(data, mut r)? } else { def_flags }
+                let sample_flags = if i == 0u64 && has_first { first_flags } else { own_flags }
+                let later = if (tr_flags & 0x800u32) != 0u32 {
+                    read_u32_req(data, mut r)?.cast_signed().to_f64()
+                } else {
+                    0.0
+                }
+                // Zero-size run without per-sample fields could otherwise claim billions of samples in 16 bytes.
+                if (tr_flags & 0xF00u32) == 0u32 && size == 0u32 {
+                    fail ParseNone {}
+                }
+                let dts = now.to_f64() / st.scale + st.shift
+                all.push(Sample {
+                    at,
+                    size,
+                    dts,
+                    pts: dts + later / st.scale,
+                    dur: dur.to_f64() / st.scale,
+                    key: (sample_flags & 0x1_0000u32) == 0u32,
+                })
+                at = checked_add_u64(at, size.to_u64())?
+                now = checked_add_u64(now, dur.to_u64())?
+            }
+        }
+    }
+    states[found_idx].next_ticks = now
+    TrackPiece { id, samples: move all }
+}
+
+priv fn parse_pieces_with_states(moof: [u8], from: u64, mut states: [Mp4TrackState]) -> Vec<TrackPiece> {
+    let out: Vec<TrackPiece> = []
+    let b = BoxSpan { start: 0u64, end: moof.len() }
+    while next_box(moof, mut b) is .Some((kind, traf)) {
+        if kind == ['t', 'r', 'a', 'f'] {
+            let piece_opt: Option<TrackPiece> = try {
+                .Some(parse_fragment_state(moof, traf, from, mut states)?)
+            } catch {
+                ParseNone { .. } => .None,
+            }
+            if piece_opt is .Some(p) {
+                out.push(move p)
+            }
+        }
+    }
+    out
+}
+
+priv fn clock_lookup(clock: [TrackClock], id: u32) -> u64 {
+    for c in clock {
+        if c.id == id { return c.next }
+    }
+    0u64
+}
+
+priv fn clock_upsert(mut clock: Vec<TrackClock>, id: u32, next: u64) {
+    for k in 0..clock.len() {
+        if clock[k].id == id {
+            clock[k].next = next
+            return
+        }
+    }
+    clock.push(TrackClock { id, next })
+}
+
+/// Parses a `moof` box starting at byte offset `from` in the file, updating per-track decode clocks.
+priv fn mp4_piece(moof: [u8], from: u64, tracks: [Track], mut clock: Vec<TrackClock>) -> Vec<TrackPiece> {
+    let states: Vec<Mp4TrackState> = Vec.with_capacity(tracks.len())
+    for k in 0..tracks.len() {
+        states.push(Mp4TrackState {
+            id: tracks[k].id,
+            default_dur: tracks[k].default_dur,
+            default_size: tracks[k].default_size,
+            default_flags: tracks[k].default_flags,
+            scale: tracks[k].scale,
+            shift: tracks[k].shift,
+            next_ticks: clock_lookup(clock.view_of(), tracks[k].id),
+        })
+    }
+    let sn = states.len()
+    let out = parse_pieces_with_states(moof, from, mut states.slice_mut(0, sn))
+    // Sync updated `next_ticks` back into `clock` only for tracks that actually advanced or exist in `clock`.
+    for p in out.view_of() {
+        for s in states.view_of() {
+            if s.id == p.id {
+                clock_upsert(mut clock, s.id, s.next_ticks)
+            }
+        }
+    }
+    out
+}
+
+// ---- Binary Wire Serialization & C-ABI (`vk_mp4_*`) Exports ----
+
+priv fn codec_wire_parts(codec: view Codec) -> (u8, u8, [u8]) {
+    match codec {
+        .Other(s) => {
+            let sb: [u8] = s
+            (VK_MP4_CODEC_OTHER, 0u8, sb)
+        },
+        .Avc { head, len } => (VK_MP4_CODEC_AVC, len.to_u8(), head.view_of()),
+        .Vp9 => (VK_MP4_CODEC_VP9, 0u8, []),
+        .Av1(b) => (VK_MP4_CODEC_AV1, 0u8, b.view_of()),
+        .Aac(b) => (VK_MP4_CODEC_AAC, 0u8, b.view_of()),
+        .Opus(b) => (VK_MP4_CODEC_OPUS, 0u8, b.view_of()),
+        .Flac(b) => (VK_MP4_CODEC_FLAC, 0u8, b.view_of()),
+        .Mp3 => (VK_MP4_CODEC_MP3, 0u8, []),
+    }
+}
+
+priv fn push_sample_wire(mut out: std.bytes.Bytes, s: Sample) {
+    out.push_u64_le(s.at)
+    out.push_u64_le(std.f64.to_bits(s.dts))
+    out.push_u64_le(std.f64.to_bits(s.pts))
+    out.push_u64_le(std.f64.to_bits(s.dur))
+    out.push_u32_le(s.size)
+    out.push_u32_le(if s.key { 1u32 } else { 0u32 })
+}
+
+/// Serializes a parsed `Movie` into the compact little-endian `VMP4` wire format for zero-friction Rust FFI.
+pub fn serialize_movie(m: view Movie) -> Vec<u8> {
+    let approx: u64 = 24u64
+    for k in 0..m.tracks.len() {
+        approx += 64u64 + m.tracks[k].samples.len() * 40u64
+    }
+    let out = std.bytes.Bytes.with_capacity(approx)
+    out.push_u32_le(VK_MP4_MOVIE_MAGIC)
+    out.push_u64_le(std.f64.to_bits(m.duration))
+    out.push_byte(if m.pieces { 1u8 } else { 0u8 })
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(m.tracks.len().to_u32())
+    for k in 0..m.tracks.len() {
+        let tr = m.tracks.get_view(k)
+        let .Some(t) = tr else { continue }
+        out.push_u32_le(t.id)
+        out.push_byte(if t.video { 1u8 } else { 0u8 })
+        out.push_byte(t.turn)
+        out.push_u16_le(t.channels)
+        out.push_u32_le(t.rate)
+        out.push_u32_le(t.size_w)
+        out.push_u32_le(t.size_h)
+        out.push_u64_le(std.f64.to_bits(t.scale))
+        out.push_u64_le(std.f64.to_bits(t.shift))
+        out.push_u32_le(t.default_dur)
+        out.push_u32_le(t.default_size)
+        out.push_u32_le(t.default_flags)
+        let (tag, avc_len, extra) = codec_wire_parts(t.codec)
+        out.push_byte(tag)
+        out.push_byte(avc_len)
+        out.push_u16_le(0u16)
+        out.push_u32_le(extra.len().to_u32())
+        out.push_bytes(extra)
+        out.push_u32_le(t.samples.len().to_u32())
+        for si in 0..t.samples.len() {
+            push_sample_wire(mut out, t.samples[si])
+        }
+    }
+    out.into_vec()
+}
+
+/// Deserializes a `Movie` from `serialize_movie` / `vk_mp4_parse_moov` bytes.
+priv fn deserialize_movie(wire: [u8]) -> Option<Movie> {
+    let r = std.bytes.Reader.new(wire)
+    let .Some(magic) = r.u32_le() else { return .None }
+    if magic != VK_MP4_MOVIE_MAGIC { return .None }
+    let .Some(dur_bits) = r.u64_le() else { return .None }
+    let .Some(pieces_b) = r.u8() else { return .None }
+    let .Some(_) = r.skip(3u64) else { return .None }
+    let .Some(track_count) = r.u32_le() else { return .None }
+    let tracks: Vec<Track> = Vec.with_capacity(std.num.min(track_count.to_u64(), 64u64))
+    for _ in 0..track_count.to_u64() {
+        let .Some(id) = r.u32_le() else { return .None }
+        let .Some(video_b) = r.u8() else { return .None }
+        let .Some(turn) = r.u8() else { return .None }
+        let .Some(channels) = r.u16_le() else { return .None }
+        let .Some(rate) = r.u32_le() else { return .None }
+        let .Some(size_w) = r.u32_le() else { return .None }
+        let .Some(size_h) = r.u32_le() else { return .None }
+        let .Some(scale_bits) = r.u64_le() else { return .None }
+        let .Some(shift_bits) = r.u64_le() else { return .None }
+        let .Some(default_dur) = r.u32_le() else { return .None }
+        let .Some(default_size) = r.u32_le() else { return .None }
+        let .Some(default_flags) = r.u32_le() else { return .None }
+        let .Some(tag) = r.u8() else { return .None }
+        let .Some(avc_len) = r.u8() else { return .None }
+        let .Some(_) = r.u16_le() else { return .None }
+        let .Some(extra_len) = r.u32_le() else { return .None }
+        let .Some(extra_slice) = r.take(extra_len.to_u64()) else { return .None }
+        let extra_vec: Vec<u8> = Vec.with_capacity(extra_slice.len())
+        extra_vec.push_bytes(extra_slice)
+        let codec: Codec = match tag {
+            1u8 => .Avc { head: move extra_vec, len: avc_len.to_u64() },
+            2u8 => .Vp9,
+            3u8 => .Av1(move extra_vec),
+            4u8 => .Aac(move extra_vec),
+            5u8 => .Opus(move extra_vec),
+            6u8 => .Flac(move extra_vec),
+            7u8 => .Mp3,
+            _ => .Other(std.text.from_utf8_lossy(extra_slice)),
+        }
+        let .Some(sample_count) = r.u32_le() else { return .None }
+        let sc = sample_count.to_u64()
+        if sc > MP4_MOST_SAMPLES || r.remaining() < sc * 40u64 { return .None }
+        let samples: Vec<Sample> = Vec.with_capacity(sc)
+        for _ in 0..sc {
+            let .Some(at) = r.u64_le() else { return .None }
+            let .Some(dts_b) = r.u64_le() else { return .None }
+            let .Some(pts_b) = r.u64_le() else { return .None }
+            let .Some(dur_b) = r.u64_le() else { return .None }
+            let .Some(size) = r.u32_le() else { return .None }
+            let .Some(key_u) = r.u32_le() else { return .None }
+            samples.push(Sample {
+                at,
+                size,
+                dts: std.f64.from_bits(dts_b),
+                pts: std.f64.from_bits(pts_b),
+                dur: std.f64.from_bits(dur_b),
+                key: key_u != 0u32,
+            })
+        }
+        tracks.push(Track {
+            id,
+            video: video_b != 0u8,
+            codec: move codec,
+            scale: std.f64.from_bits(scale_bits),
+            size_w,
+            size_h,
+            rate,
+            channels,
+            turn,
+            shift: std.f64.from_bits(shift_bits),
+            samples: move samples,
+            default_dur,
+            default_size,
+            default_flags,
+        })
+    }
+    if r.remaining() != 0u64 { return .None }
+    .Some(Movie {
+        tracks: move tracks,
+        duration: std.f64.from_bits(dur_bits),
+        pieces: pieces_b != 0u8,
+    })
+}
+
+/// Serializes `moof` fragment pieces into `[group_count: u32_le, 0: u32_le]` + per-group `[id: u32_le, count: u32_le, Mp4AbiSample * count]`.
+pub fn serialize_pieces(pieces: [TrackPiece]) -> Vec<u8> {
+    let total_bytes: u64 = 8u64
+    for i in 0..pieces.len() {
+        total_bytes += 8u64 + pieces[i].samples.len() * 40u64
+    }
+    let out = std.bytes.Bytes.with_capacity(total_bytes)
+    out.push_u32_le(pieces.len().to_u32())
+    out.push_u32_le(0u32)
+    for i in 0..pieces.len() {
+        out.push_u32_le(pieces[i].id)
+        out.push_u32_le(pieces[i].samples.len().to_u32())
+        for si in 0..pieces[i].samples.len() {
+            push_sample_wire(mut out, pieces[i].samples[si])
+        }
+    }
+    out.into_vec()
+}
+
+/// Deserializes `moof` fragment pieces from `serialize_pieces` / `vk_mp4_parse_moof` bytes.
+priv fn deserialize_pieces(wire: [u8]) -> Option<Vec<TrackPiece>> {
+    let r = std.bytes.Reader.new(wire)
+    let .Some(groups) = r.u32_le() else { return .None }
+    let .Some(_) = r.u32_le() else { return .None }
+    let out: Vec<TrackPiece> = Vec.with_capacity(std.num.min(groups.to_u64(), 64u64))
+    for _ in 0..groups.to_u64() {
+        let .Some(id) = r.u32_le() else { return .None }
+        let .Some(count) = r.u32_le() else { return .None }
+        let sc = count.to_u64()
+        if sc > MP4_MOST_SAMPLES || r.remaining() < sc * 40u64 { return .None }
+        let samples: Vec<Sample> = Vec.with_capacity(sc)
+        for _ in 0..sc {
+            let .Some(at) = r.u64_le() else { return .None }
+            let .Some(dts_b) = r.u64_le() else { return .None }
+            let .Some(pts_b) = r.u64_le() else { return .None }
+            let .Some(dur_b) = r.u64_le() else { return .None }
+            let .Some(size) = r.u32_le() else { return .None }
+            let .Some(key_u) = r.u32_le() else { return .None }
+            samples.push(Sample {
+                at,
+                size,
+                dts: std.f64.from_bits(dts_b),
+                pts: std.f64.from_bits(pts_b),
+                dur: std.f64.from_bits(dur_b),
+                key: key_u != 0u32,
+            })
+        }
+        out.push(TrackPiece { id, samples: move samples })
+    }
+    if r.remaining() != 0u64 { return .None }
+    .Some(move out)
+}
+
+/// Parses an MP4 box header (`8` or `16` bytes). Writes 4-byte FourCC to `out_kind[0..4]`,
+/// `out_sizes[0] = header_len`, `out_sizes[1] = total_size`. Returns `1` on valid box, `0` otherwise.
+@export("vk_mp4_head")
+pub fn vk_mp4_head(data: [u8], mut out_kind: [u8], mut out_sizes: [u64]) -> i32 {
+    if out_kind.len() < 4u64 || out_sizes.len() < 2u64 { return 0i32 }
+    let .Some((kind, head_len, size)) = mp4_head(data) else { return 0i32 }
+    for i in 0u64..4u64 { out_kind[i] = kind[i] }
+    out_sizes[0] = head_len
+    out_sizes[1] = size
+    1i32
+}
+
+/// Parses a `sidx` box payload and writes total duration in seconds to `out_duration[0]`.
+/// Returns `1` on success, `0` on invalid `sidx`.
+@export("vk_mp4_sidx")
+pub fn vk_mp4_sidx(sidx_body: [u8], mut out_duration: [f64]) -> i32 {
+    if out_duration.len() < 1u64 { return 0i32 }
+    let .Some(dur) = mp4_index(sidx_body) else { return 0i32 }
+    out_duration[0] = dur
+    1i32
+}
+
+/// Parses an H.264 `avcC` box payload into Annex-B SPS/PPS bytes in `out` and writes NAL length
+/// prefix size (`1..=4`) into `out_nal_len[0]`. Returns `head.len()` (`>= 0`) on success,
+/// `-1` on invalid `avcC`, or `-(head.len()) - 2` (`<= -2`) if `out` is too small.
+@export("vk_mp4_avc")
+pub fn vk_mp4_avc(avcc: [u8], mut out: [u8], mut out_nal_len: [u32]) -> i64 {
+    if out_nal_len.len() < 1u64 { return -1i64 }
+    let .Some(codec) = mp4_avc(avcc) else { return -1i64 }
+    let .Avc { head, len } = move codec else { return -1i64 }
+    out_nal_len[0] = len.to_u32()
+    let n = head.len()
+    if out.len() < n { return -(n.to_i64()) - 2i64 }
+    for i in 0..n { out[i] = head[i] }
+    n.to_i64()
+}
+
+/// Parses a `moov` box payload and writes the `VMP4` wire buffer into `out`.
+/// Returns bytes written (`> 0`) on success, `-(required_bytes)` (`< 0`) if `out` is too small, or `0` on invalid `moov`.
+@export("vk_mp4_parse_moov")
+pub fn vk_mp4_parse_moov(moov_body: [u8], mut out: [u8]) -> i64 {
+    let .Some(m) = mp4_movie(moov_body) else { return 0i64 }
+    let wire = serialize_movie(m)
+    let n = wire.len()
+    if out.len() < n { return -(n.to_i64()) }
+    for i in 0..n { out[i] = wire[i] }
+    n.to_i64()
+}
+
+/// Parses a `moof` box payload starting at file offset `from`, updating `tracks[k].next_ticks`
+/// in place ONLY when the serialized fragment output fits in `out`.
+/// Returns bytes written (`>= 8`) on success, or `-(required_bytes)` (`< 0`) if `out` is too small.
+@export("vk_mp4_parse_moof")
+pub fn vk_mp4_parse_moof(moof_body: [u8], from: u64, mut tracks: [Mp4TrackState], mut out: [u8]) -> i64 {
+    let tn = tracks.len()
+    let staged: Vec<Mp4TrackState> = Vec.with_capacity(tn)
+    for k in 0..tn { staged.push(tracks[k]) }
+    let pieces = parse_pieces_with_states(moof_body, from, mut staged.slice_mut(0, tn))
+    let wire = serialize_pieces(pieces.view_of())
+    let n = wire.len()
+    if out.len() < n { return -(n.to_i64()) }
+    for k in 0..tn { tracks[k] = staged[k] }
+    for i in 0..n { out[i] = wire[i] }
+    n.to_i64()
+}

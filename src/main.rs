@@ -1,12 +1,10 @@
 mod broker;
 mod canvas;
 mod child;
-mod crypt;
 mod jsc;
 mod link;
 mod media;
-mod mp4;
-mod module;
+mod node;
 mod page;
 mod sandbox;
 mod screen;
@@ -23,14 +21,15 @@ use wire::{ToBrowser, View};
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const HELP: &str = "vein: a small, fast browser engine
+const HELP: &str = "vein: a small, fast browser and Node.js engine
 
   vein [URL]               open a browser window
   vein shot URL [FILE]     draw the page to a PNG (page.png)
   vein html URL            print the page after its scripts have run
   vein eval URL CODE       run JavaScript in the page and print the result
 
-  vein run FILE [ARGS]     run a Node program, with Bun or else Node, whichever is installed
+  vein run FILE [ARGS]     run a Node.js program (-e CODE, -p EXPR)
+  vein test [FILES]        run Node.js test suites (node:test)
 
   --size 1200x800  --scale 1  --full (whole page)  --dark
   --no-js  --quiet (hide console.log)  --time (print timings)
@@ -42,15 +41,20 @@ unsafe extern "C" {
     fn _exit(code: i32) -> !;
 }
 
+fn finish(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    unsafe { _exit(code) }
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("vein: {e}");
-        std::process::exit(1);
+        finish(1);
     }
     // Everything is on disk by now, so let the system take the memory back at once
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
-    unsafe { _exit(0) }
+    finish(0);
 }
 
 fn address(s: &str) -> Result<Url, String> {
@@ -61,21 +65,6 @@ fn address(s: &str) -> Result<Url, String> {
         return Url::from_file_path(p).map_err(|_| format!("{s} is not a file"));
     }
     Url::parse(&format!("https://{s}")).map_err(|e| format!("{s}: {e}"))
-}
-
-/// Hands a Node program to a runtime that is made for it. Only returns when there is none.
-fn node(args: Vec<String>) -> String {
-    use std::os::unix::process::CommandExt;
-    if args.is_empty() {
-        return "run needs a file".into();
-    }
-    for name in ["bun", "node"] {
-        let e = std::process::Command::new(name).args(&args).exec();
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return format!("{name}: {e}");
-        }
-    }
-    "running Node programs needs Bun (https://bun.com) or Node".into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,8 +138,9 @@ fn run() -> Result<(), String> {
     if args.first().is_some_and(|a| a == "--page") {
         return child::run(job(&args[1..])?.ok_or("no page")?);
     }
-    if args.first().is_some_and(|a| a == "run") {
-        return Err(node(args[1..].to_vec()));
+    if let Some(cmd @ ("run" | "test")) = args.first().map(String::as_str) {
+        let code = node::run(cmd == "test", &args[1..])?;
+        finish(code);
     }
     let Some(job) = job(&args)? else { println!("{HELP}"); return Ok(()) };
     let url = job.url.as_deref().map(address).transpose()?;

@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>CSS Selectors Level 4, attribute matchers, custom property fallbacks, and !important</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #css-root .fallback-test {
+    width: var(--nonexistent-token, 144px);
+    height: var(--nested-token, var(--inner-fallback, 36px));
+  }
+  #css-root .important-rule {
+    color: rgb(10, 200, 10) !important;
+  }
+  #css-root #higher-id-but-normal {
+    color: rgb(200, 10, 10);
+  }
+</style>
+<div id="css-root">
+  <ul id="nth-list">
+    <li data-url="https://vein.dev/a.png">1</li>
+    <li data-url="https://vein.dev/b.jpg">2</li>
+    <li data-url="http://insecure.example/c.png">3</li>
+    <li data-url="https://vein.dev/d.svg">4</li>
+    <li data-url="https://vein.dev/e.png">5</li>
+  </ul>
+  <div id="has-cards">
+    <article class="card"><span class="badge">NEW</span></article>
+    <article class="card"><p>plain</p></article>
+  </div>
+  <div id="fb" class="fallback-test"></div>
+  <div id="higher-id-but-normal" class="important-rule"></div>
+</div>
+<script>
+"use strict";
+
+test(() => {
+  const odd = [...document.querySelectorAll("#nth-list > li:nth-child(odd)")].map((e) => e.textContent);
+  const even = [...document.querySelectorAll("#nth-list > li:nth-child(even)")].map((e) => e.textContent);
+  const formula = [...document.querySelectorAll("#nth-list > li:nth-child(2n+3)")].map((e) => e.textContent);
+  assert_array_equals(odd, ["1", "3", "5"]);
+  assert_array_equals(even, ["2", "4"]);
+  assert_array_equals(formula, ["3", "5"]);
+}, "CSS :nth-child(odd), :nth-child(even), and :nth-child(An+B) selectors");
+
+test(() => {
+  const httpsCount = document.querySelectorAll('#nth-list > li[data-url^="https://"]').length;
+  const pngCount = document.querySelectorAll('#nth-list > li[data-url$=".png"]').length;
+  const veinCount = document.querySelectorAll('#nth-list > li[data-url*="vein.dev"]').length;
+  assert_equals(httpsCount, 4);
+  assert_equals(pngCount, 3);
+  assert_equals(veinCount, 4);
+}, "CSS attribute substring selectors ([attr^=...], [attr$=...], [attr*=...])");
+
+test(() => {
+  const nonPng = document.querySelectorAll('#nth-list > li:not([data-url$=".png"])');
+  assert_equals(nonPng.length, 2);
+}, "CSS :not() negation pseudo-class");
+
+test(() => {
+  const badged = document.querySelectorAll("#has-cards > article.card:has(> span.badge)");
+  assert_equals(badged.length, 1);
+  assert_equals(badged[0].firstElementChild.textContent, "NEW");
+}, "CSS Selectors Level 4 relational :has(> selector) pseudo-class");
+
+test(() => {
+  const fb = document.getElementById("fb");
+  const rect = fb.getBoundingClientRect();
+  assert_approx_equals(rect.width, 144, 0.5);
+  assert_approx_equals(rect.height, 36, 0.5);
+}, "CSS custom property var(--missing, fallback) and nested var() fallback layout");
+
+test(() => {
+  const el = document.getElementById("higher-id-but-normal");
+  assert_equals(getComputedStyle(el).color, "rgb(10, 200, 10)", "!important class declaration beats normal ID declaration");
+}, "CSS !important priority overrides higher-specificity non-important rule");
+
+test(() => {
+  const el = document.createElement("div");
+  el.style.width = "100px";
+  el.style.width = "not-a-valid-length(";
+  assert_equals(el.style.width, "100px", "Invalid CSS value assignment is ignored and preserves prior declaration");
+}, "CSSOM invalid property declaration rejection preserves existing valid value");
+
+test(() => {
+  const el = document.createElement("div");
+  el.style.setProperty("--custom-space", "18px");
+  assert_equals(el.style.getPropertyValue("--custom-space").trim(), "18px");
+  el.style.removeProperty("--custom-space");
+  assert_equals(el.style.getPropertyValue("--custom-space"), "");
+}, "CSSStyleDeclaration setProperty, getPropertyValue, and removeProperty on custom properties");
+</script>

@@ -1,0 +1,480 @@
+//! Pure-Blood SQLite 3 C-ABI bridge over `pkg/bsqlite` (`provide { std.sys.Host }`)
+//! powering Vein's `node:sqlite` (`DatabaseSync`, `StatementSync`).
+namespace veinkit
+
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+
+pub const SQLITE_OPEN_READONLY: u32 = 1
+pub const SQLITE_OPEN_READWRITE: u32 = 2
+pub const SQLITE_OPEN_CREATE: u32 = 4
+pub const SQLITE_OPEN_MEMORY: u32 = 0x80
+
+pub const SQLITE_INTEGER: u32 = 1
+pub const SQLITE_FLOAT: u32 = 2
+pub const SQLITE_TEXT: u32 = 3
+pub const SQLITE_BLOB: u32 = 4
+pub const SQLITE_NULL: u32 = 5
+
+priv const OPEN_FLAG_REAL_CLOCK: u32 = 0x1000_0000u32
+
+@inline
+priv fn norm_rc(rc: i32) -> i32 {
+    if rc == bsqlite.ABI_OK {
+        0
+    } else if rc == bsqlite.ABI_ROW || rc == bsqlite.ABI_DONE {
+        rc
+    } else if rc == 0 {
+        -999
+    } else {
+        rc
+    }
+}
+
+/// Opens a `:memory:` or file-backed SQLite 3 database with live UTC wall clock enabled.
+/// `flags == 0` defaults to `SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE` (`6`).
+/// Returns `0` (`SQLITE_OK`) on success with `db_out != 0`, or `< 0` error code with error text in `err_out`.
+pub fn sqlite_open_in(
+    path: [u8],
+    flags: u32,
+    mut db_out: u64,
+    mut err_out: [u8],
+    mut err_len: u64,
+) -> i32 needs { std.sys.Fs } {
+    let base_flags = if flags == 0u32 { SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE } else { flags }
+    let full_flags = base_flags | OPEN_FLAG_REAL_CLOCK
+    norm_rc(bsqlite.c_bs_open_v2(path, full_flags, mut db_out, mut err_out, mut err_len))
+}
+
+@export("vk_sqlite_open")
+pub fn vk_sqlite_open(path: [u8], flags: u32, mut db_out: u64, mut err_out: [u8], mut err_len: u64) -> i32 {
+    if std.os.target() is .Wasm {
+        provide { std.sys.MemFs } {
+            sqlite_open_in(path, flags, mut db_out, mut err_out, mut err_len)
+        }
+    } else {
+        provide { std.sys.Host } {
+            sqlite_open_in(path, flags, mut db_out, mut err_out, mut err_len)
+        }
+    }
+}
+
+/// Closes a database connection (`0` on success, `ABI_BUSY` `-5` if unfinalized statements remain).
+pub fn sqlite_close_in(db: u64) -> i32 needs { std.sys.Fs } {
+    norm_rc(bsqlite.c_bs_close(db))
+}
+
+@export("vk_sqlite_close")
+pub fn vk_sqlite_close(db: u64) -> i32 {
+    if std.os.target() is .Wasm {
+        provide { std.sys.MemFs } { sqlite_close_in(db) }
+    } else {
+        provide { std.sys.Host } { sqlite_close_in(db) }
+    }
+}
+
+/// Executes a one-or-more-statement SQL script, updating the database's live UTC wall clock.
+pub fn sqlite_exec_in(db: u64, sql: [u8]) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    norm_rc(bsqlite.c_bs_exec(db, sql))
+}
+
+@export("vk_sqlite_exec")
+pub fn vk_sqlite_exec(db: u64, sql: [u8]) -> i32 {
+    if std.os.target() is .Wasm {
+        provide { std.sys.MemFs, std.sys.Clock.Live } { sqlite_exec_in(db, sql) }
+    } else {
+        provide { std.sys.Host } { sqlite_exec_in(db, sql) }
+    }
+}
+
+/// Compiles a single SQL statement into `stmt_out`. Returns `0` (`SQLITE_OK`) or `< 0`.
+pub fn sqlite_prepare_in(db: u64, sql: [u8], mut stmt_out: u64) -> i32 needs { std.sys.Fs } {
+    norm_rc(bsqlite.c_bs_prepare(db, sql, mut stmt_out))
+}
+
+@export("vk_sqlite_prepare")
+pub fn vk_sqlite_prepare(db: u64, sql: [u8], mut stmt_out: u64) -> i32 {
+    if std.os.target() is .Wasm {
+        provide { std.sys.MemFs } { sqlite_prepare_in(db, sql, mut stmt_out) }
+    } else {
+        provide { std.sys.Host } { sqlite_prepare_in(db, sql, mut stmt_out) }
+    }
+}
+
+/// Steps a prepared statement once. Returns `100` (`SQLITE_ROW`), `101` (`SQLITE_DONE`), or `< 0`.
+pub fn sqlite_step_in(stmt: u64) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    norm_rc(bsqlite.c_bs_step(stmt))
+}
+
+@export("vk_sqlite_step")
+pub fn vk_sqlite_step(stmt: u64) -> i32 {
+    if std.os.target() is .Wasm {
+        provide { std.sys.MemFs, std.sys.Clock.Live } { sqlite_step_in(stmt) }
+    } else {
+        provide { std.sys.Host } { sqlite_step_in(stmt) }
+    }
+}
+
+/// Resets a prepared statement to its ready state while retaining bound parameter values.
+pub fn sqlite_reset_in(stmt: u64) -> i32 needs { std.sys.Fs } {
+    norm_rc(bsqlite.c_bs_reset(stmt))
+}
+
+@export("vk_sqlite_reset")
+pub fn vk_sqlite_reset(stmt: u64) -> i32 {
+    if std.os.target() is .Wasm {
+        provide { std.sys.MemFs } { sqlite_reset_in(stmt) }
+    } else {
+        provide { std.sys.Host } { sqlite_reset_in(stmt) }
+    }
+}
+
+/// Finalizes and destroys a prepared statement handle.
+pub fn sqlite_finalize_in(stmt: u64) -> i32 needs { std.sys.Fs } {
+    norm_rc(bsqlite.c_bs_finalize(stmt))
+}
+
+@export("vk_sqlite_finalize")
+pub fn vk_sqlite_finalize(stmt: u64) -> i32 {
+    if std.os.target() is .Wasm {
+        provide { std.sys.MemFs } { sqlite_finalize_in(stmt) }
+    } else {
+        provide { std.sys.Host } { sqlite_finalize_in(stmt) }
+    }
+}
+
+/// Clears all parameter bindings on `stmt` back to `NULL`.
+pub fn sqlite_clear_bindings(stmt: u64) -> i32 {
+    norm_rc(bsqlite.c_bs_clear_bindings(stmt))
+}
+
+@export("vk_sqlite_clear_bindings")
+pub fn vk_sqlite_clear_bindings(stmt: u64) -> i32 {
+    sqlite_clear_bindings(stmt)
+}
+
+/// Returns the 1-based parameter slot count (`>= 0`), or `< 0` on invalid handle.
+pub fn sqlite_param_count(stmt: u64) -> i32 {
+    let count: u32 = 0
+    let rc = bsqlite.c_bs_bind_parameter_count(stmt, mut count)
+    if rc != bsqlite.ABI_OK {
+        return norm_rc(rc)
+    }
+    count.to_i32()
+}
+
+@export("vk_sqlite_param_count")
+pub fn vk_sqlite_param_count(stmt: u64) -> i32 {
+    sqlite_param_count(stmt)
+}
+
+/// Resolves a named parameter to its 1-based slot index (`1..=N`), `0` if absent, or `< 0` on error.
+/// Supports both prefixed names (`:foo`, `$foo`, `@foo`, `?1`) AND bare names (`foo` -> probes
+/// `:foo`, `$foo`, `@foo` and returns `ABI_AMBIGUOUS` `-1003` if bare name matches distinct slots).
+pub fn sqlite_param_index(stmt: u64, name: [u8]) -> i32 {
+    if name.len() == 0 {
+        return 0
+    }
+    let idx: u32 = 0
+    let b0 = name[0]
+    if b0 == ':' || b0 == '$' || b0 == '@' || b0 == '?' {
+        let rc = bsqlite.c_bs_bind_parameter_index(stmt, name, mut idx)
+        if rc != bsqlite.ABI_OK {
+            return norm_rc(rc)
+        }
+        return idx.to_i32()
+    }
+
+    let prefixes: [u8; 3] = [':', '$', '@']
+    let buf = std.bytes.Bytes.with_capacity(name.len() + 1)
+    let matched: u32 = 0
+    for pi in 0u64..3u64 {
+        buf.clear()
+        buf.push_byte(prefixes[pi])
+        buf.push_bytes(name)
+        let cur: u32 = 0
+        let rc = bsqlite.c_bs_bind_parameter_index(stmt, buf.view_of(), mut cur)
+        if rc != bsqlite.ABI_OK {
+            return norm_rc(rc)
+        }
+        if cur != 0u32 {
+            if matched != 0u32 && matched != cur {
+                return bsqlite.ABI_AMBIGUOUS
+            }
+            matched = cur
+        }
+    }
+    matched.to_i32()
+}
+
+@export("vk_sqlite_param_index")
+pub fn vk_sqlite_param_index(stmt: u64, name: [u8]) -> i32 {
+    sqlite_param_index(stmt, name)
+}
+
+/// Writes the canonical parameter name (e.g. `:name`) for 1-based `index` into `out` and sets `needed`.
+pub fn sqlite_param_name(stmt: u64, index: u32, mut out: [u8], mut needed: u64) -> i32 {
+    norm_rc(bsqlite.c_bs_bind_parameter_name(stmt, index, mut out, mut needed))
+}
+
+@export("vk_sqlite_param_name")
+pub fn vk_sqlite_param_name(stmt: u64, index: u32, mut out: [u8], mut needed: u64) -> i32 {
+    sqlite_param_name(stmt, index, mut out, mut needed)
+}
+
+pub fn sqlite_bind_null(stmt: u64, index: u32) -> i32 {
+    norm_rc(bsqlite.c_bs_bind_null(stmt, index))
+}
+
+@export("vk_sqlite_bind_null")
+pub fn vk_sqlite_bind_null(stmt: u64, index: u32) -> i32 {
+    sqlite_bind_null(stmt, index)
+}
+
+pub fn sqlite_bind_int(stmt: u64, index: u32, val: i64) -> i32 {
+    norm_rc(bsqlite.c_bs_bind_int64(stmt, index, val))
+}
+
+@export("vk_sqlite_bind_int")
+pub fn vk_sqlite_bind_int(stmt: u64, index: u32, val: i64) -> i32 {
+    sqlite_bind_int(stmt, index, val)
+}
+
+pub fn sqlite_bind_double(stmt: u64, index: u32, val: f64) -> i32 {
+    norm_rc(bsqlite.c_bs_bind_double(stmt, index, val))
+}
+
+@export("vk_sqlite_bind_double")
+pub fn vk_sqlite_bind_double(stmt: u64, index: u32, val: f64) -> i32 {
+    sqlite_bind_double(stmt, index, val)
+}
+
+pub fn sqlite_bind_text(stmt: u64, index: u32, val: [u8]) -> i32 {
+    norm_rc(bsqlite.c_bs_bind_text(stmt, index, val))
+}
+
+@export("vk_sqlite_bind_text")
+pub fn vk_sqlite_bind_text(stmt: u64, index: u32, val: [u8]) -> i32 {
+    sqlite_bind_text(stmt, index, val)
+}
+
+pub fn sqlite_bind_blob(stmt: u64, index: u32, val: [u8]) -> i32 {
+    norm_rc(bsqlite.c_bs_bind_blob(stmt, index, val))
+}
+
+@export("vk_sqlite_bind_blob")
+pub fn vk_sqlite_bind_blob(stmt: u64, index: u32, val: [u8]) -> i32 {
+    sqlite_bind_blob(stmt, index, val)
+}
+
+/// Returns the result column count (`>= 0`) of `stmt`, or `< 0` on error.
+pub fn sqlite_column_count(stmt: u64) -> i32 {
+    let count: u32 = 0
+    let rc = bsqlite.c_bs_column_count(stmt, mut count)
+    if rc != bsqlite.ABI_OK {
+        return norm_rc(rc)
+    }
+    count.to_i32()
+}
+
+@export("vk_sqlite_column_count")
+pub fn vk_sqlite_column_count(stmt: u64) -> i32 {
+    sqlite_column_count(stmt)
+}
+
+/// Returns the SQLite storage class of 0-based `col` on the current row:
+/// `1 = INTEGER`, `2 = FLOAT`, `3 = TEXT`, `4 = BLOB`, `5 = NULL`, or `< 0` on error.
+pub fn sqlite_column_type(stmt: u64, col: u32) -> i32 {
+    let kind: u32 = 0
+    let rc = bsqlite.c_bs_column_type(stmt, col, mut kind)
+    if rc != bsqlite.ABI_OK {
+        return norm_rc(rc)
+    }
+    kind.to_i32()
+}
+
+@export("vk_sqlite_column_type")
+pub fn vk_sqlite_column_type(stmt: u64, col: u32) -> i32 {
+    sqlite_column_type(stmt, col)
+}
+
+/// Writes the UTF-8 name of 0-based result column `col` into `out` and sets `needed` to full byte length.
+pub fn sqlite_column_name(stmt: u64, col: u32, mut out: [u8], mut needed: u64) -> i32 {
+    norm_rc(bsqlite.c_bs_column_name(stmt, col, mut out, mut needed))
+}
+
+@export("vk_sqlite_column_name")
+pub fn vk_sqlite_column_name(stmt: u64, col: u32, mut out: [u8], mut needed: u64) -> i32 {
+    sqlite_column_name(stmt, col, mut out, mut needed)
+}
+
+/// Reads 0-based `col` as `i64` (0 if out of range / NULL).
+pub fn sqlite_column_int(stmt: u64, col: u32) -> i64 {
+    let v: i64 = 0
+    let _ = bsqlite.c_bs_column_int64(stmt, col, mut v)
+    v
+}
+
+@export("vk_sqlite_column_int")
+pub fn vk_sqlite_column_int(stmt: u64, col: u32) -> i64 {
+    sqlite_column_int(stmt, col)
+}
+
+/// Reads 0-based `col` as `f64` (0.0 if out of range / NULL).
+pub fn sqlite_column_double(stmt: u64, col: u32) -> f64 {
+    let v: f64 = 0.0
+    let _ = bsqlite.c_bs_column_double(stmt, col, mut v)
+    v
+}
+
+@export("vk_sqlite_column_double")
+pub fn vk_sqlite_column_double(stmt: u64, col: u32) -> f64 {
+    sqlite_column_double(stmt, col)
+}
+
+/// Writes UTF-8 text of 0-based `col` into `out` and sets `needed` to full byte length.
+pub fn sqlite_column_text(stmt: u64, col: u32, mut out: [u8], mut needed: u64) -> i32 {
+    norm_rc(bsqlite.c_bs_column_text(stmt, col, mut out, mut needed))
+}
+
+@export("vk_sqlite_column_text")
+pub fn vk_sqlite_column_text(stmt: u64, col: u32, mut out: [u8], mut needed: u64) -> i32 {
+    sqlite_column_text(stmt, col, mut out, mut needed)
+}
+
+/// Writes raw BLOB bytes of 0-based `col` into `out` and sets `needed` to full byte length.
+pub fn sqlite_column_blob(stmt: u64, col: u32, mut out: [u8], mut needed: u64) -> i32 {
+    norm_rc(bsqlite.c_bs_column_blob(stmt, col, mut out, mut needed))
+}
+
+@export("vk_sqlite_column_blob")
+pub fn vk_sqlite_column_blob(stmt: u64, col: u32, mut out: [u8], mut needed: u64) -> i32 {
+    sqlite_column_blob(stmt, col, mut out, mut needed)
+}
+
+/// Returns rows modified by the most recent DML statement on `db`.
+pub fn sqlite_changes(db: u64) -> i64 {
+    let n: i64 = 0
+    let _ = bsqlite.c_bs_changes(db, mut n)
+    n
+}
+
+@export("vk_sqlite_changes")
+pub fn vk_sqlite_changes(db: u64) -> i64 {
+    sqlite_changes(db)
+}
+
+/// Returns cumulative rows modified since `db` was opened.
+pub fn sqlite_total_changes(db: u64) -> i64 {
+    let n: i64 = 0
+    let _ = bsqlite.c_bs_total_changes(db, mut n)
+    n
+}
+
+@export("vk_sqlite_total_changes")
+pub fn vk_sqlite_total_changes(db: u64) -> i64 {
+    sqlite_total_changes(db)
+}
+
+/// Returns the rowid of the most recent successful `INSERT` into a rowid table on `db`.
+pub fn sqlite_last_insert_rowid(db: u64) -> i64 {
+    let rowid: i64 = 0
+    let _ = bsqlite.c_bs_last_insert_rowid(db, mut rowid)
+    rowid
+}
+
+@export("vk_sqlite_last_insert_rowid")
+pub fn vk_sqlite_last_insert_rowid(db: u64) -> i64 {
+    sqlite_last_insert_rowid(db)
+}
+
+/// Returns `1` when `db` is in autocommit mode, `0` inside an explicit transaction, or `< 0` on error.
+pub fn sqlite_autocommit(db: u64) -> i32 {
+    let ac: u32 = 0
+    let rc = bsqlite.c_bs_get_autocommit(db, mut ac)
+    if rc != bsqlite.ABI_OK {
+        return norm_rc(rc)
+    }
+    ac.to_i32()
+}
+
+@export("vk_sqlite_autocommit")
+pub fn vk_sqlite_autocommit(db: u64) -> i32 {
+    sqlite_autocommit(db)
+}
+
+/// Writes the original SQL text of `stmt` into `out` (`StatementSync.prototype.sourceSQL`).
+pub fn sqlite_stmt_sql(stmt: u64, mut out: [u8], mut needed: u64) -> i32 {
+    norm_rc(bsqlite.c_bs_stmt_sql(stmt, mut out, mut needed))
+}
+
+@export("vk_sqlite_stmt_sql")
+pub fn vk_sqlite_stmt_sql(stmt: u64, mut out: [u8], mut needed: u64) -> i32 {
+    sqlite_stmt_sql(stmt, mut out, mut needed)
+}
+
+/// Writes the last error string for either a `db` handle or a `stmt` handle into `out` and sets `needed`.
+pub fn sqlite_errmsg(handle: u64, mut out: [u8], mut needed: u64) -> i32 {
+    norm_rc(bsqlite.c_bs_errmsg(handle, mut out, mut needed))
+}
+
+@export("vk_sqlite_errmsg")
+pub fn vk_sqlite_errmsg(handle: u64, mut out: [u8], mut needed: u64) -> i32 {
+    sqlite_errmsg(handle, mut out, mut needed)
+}
+
+/// Toggles real UTC wall clock (`enabled != 0`) on `db`.
+pub fn sqlite_set_real_clock(db: u64, enabled: u32) -> i32 {
+    norm_rc(bsqlite.c_bs_set_real_clock(db, enabled))
+}
+
+@export("vk_sqlite_set_real_clock")
+pub fn vk_sqlite_set_real_clock(db: u64, enabled: u32) -> i32 {
+    sqlite_set_real_clock(db, enabled)
+}
+
+/// Pins `db` to an explicit UTC wall clock (`wall_ns` nanoseconds since Unix epoch) and timezone offset.
+pub fn sqlite_set_clock_ns(db: u64, wall_ns: i64, zone_offset_s: i32) -> i32 {
+    norm_rc(bsqlite.c_bs_set_clock_ns(db, wall_ns, zone_offset_s))
+}
+
+@export("vk_sqlite_set_clock_ns")
+pub fn vk_sqlite_set_clock_ns(db: u64, wall_ns: i64, zone_offset_s: i32) -> i32 {
+    sqlite_set_clock_ns(db, wall_ns, zone_offset_s)
+}
+
+// ---- Benchmark ----
+
+pub fn bench_sqlite_memory_prepared(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db: u64 = 0
+        let err_buf: [u8; 64] = [0u8; 64]
+        let err_len: u64 = 0
+        if sqlite_open_in(b":memory:", 0, mut db, mut err_buf, mut err_len) != 0 {
+            return 0
+        }
+        let _ = sqlite_exec_in(db, b"CREATE TABLE kv (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO kv VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');")
+        let stmt: u64 = 0
+        if sqlite_prepare_in(db, b"SELECT val FROM kv WHERE id = ?", mut stmt) != 0 {
+            let _ = sqlite_close_in(db)
+            return 0
+        }
+        let text_buf: [u8; 32] = [0u8; 32]
+        let needed: u64 = 0
+        let acc: u64 = 0
+        let key: i64 = 1
+        while b.step() {
+            let _ = sqlite_reset_in(stmt)
+            let _ = sqlite_bind_int(stmt, 1, key)
+            if sqlite_step_in(stmt) == SQLITE_ROW {
+                let _ = sqlite_column_text(stmt, 0, mut text_buf, mut needed)
+                acc = acc.wrapping_add(needed + text_buf[0].to_u64())
+            }
+            key = if key == 3 { 1 } else { key + 1 }
+        }
+        let _ = sqlite_finalize_in(stmt)
+        let _ = sqlite_close_in(db)
+        acc
+    }
+}

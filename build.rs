@@ -4,6 +4,8 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=blood");
     println!("cargo:rerun-if-env-changed=BLOOD");
+    println!("cargo:rerun-if-env-changed=BLOOD_CPU");
+    println!("cargo:rerun-if-env-changed=VEIN_PORTABLE");
     println!("cargo:rerun-if-env-changed=PATH");
     let (host, target) = (env::var("HOST").unwrap(), env::var("TARGET").unwrap());
     if host != target {
@@ -15,8 +17,9 @@ fn main() {
     let blood = env::var("BLOOD").unwrap_or_else(|_| if home.exists() { home.display().to_string() } else { "blood".into() });
     let mut c = Command::new(&blood);
     c.args(["build", ".", "--opt", "3", "--emit", "staticlib", "-o"]).arg(out.join("libveinkit.a")).current_dir("blood");
-    // Blood takes AVX2 for granted on Intel and AMD, and Rust does not
-    if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64" { c.env("BLOOD_CPU", "generic"); }
+    if env::var_os("BLOOD_CPU").is_none() {
+        c.env("BLOOD_CPU", if env::var_os("VEIN_PORTABLE").is_some() { "generic" } else { "native" });
+    }
     match c.output() {
         Ok(o) if o.status.success() => {}
         Ok(o) => panic!("Blood could not build blood/:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),

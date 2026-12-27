@@ -1,0 +1,232 @@
+namespace veinkit
+
+test "vk_sqlite :memory: full lifecycle, 5 types, positional and bare/prefixed named params" {
+    let db: u64 = 0
+    let err_buf: [u8; 256] = [0u8; 256]
+    let err_len: u64 = 0
+
+    assert vk_sqlite_open(b":memory:", 0, mut db, mut err_buf, mut err_len) == 0
+    assert db != 0
+    assert vk_sqlite_autocommit(db) == 1
+
+    assert vk_sqlite_exec(
+        db,
+        b"CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL, weight REAL, raw BLOB, note TEXT);",
+    ) == 0
+
+    let ins: u64 = 0
+    assert vk_sqlite_prepare(
+        db,
+        b"INSERT INTO items (id, label, weight, raw, note) VALUES (:id, $label, @weight, :raw, ?)",
+        mut ins,
+    ) == 0
+    assert ins != 0
+    assert vk_sqlite_param_count(ins) == 5
+
+    // Verify both prefixed and bare named parameter lookup (node:sqlite allowBareNamedParameters)
+    assert vk_sqlite_param_index(ins, b":id") == 1
+    assert vk_sqlite_param_index(ins, b"id") == 1
+    assert vk_sqlite_param_index(ins, b"$label") == 2
+    assert vk_sqlite_param_index(ins, b"label") == 2
+    assert vk_sqlite_param_index(ins, b"@weight") == 3
+    assert vk_sqlite_param_index(ins, b"weight") == 3
+    assert vk_sqlite_param_index(ins, b"raw") == 4
+    assert vk_sqlite_param_index(ins, b"missing") == 0
+
+    let pname: [u8; 32] = [0u8; 32]
+    let pneed: u64 = 0
+    assert vk_sqlite_param_name(ins, 2, mut pname, mut pneed) == 0
+    assert pneed == 6
+    assert pname[0..6] == b"$label"
+
+    // Row 1: large 64-bit integer, UTF-8 unicode text, float, binary blob with interior NULs, NULL
+    let big_id: i64 = 9_007_199_254_740_993
+    let blob_val: [u8; 5] = [0x00u8, 0xDEu8, 0xADu8, 0x00u8, 0xFFu8]
+    assert vk_sqlite_bind_int(ins, 1, big_id) == 0
+    assert vk_sqlite_bind_text(ins, 2, "café 🚀") == 0
+    assert vk_sqlite_bind_double(ins, 3, 3.1415926535) == 0
+    assert vk_sqlite_bind_blob(ins, 4, blob_val) == 0
+    assert vk_sqlite_bind_null(ins, 5) == 0
+
+    assert vk_sqlite_step(ins) == SQLITE_DONE
+    assert vk_sqlite_changes(db) == 1
+    assert vk_sqlite_last_insert_rowid(db) == big_id
+
+    // Reset + clear bindings + insert Row 2
+    assert vk_sqlite_reset(ins) == 0
+    assert vk_sqlite_clear_bindings(ins) == 0
+    assert vk_sqlite_bind_int(ins, 1, 42) == 0
+    assert vk_sqlite_bind_text(ins, 2, b"second") == 0
+    assert vk_sqlite_bind_null(ins, 3) == 0
+    assert vk_sqlite_bind_blob(ins, 4, b"") == 0
+    assert vk_sqlite_bind_text(ins, 5, b"present") == 0
+    assert vk_sqlite_step(ins) == SQLITE_DONE
+    assert vk_sqlite_total_changes(db) == 2
+    assert vk_sqlite_finalize(ins) == 0
+
+    // Query back and verify column metadata and all 5 column types
+    let sel: u64 = 0
+    assert vk_sqlite_prepare(
+        db,
+        b"SELECT id, label, weight, raw, note FROM items ORDER BY id ASC",
+        mut sel,
+    ) == 0
+    assert vk_sqlite_column_count(sel) == 5
+
+    let cname: [u8; 32] = [0u8; 32]
+    let cneed: u64 = 0
+    assert vk_sqlite_column_name(sel, 1, mut cname, mut cneed) == 0
+    assert cname[0..cneed] == b"label"
+
+    // First ordered row: id = 42
+    assert vk_sqlite_step(sel) == SQLITE_ROW
+    assert vk_sqlite_column_type(sel, 0) == 1
+    assert vk_sqlite_column_int(sel, 0) == 42
+    assert vk_sqlite_column_type(sel, 1) == 3
+    assert vk_sqlite_column_type(sel, 2) == 5
+    assert vk_sqlite_column_type(sel, 3) == 4
+    assert vk_sqlite_column_type(sel, 4) == 3
+
+    // Second ordered row: id = 9_007_199_254_740_993
+    assert vk_sqlite_step(sel) == SQLITE_ROW
+    assert vk_sqlite_column_int(sel, 0) == big_id
+    let deg = vk_sqlite_column_double(sel, 2)
+    assert deg > 3.14159 && deg < 3.14160
+
+    // Two-pass text sizing (empty slice query -> exact allocation)
+    let empty_buf: [u8; 0] = []
+    let tlen: u64 = 0
+    assert vk_sqlite_column_text(sel, 1, mut empty_buf, mut tlen) == 0
+    let want_label: [u8] = "café 🚀"
+    assert tlen == want_label.len()
+    let tbuf: [u8; 32] = [0u8; 32]
+    assert vk_sqlite_column_text(sel, 1, mut tbuf, mut tlen) == 0
+    assert tbuf[0..tlen] == want_label
+
+    let bbuf: [u8; 16] = [0u8; 16]
+    let blen: u64 = 0
+    assert vk_sqlite_column_blob(sel, 3, mut bbuf, mut blen) == 0
+    assert blen == 5
+    assert bbuf[0..5] == blob_val
+    assert vk_sqlite_column_type(sel, 4) == 5
+
+    assert vk_sqlite_step(sel) == SQLITE_DONE
+    assert vk_sqlite_finalize(sel) == 0
+
+    // Ambiguous bare named parameter (:dup and $dup in one statement) returns < 0
+    let amb: u64 = 0
+    assert vk_sqlite_prepare(db, b"SELECT :dup, $dup", mut amb) == 0
+    assert vk_sqlite_param_index(amb, b"dup") < 0
+    assert vk_sqlite_param_index(amb, b":dup") == 1
+    assert vk_sqlite_param_index(amb, b"$dup") == 2
+    assert vk_sqlite_finalize(amb) == 0
+
+    assert vk_sqlite_close(db) == 0
+}
+
+test "vk_sqlite file-backed persistence, transactions, real UTC clock, and error diagnostics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_crypto_io_sqlite_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db_path = tmp.join("app.sqlite")?
+        let path_bytes: [u8] = db_path
+
+        let err_buf: [u8; 256] = [0u8; 256]
+        let err_len: u64 = 0
+        let db: u64 = 0
+
+        // Read-only open on missing file must fail and populate err_buf
+        assert vk_sqlite_open(path_bytes, SQLITE_OPEN_READONLY, mut db, mut err_buf, mut err_len) < 0
+        assert db == 0 && err_len > 0
+
+        // Open read-write + create
+        assert vk_sqlite_open(path_bytes, 0, mut db, mut err_buf, mut err_len) == 0
+        assert db != 0
+
+        // Verify live UTC wall clock (not bsqlite's stopped default 2026-12-15T16:00:00Z = 1797350400)
+        let now_wall_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let clk_st: u64 = 0
+        assert vk_sqlite_prepare(db, b"SELECT unixepoch('now')", mut clk_st) == 0
+        assert vk_sqlite_step(clk_st) == SQLITE_ROW
+        let sql_now_s = vk_sqlite_column_int(clk_st, 0)
+        assert sql_now_s >= now_wall_s - 5 && sql_now_s <= now_wall_s + 5
+        assert vk_sqlite_finalize(clk_st) == 0
+
+        // Transaction commit + rollback + autocommit state
+        assert vk_sqlite_exec(db, b"CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE);") == 0
+        assert vk_sqlite_exec(db, b"BEGIN;") == 0
+        assert vk_sqlite_autocommit(db) == 0
+        assert vk_sqlite_exec(db, b"INSERT INTO users VALUES (1, 'a@vein.dev'); COMMIT;") == 0
+        assert vk_sqlite_autocommit(db) == 1
+
+        assert vk_sqlite_exec(db, b"BEGIN; INSERT INTO users VALUES (2, 'rolled@vein.dev'); ROLLBACK;") == 0
+        assert vk_sqlite_autocommit(db) == 1
+
+        // UNIQUE constraint failure reports negative status and non-empty errmsg
+        assert vk_sqlite_exec(db, b"INSERT INTO users VALUES (3, 'a@vein.dev');") < 0
+        let msg_buf: [u8; 256] = [0u8; 256]
+        let msg_len: u64 = 0
+        assert vk_sqlite_errmsg(db, mut msg_buf, mut msg_len) == 0
+        assert msg_len > 0
+
+        // SQL syntax error on prepare reports negative status and errmsg
+        let bad_st: u64 = 0
+        assert vk_sqlite_prepare(db, b"SELECT FROM WHERE ???", mut bad_st) < 0
+        assert bad_st == 0
+        assert vk_sqlite_errmsg(db, mut msg_buf, mut msg_len) == 0
+        assert msg_len > 0
+
+        assert vk_sqlite_close(db) == 0
+
+        // Reopen file read-only, verify committed row survived and rolled-back row did not
+        let ro_db: u64 = 0
+        assert vk_sqlite_open(path_bytes, SQLITE_OPEN_READONLY, mut ro_db, mut err_buf, mut err_len) == 0
+        let q: u64 = 0
+        assert vk_sqlite_prepare(ro_db, b"SELECT id, email FROM users", mut q) == 0
+        assert vk_sqlite_step(q) == SQLITE_ROW
+        assert vk_sqlite_column_int(q, 0) == 1
+        let email_buf: [u8; 64] = [0u8; 64]
+        let email_len: u64 = 0
+        assert vk_sqlite_column_text(q, 1, mut email_buf, mut email_len) == 0
+        assert email_buf[0..email_len] == b"a@vein.dev"
+        assert vk_sqlite_step(q) == SQLITE_DONE
+        assert vk_sqlite_finalize(q) == 0
+
+        // Attempt write on read-only connection -> fails < 0
+        assert vk_sqlite_exec(ro_db, b"INSERT INTO users VALUES (9, 'ro@vein.dev');") < 0
+        assert vk_sqlite_close(ro_db) == 0
+    }
+}
+
+test "vk_sqlite AUTOINCREMENT, SAVEPOINT rollback, and JOIN + GROUP BY aggregation" {
+    let db: u64 = 0
+    let err_buf: [u8; 128] = [0u8; 128]
+    let err_len: u64 = 0
+    assert vk_sqlite_open(b":memory:", 0, mut db, mut err_buf, mut err_len) == 0
+
+    assert vk_sqlite_exec(
+        db,
+        b"CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, bio TEXT); CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, cents INTEGER NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id));",
+    ) == 0
+    assert vk_sqlite_exec(
+        db,
+        b"INSERT INTO users VALUES (1, 'a@x', ''), (2, 'b@x', NULL);",
+    ) == 0
+
+    // Nested SAVEPOINT / ROLLBACK TO / RELEASE
+    assert vk_sqlite_exec(db, b"BEGIN; INSERT INTO orders (user_id, cents) VALUES (2, 1000); SAVEPOINT sp1; INSERT INTO orders (user_id, cents) VALUES (2, 999999); ROLLBACK TO sp1; RELEASE sp1; INSERT INTO orders (user_id, cents) VALUES (2, 2500); COMMIT;") == 0
+
+    let q: u64 = 0
+    assert vk_sqlite_prepare(
+        db,
+        b"SELECT u.id, COUNT(o.id), SUM(o.cents) FROM users u JOIN orders o ON o.user_id = u.id GROUP BY u.id",
+        mut q,
+    ) == 0
+    assert vk_sqlite_step(q) == SQLITE_ROW
+    assert vk_sqlite_column_int(q, 0) == 2
+    assert vk_sqlite_column_int(q, 1) == 2
+    assert vk_sqlite_column_int(q, 2) == 3500
+    assert vk_sqlite_step(q) == SQLITE_DONE
+    assert vk_sqlite_finalize(q) == 0
+    assert vk_sqlite_close(db) == 0
+}

@@ -1,0 +1,342 @@
+//! Comprehensive in-memory (`provide { std.sys.MemFs }`) and C ABI tests for `node_resolve.blood`.
+namespace veinkit
+
+priv fn put_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(par_v) {
+        let par = par_v.to_owned()
+        if par != "/" && par != "." && !par.is_empty() {
+            std.sys.Fs.make_dir_all(par)?
+        }
+    }
+    std.sys.write_text(path, content)?
+}
+
+test "node builtins: bare vs node: prefix and node:-only modules in CJS and ESM" {
+    provide { std.sys.MemFs } {
+        // Standard bare builtins
+        assert node_resolve("fs", "/app/index.js", false) == Resolved { kind: .Builtin, path: "fs", format: .None }
+        assert node_resolve("fs", "/app/index.mjs", true) == Resolved { kind: .Builtin, path: "node:fs", format: .None }
+        assert node_resolve("fs/promises", "/app/index.js", false) == Resolved { kind: .Builtin, path: "fs/promises", format: .None }
+        assert node_resolve("fs/promises", "/app/index.mjs", true) == Resolved { kind: .Builtin, path: "node:fs/promises", format: .None }
+        assert node_resolve("node:crypto", "/app/index.js", false) == Resolved { kind: .Builtin, path: "node:crypto", format: .None }
+        assert node_resolve("node:assert/strict", "/app/index.mjs", true) == Resolved { kind: .Builtin, path: "node:assert/strict", format: .None }
+
+        // Node 22 `node:`-only builtins (`node:sqlite`, `node:test`)
+        assert node_resolve("node:sqlite", "/app/index.js", false) == Resolved { kind: .Builtin, path: "node:sqlite", format: .None }
+        assert node_resolve("node:test", "/app/index.mjs", true) == Resolved { kind: .Builtin, path: "node:test", format: .None }
+
+        // Bare `"sqlite"` is NOT a builtin — it resolves from `node_modules/sqlite`!
+        put_file("/app/node_modules/sqlite/index.js", "module.exports = {};")?
+        assert node_resolve("sqlite", "/app/index.js", false) == Resolved {
+            kind: .File
+            path: "/app/node_modules/sqlite/index.js"
+            format: .Cjs
+        }
+
+        // Unknown `node:*` never falls back to `node_modules`
+        put_file("/app/node_modules/nonexistent/index.js", "module.exports = {};")?
+        assert node_resolve("node:nonexistent", "/app/index.js", false).kind == .NotFound
+    }
+}
+
+test "relative, absolute, file:// URLs, extension probing, directory index, and package.json type boundaries" {
+    provide { std.sys.MemFs } {
+        put_file("/workspace/package.json", r#"{"name": "ws", "type": "module"}"#)?
+        put_file("/workspace/src/main.js", "import './helper';")?
+        put_file("/workspace/src/helper.js", "export const h = 1;")?
+        put_file("/workspace/src/legacy.cjs", "module.exports = 2;")?
+        put_file("/workspace/src/config.json", r#"{"port": 8080}"#)?
+        put_file("/workspace/src/sub/index.js", "export default 'sub';")?
+        put_file("/workspace/src/with space/mod.mjs", "export const ok = true;")?
+
+        // Legacy CJS subdir overriding `"type": "commonjs"`
+        put_file("/workspace/cjs_sub/package.json", r#"{"type": "commonjs"}"#)?
+        put_file("/workspace/cjs_sub/tool.js", "module.exports = 1;")?
+
+        // Unscoped package inside `node_modules` without `package.json` MUST NOT inherit `/workspace/package.json` `"type": "module"`!
+        put_file("/workspace/node_modules/old-unscoped/index.js", "module.exports = 'old';")?
+
+        assert node_resolve("./helper", "/workspace/src/main.js", true) == Resolved {
+            kind: .File
+            path: "/workspace/src/helper.js"
+            format: .Esm
+        }
+        assert node_resolve("./legacy", "/workspace/src/main.js", false) == Resolved {
+            kind: .File
+            path: "/workspace/src/legacy.cjs"
+            format: .Cjs
+        }
+        assert node_resolve("./config", "/workspace/src/main.js", false) == Resolved {
+            kind: .File
+            path: "/workspace/src/config.json"
+            format: .Json
+        }
+        assert node_resolve("./sub", "/workspace/src/main.js", true) == Resolved {
+            kind: .File
+            path: "/workspace/src/sub/index.js"
+            format: .Esm
+        }
+        assert node_resolve("../cjs_sub/tool", "/workspace/src/main.js", false) == Resolved {
+            kind: .File
+            path: "/workspace/cjs_sub/tool.js"
+            format: .Cjs
+        }
+        assert node_resolve("old-unscoped", "/workspace/src/main.js", true) == Resolved {
+            kind: .File
+            path: "/workspace/node_modules/old-unscoped/index.js"
+            format: .Cjs
+        }
+
+        // `file://` URL specifier and importer with `%20` percent-decoding
+        assert node_resolve("file:///workspace/src/with%20space/mod.mjs", "file:///workspace/src/main.js", true) == Resolved {
+            kind: .File
+            path: "/workspace/src/with space/mod.mjs"
+            format: .Esm
+        }
+        // Security: `%2F` encoded slash in `file://` URL must be rejected!
+        assert node_resolve("file:///workspace/src%2Fhelper.js", "/workspace/src/main.js", true).kind == .NotFound
+    }
+}
+
+test "upward node_modules walk, scoped packages, main, conditional exports, wildcards, and null blocks" {
+    provide { std.sys.MemFs } {
+        put_file("/repo/package.json", r#"{"name": "monorepo"}"#)?
+
+        // Root `node_modules/@vein/kit` with conditional exports, nested conditions, wildcards, and blocked private path
+        put_file("/repo/node_modules/@vein/kit/package.json", r#"{
+            "name": "@vein/kit",
+            "type": "module",
+            "exports": {
+                ".": {
+                    "import": "./dist/index.mjs",
+                    "require": "./dist/index.cjs",
+                    "default": "./dist/index.js"
+                },
+                "./runtime": {
+                    "node": {
+                        "import": "./dist/node-rt.mjs",
+                        "require": "./dist/node-rt.cjs"
+                    },
+                    "default": "./dist/generic-rt.js"
+                },
+                "./plugins/*": "./dist/plugins/*.js",
+                "./plugins/experimental/*": "./dist/exp/*.mjs",
+                "./plugins/internal/*": null
+            }
+        }"#)?
+        put_file("/repo/node_modules/@vein/kit/dist/index.mjs", "export const kit = 1;")?
+        put_file("/repo/node_modules/@vein/kit/dist/index.cjs", "exports.kit = 1;")?
+        put_file("/repo/node_modules/@vein/kit/dist/node-rt.mjs", "export const rt = 'esm';")?
+        put_file("/repo/node_modules/@vein/kit/dist/node-rt.cjs", "exports.rt = 'cjs';")?
+        put_file("/repo/node_modules/@vein/kit/dist/plugins/auth.js", "export const auth = true;")?
+        put_file("/repo/node_modules/@vein/kit/dist/exp/fast.mjs", "export const fast = true;")?
+        put_file("/repo/node_modules/@vein/kit/dist/plugins/internal/secret.js", "export const s = 0;")?
+        put_file("/repo/node_modules/@vein/kit/unexported.js", "export const hidden = 1;")?
+
+        // Legacy package using `"main"` without `"exports"` + nested override in `/repo/packages/app/node_modules/legacy`
+        put_file("/repo/node_modules/legacy/package.json", r#"{"name": "legacy", "main": "./lib/entry"}"#)?
+        put_file("/repo/node_modules/legacy/lib/entry.js", "module.exports = 'root';")?
+
+        put_file("/repo/packages/app/node_modules/legacy/package.json", r#"{"name": "legacy", "main": "custom.js"}"#)?
+        put_file("/repo/packages/app/node_modules/legacy/custom.js", "module.exports = 'nested';")?
+
+        let deep_importer = "/repo/packages/app/src/features/login.mjs"
+
+        // Conditional `"."` ESM vs CJS
+        assert node_resolve("@vein/kit", deep_importer, true) == Resolved {
+            kind: .File
+            path: "/repo/node_modules/@vein/kit/dist/index.mjs"
+            format: .Esm
+        }
+        assert node_resolve("@vein/kit", deep_importer, false) == Resolved {
+            kind: .File
+            path: "/repo/node_modules/@vein/kit/dist/index.cjs"
+            format: .Cjs
+        }
+
+        // Nested `"node"` -> `"import"` / `"require"` conditions
+        assert node_resolve("@vein/kit/runtime", deep_importer, true) == Resolved {
+            kind: .File
+            path: "/repo/node_modules/@vein/kit/dist/node-rt.mjs"
+            format: .Esm
+        }
+        assert node_resolve("@vein/kit/runtime", deep_importer, false) == Resolved {
+            kind: .File
+            path: "/repo/node_modules/@vein/kit/dist/node-rt.cjs"
+            format: .Cjs
+        }
+
+        // Wildcard `"./plugins/*"` vs longer-prefix `"./plugins/experimental/*"` vs blocked `"./plugins/internal/*": null`
+        assert node_resolve("@vein/kit/plugins/auth", deep_importer, true) == Resolved {
+            kind: .File
+            path: "/repo/node_modules/@vein/kit/dist/plugins/auth.js"
+            format: .Esm
+        }
+        assert node_resolve("@vein/kit/plugins/experimental/fast", deep_importer, true) == Resolved {
+            kind: .File
+            path: "/repo/node_modules/@vein/kit/dist/exp/fast.mjs"
+            format: .Esm
+        }
+        assert node_resolve("@vein/kit/plugins/internal/secret", deep_importer, true).kind == .NotFound
+        assert node_resolve("@vein/kit/unexported.js", deep_importer, true).kind == .NotFound
+
+        // Nested `node_modules` precedence over ancestor `node_modules`
+        assert node_resolve("legacy", deep_importer, false) == Resolved {
+            kind: .File
+            path: "/repo/packages/app/node_modules/legacy/custom.js"
+            format: .Cjs
+        }
+        assert node_resolve("legacy", "/repo/other/index.js", false) == Resolved {
+            kind: .File
+            path: "/repo/node_modules/legacy/lib/entry.js"
+            format: .Cjs
+        }
+    }
+}
+
+test "#imports subpath imports, self-reference, symlink resolution, and traversal security" {
+    provide { std.sys.MemFs } {
+        put_file("/proj/package.json", r##"{
+            "name": "my-service",
+            "type": "module",
+            "exports": {
+                ".": "./src/index.js",
+                "./api/*": "./src/api/*.js",
+                "./evil": "./../outside.js"
+            },
+            "imports": {
+                "#db": {
+                    "import": "./src/db/esm.js",
+                    "require": "./src/db/cjs.cjs"
+                },
+                "#utils/*": "./src/utils/*.js",
+                "#crypto": "node:crypto",
+                "#ext": "dep-pkg/helper"
+            }
+        }"##)?
+        put_file("/outside.js", "export const bad = 1;")?
+        put_file("/proj/src/index.js", "export const main = 1;")?
+        put_file("/proj/src/api/users.js", "export const users = [];")?
+        put_file("/proj/src/db/esm.js", "export const db = 'esm';")?
+        put_file("/proj/src/db/cjs.cjs", "exports.db = 'cjs';")?
+        put_file("/proj/src/utils/hash.js", "export const hash = 42;")?
+
+        // Symlinked pnpm-style package store -> `/proj/node_modules/dep-pkg`
+        put_file("/proj/.pnpm/dep-pkg@1.0.0/package.json", r#"{"name": "dep-pkg", "exports": {"./helper": "./lib/helper.mjs"}}"#)?
+        put_file("/proj/.pnpm/dep-pkg@1.0.0/lib/helper.mjs", "export const h = 'pnpm';")?
+        std.sys.Fs.make_dir_all("/proj/node_modules")?
+        std.sys.Fs.symlink("/proj/.pnpm/dep-pkg@1.0.0", "/proj/node_modules/dep-pkg")?
+
+        let imp = "/proj/src/workers/job.js"
+
+        // `#imports`
+        assert node_resolve("#db", imp, true) == Resolved { kind: .File, path: "/proj/src/db/esm.js", format: .Esm }
+        assert node_resolve("#db", imp, false) == Resolved { kind: .File, path: "/proj/src/db/cjs.cjs", format: .Cjs }
+        assert node_resolve("#utils/hash", imp, true) == Resolved { kind: .File, path: "/proj/src/utils/hash.js", format: .Esm }
+        assert node_resolve("#crypto", imp, true) == Resolved { kind: .Builtin, path: "node:crypto", format: .None }
+        // `#ext` -> `"dep-pkg/helper"` -> resolves through symlink to canonical `.pnpm` realpath!
+        assert node_resolve("#ext", imp, true) == Resolved {
+            kind: .File
+            path: "/proj/.pnpm/dep-pkg@1.0.0/lib/helper.mjs"
+            format: .Esm
+        }
+
+        // Self-reference (`my-service` and `my-service/api/users`)
+        assert node_resolve("my-service", imp, true) == Resolved { kind: .File, path: "/proj/src/index.js", format: .Esm }
+        assert node_resolve("my-service/api/users", imp, true) == Resolved { kind: .File, path: "/proj/src/api/users.js", format: .Esm }
+
+        // Path traversal `"./../outside.js"` inside `"exports"` MUST be blocked!
+        assert node_resolve("my-service/evil", imp, true).kind == .NotFound
+    }
+}
+
+test "c abi vk_node_resolve export on host filesystem" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_js_mod_resolve_")?
+        defer tmp.close()?
+
+        let root = tmp.path()
+        let pkg_path = std.path.join(root, "package.json")
+        let entry_path = std.path.join(root, "entry.mjs")
+        let target_path = std.path.join(root, "lib/mod.js")
+        std.sys.Fs.make_dir_all(std.path.join(root, "lib"))?
+        std.sys.write_text(pkg_path, r#"{"name": "abi-test", "type": "module"}"#)?
+        std.sys.write_text(entry_path, "")?
+        std.sys.write_text(target_path, "export const x = 1;")?
+
+        let meta = Vec.filled<u64>(2, 0u64)
+        let tiny_buf = Vec.filled<u8>(4, 0u8)
+
+        // Builtin via C ABI
+        let out_buf = Vec.filled<u8>(512, 0u8)
+        let rc_b = vk_node_resolve("fs", entry_path, 1u32, mut out_buf, mut meta)
+        assert rc_b == 1i32
+        assert meta[1] == 0u64
+        let b_str = std.text.from_utf8_slice(out_buf[0..meta[0]])?
+        assert b_str == "node:fs"
+
+        // Buffer-too-small retry on file resolution via C ABI
+        let rc_small = vk_node_resolve("./lib/mod", entry_path, 1u32, mut tiny_buf, mut meta)
+        assert rc_small == 3i32
+        assert meta[0] > 10u64
+        assert meta[1] == 2u64 // ESM
+
+        let exact_buf = Vec.filled<u8>(meta[0], 0u8)
+        let rc_file = vk_node_resolve("./lib/mod", entry_path, 1u32, mut exact_buf, mut meta)
+        assert rc_file == 2i32
+        assert meta[1] == 2u64
+        let resolved_str = std.text.from_utf8_slice(exact_buf)?
+        let expected_real = std.sys.Fs.resolve(target_path)?
+        assert resolved_str == expected_real
+    }
+}
+
+test "resolves real tests/node suite packages, conditional exports, and #imports" {
+    provide { std.sys.Host } {
+        let cjs_imp = std.sys.Fs.resolve("../tests/node/03_cjs_modules.cjs")?
+        let esm_imp = std.sys.Fs.resolve("../tests/node/04_esm_interop.mjs")?
+        let deep_imp = std.sys.Fs.resolve("../tests/node/fixtures/subproject/deep/leaf.cjs")?
+
+        let r_plain = node_resolve("plain-main", cjs_imp, false)
+        assert r_plain.kind == .File && r_plain.format == .Cjs && r_plain.path.ends_with("node_modules/plain-main/lib/entry.js")
+
+        let r_dir = node_resolve("dir-only", cjs_imp, false)
+        assert r_dir.kind == .File && r_dir.format == .Cjs && r_dir.path.ends_with("node_modules/dir-only/index.js")
+
+        let r_upward = node_resolve("upward-pkg", deep_imp, false)
+        assert r_upward.kind == .File && r_upward.format == .Cjs && r_upward.path.ends_with("fixtures/node_modules/upward-pkg/main.cjs")
+
+        let r_scoped_cjs = node_resolve("@scope/pkg", cjs_imp, false)
+        assert r_scoped_cjs.kind == .File && r_scoped_cjs.format == .Cjs && r_scoped_cjs.path.ends_with("@scope/pkg/index.cjs")
+
+        let r_scoped_esm = node_resolve("@scope/pkg", esm_imp, true)
+        assert r_scoped_esm.kind == .File && r_scoped_esm.format == .Esm && r_scoped_esm.path.ends_with("@scope/pkg/index.mjs")
+
+        let r_cond_cjs = node_resolve("@scope/pkg/node-cond", cjs_imp, false)
+        assert r_cond_cjs.kind == .File && r_cond_cjs.format == .Cjs && r_cond_cjs.path.ends_with("@scope/pkg/node-cond.cjs")
+
+        let r_cond_esm = node_resolve("@scope/pkg/node-cond", esm_imp, true)
+        assert r_cond_esm.kind == .File && r_cond_esm.format == .Esm && r_cond_esm.path.ends_with("@scope/pkg/node-cond.mjs")
+
+        let r_feat = node_resolve("@scope/pkg/features/alpha", cjs_imp, false)
+        assert r_feat.kind == .File && r_feat.format == .Cjs && r_feat.path.ends_with("@scope/pkg/src/features/alpha.cjs")
+
+        let r_pjson = node_resolve("@scope/pkg/package.json", cjs_imp, false)
+        assert r_pjson.kind == .File && r_pjson.format == .Json && r_pjson.path.ends_with("@scope/pkg/package.json")
+
+        assert node_resolve("@scope/pkg/secret", cjs_imp, false).kind == .NotFound
+        assert node_resolve("@scope/pkg/src/secret.cjs", cjs_imp, false).kind == .NotFound
+
+        let r_hash_int = node_resolve("#internal", cjs_imp, false)
+        assert r_hash_int.kind == .File && r_hash_int.format == .Cjs && r_hash_int.path.ends_with("fixtures/internal/helper.cjs")
+
+        let r_hash_sub = node_resolve("#sub/math", cjs_imp, false)
+        assert r_hash_sub.kind == .File && r_hash_sub.format == .Cjs && r_hash_sub.path.ends_with("fixtures/internal/math.cjs")
+
+        let r_dual_cjs = node_resolve("#dual", cjs_imp, false)
+        assert r_dual_cjs.kind == .File && r_dual_cjs.format == .Cjs && r_dual_cjs.path.ends_with("fixtures/internal/dual.cjs")
+
+        let r_dual_esm = node_resolve("#dual", esm_imp, true)
+        assert r_dual_esm.kind == .File && r_dual_esm.format == .Esm && r_dual_esm.path.ends_with("fixtures/internal/dual.mjs")
+    }
+}

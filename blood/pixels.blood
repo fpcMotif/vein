@@ -1,0 +1,384 @@
+//! SIMD-accelerated pixel format, alpha premultiplication/unpremultiplication, and YUV video row kernels.
+namespace veinkit
+
+/// Exact fixed-point reciprocals `ceil((255 << 16) / a)` so `min((c * s + 32768) >> 16, 255)`
+/// equals `min((c * 255 + (a >> 1)) / a, 255)` for every `a in 1..=255, c in 0..=255`, and `0` for `a == 0`.
+priv const UNPREMUL_SCALE: [u32; 256] = [
+    0u32, 16711680u32, 8355840u32, 5570560u32, 4177920u32, 3342336u32, 2785280u32, 2387383u32, 2088960u32, 1856854u32, 1671168u32, 1519244u32, 1392640u32, 1285514u32, 1193692u32, 1114112u32,
+    1044480u32, 983040u32, 928427u32, 879563u32, 835584u32, 795795u32, 759622u32, 726595u32, 696320u32, 668468u32, 642757u32, 618952u32, 596846u32, 576265u32, 557056u32, 539087u32,
+    522240u32, 506415u32, 491520u32, 477477u32, 464214u32, 451668u32, 439782u32, 428505u32, 417792u32, 407602u32, 397898u32, 388644u32, 379811u32, 371371u32, 363298u32, 355568u32,
+    348160u32, 341055u32, 334234u32, 327680u32, 321379u32, 315315u32, 309476u32, 303849u32, 298423u32, 293188u32, 288133u32, 283249u32, 278528u32, 273962u32, 269544u32, 265265u32,
+    261120u32, 257103u32, 253208u32, 249429u32, 245760u32, 242199u32, 238739u32, 235376u32, 232107u32, 228928u32, 225834u32, 222823u32, 219891u32, 217035u32, 214253u32, 211541u32,
+    208896u32, 206318u32, 203801u32, 201346u32, 198949u32, 196608u32, 194322u32, 192089u32, 189906u32, 187772u32, 185686u32, 183645u32, 181649u32, 179696u32, 177784u32, 175913u32,
+    174080u32, 172286u32, 170528u32, 168805u32, 167117u32, 165463u32, 163840u32, 162250u32, 160690u32, 159159u32, 157658u32, 156184u32, 154738u32, 153319u32, 151925u32, 150556u32,
+    149212u32, 147891u32, 146594u32, 145319u32, 144067u32, 142835u32, 141625u32, 140435u32, 139264u32, 138114u32, 136981u32, 135868u32, 134772u32, 133694u32, 132633u32, 131589u32,
+    130560u32, 129548u32, 128552u32, 127571u32, 126604u32, 125652u32, 124715u32, 123791u32, 122880u32, 121984u32, 121100u32, 120228u32, 119370u32, 118523u32, 117688u32, 116865u32,
+    116054u32, 115253u32, 114464u32, 113685u32, 112917u32, 112159u32, 111412u32, 110674u32, 109946u32, 109227u32, 108518u32, 107818u32, 107127u32, 106444u32, 105771u32, 105105u32,
+    104448u32, 103800u32, 103159u32, 102526u32, 101901u32, 101283u32, 100673u32, 100070u32, 99475u32, 98886u32, 98304u32, 97730u32, 97161u32, 96600u32, 96045u32, 95496u32,
+    94953u32, 94417u32, 93886u32, 93362u32, 92843u32, 92330u32, 91823u32, 91321u32, 90825u32, 90334u32, 89848u32, 89368u32, 88892u32, 88422u32, 87957u32, 87496u32,
+    87040u32, 86590u32, 86143u32, 85701u32, 85264u32, 84831u32, 84403u32, 83979u32, 83559u32, 83143u32, 82732u32, 82324u32, 81920u32, 81521u32, 81125u32, 80733u32,
+    80345u32, 79961u32, 79580u32, 79203u32, 78829u32, 78459u32, 78092u32, 77729u32, 77369u32, 77013u32, 76660u32, 76310u32, 75963u32, 75619u32, 75278u32, 74941u32,
+    74606u32, 74275u32, 73946u32, 73620u32, 73297u32, 72977u32, 72660u32, 72345u32, 72034u32, 71724u32, 71418u32, 71114u32, 70813u32, 70514u32, 70218u32, 69924u32,
+    69632u32, 69344u32, 69057u32, 68773u32, 68491u32, 68211u32, 67934u32, 67659u32, 67386u32, 67116u32, 66847u32, 66581u32, 66317u32, 66055u32, 65795u32, 65536u32,
+]
+
+/// Turns a row of RGBA8 pixels into packed `0x00RRGGBB` words for window framebuffers.
+@overflow(wrap)
+pub fn screen_row(from: [u8], mut to: [u32]) {
+    let n = std.num.min(to.len(), from.len() / 4u64)
+    let red = std.simd.u32x8.splat(0xFFu32)
+    let green = std.simd.u32x8.splat(0xFF00u32)
+    let i: u64 = 0
+    while i + 8u64 <= n {
+        let p = std.simd.u32x8.load(from, i * 4u64)
+        std.simd.u32x8.store_slice(((p & red) << 16u32) | (p & green) | ((p >> 16u32) & red), mut to, i)
+        i += 8u64
+    }
+    while i < n {
+        let at = i * 4u64
+        to[i] = (from[at].to_u32() << 16u32) | (from[at + 1u64].to_u32() << 8u32) | from[at + 2u64].to_u32()
+        i += 1u64
+    }
+}
+
+@export("vk_screen_row")
+pub fn vk_screen_row(from: [u8], mut to: [u32]) {
+    screen_row(from, mut to)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn premul_u32x8(p: simd<u32, 8>) -> simd<u32, 8> {
+    let low = std.simd.u32x8.splat(0xFFu32)
+    let pair = std.simd.u32x8.splat(0xFF00FFu32)
+    let half = std.simd.u32x8.splat(0x7F007Fu32)
+    let one = std.simd.u32x8.splat(0x10001u32)
+    let a = p >> 24u32
+    let rb = (p & pair) * a + half
+    let g = ((p >> 8u32) & low) * a + (half & low)
+    let rb2 = ((rb + one + ((rb >> 8u32) & pair)) >> 8u32) & pair
+    let g2 = ((g + (one & low) + (g >> 8u32)) >> 8u32) & low
+    rb2 | (g2 << 8u32) | (a << 24u32)
+}
+
+/// Premultiplies straight RGBA8 `from` into `to` using exact `(c * a + 127) / 255` rounding.
+@overflow(wrap)
+pub fn premultiply_row(from: [u8], mut to: [u8]) {
+    let n = std.num.min(to.len(), from.len()) & ~3u64
+    let vzero = std.simd.u32x8.splat(0u32)
+    let v255 = std.simd.u32x8.splat(0xFFu32)
+    let i: u64 = 0
+    while i + 32u64 <= n {
+        let p = std.simd.u32x8.load(from, i)
+        let a = p >> 24u32
+        if (a == v255).bitmask() == 0xFFu32 {
+            std.simd.u32x8.store(p, mut to, i)
+        } else if (a == vzero).bitmask() == 0xFFu32 {
+            std.simd.u32x8.store(vzero, mut to, i)
+        } else {
+            std.simd.u32x8.store(premul_u32x8(p), mut to, i)
+        }
+        i += 32u64
+    }
+    while i < n {
+        let a = from[i + 3u64].to_u32()
+        to[i] = ((from[i].to_u32() * a + 127u32) / 255u32).to_u8()
+        to[i + 1u64] = ((from[i + 1u64].to_u32() * a + 127u32) / 255u32).to_u8()
+        to[i + 2u64] = ((from[i + 2u64].to_u32() * a + 127u32) / 255u32).to_u8()
+        to[i + 3u64] = from[i + 3u64]
+        i += 4u64
+    }
+}
+
+@export("vk_premultiply_row")
+pub fn vk_premultiply_row(from: [u8], mut to: [u8]) {
+    premultiply_row(from, mut to)
+}
+
+/// Premultiplies straight RGBA8 `px` in place using exact `(c * a + 127) / 255` rounding.
+@overflow(wrap)
+pub fn premultiply_in_place(mut px: [u8]) {
+    let n = px.len() & ~3u64
+    let vzero = std.simd.u32x8.splat(0u32)
+    let v255 = std.simd.u32x8.splat(0xFFu32)
+    let i: u64 = 0
+    while i + 32u64 <= n {
+        let p = std.simd.u32x8.load(px, i)
+        let a = p >> 24u32
+        if (a == v255).bitmask() != 0xFFu32 {
+            if (a == vzero).bitmask() == 0xFFu32 {
+                std.simd.u32x8.store(vzero, mut px, i)
+            } else {
+                std.simd.u32x8.store(premul_u32x8(p), mut px, i)
+            }
+        }
+        i += 32u64
+    }
+    while i < n {
+        let a = px[i + 3u64].to_u32()
+        if a != 255u32 {
+            if a == 0u32 {
+                std.bytes.store_u32_le_slice(mut px, i, 0u32)
+            } else {
+                px[i] = ((px[i].to_u32() * a + 127u32) / 255u32).to_u8()
+                px[i + 1u64] = ((px[i + 1u64].to_u32() * a + 127u32) / 255u32).to_u8()
+                px[i + 2u64] = ((px[i + 2u64].to_u32() * a + 127u32) / 255u32).to_u8()
+            }
+        }
+        i += 4u64
+    }
+}
+
+@export("vk_premultiply_in_place")
+pub fn vk_premultiply_in_place(mut px: [u8]) {
+    premultiply_in_place(mut px)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpremul_u32x8(v: simd<u32, 8>, av: simd<u32, 8>) -> simd<u32, 8> {
+    let v255 = std.simd.u32x8.splat(255u32)
+    let vhalf = std.simd.u32x8.splat(32768u32)
+    let a0 = std.simd.u32x8.lane(av, 0)
+    let vs = if (av == std.simd.u32x8.splat(a0)).bitmask() == 0xFFu32 {
+        std.simd.u32x8.splat(UNPREMUL_SCALE[a0.to_u64()])
+    } else {
+        let aa = av.to_array()
+        std.simd.u32x8.from_array([
+            UNPREMUL_SCALE[aa[0].to_u64()], UNPREMUL_SCALE[aa[1].to_u64()],
+            UNPREMUL_SCALE[aa[2].to_u64()], UNPREMUL_SCALE[aa[3].to_u64()],
+            UNPREMUL_SCALE[aa[4].to_u64()], UNPREMUL_SCALE[aa[5].to_u64()],
+            UNPREMUL_SCALE[aa[6].to_u64()], UNPREMUL_SCALE[aa[7].to_u64()],
+        ])
+    }
+    let r = std.simd.u32x8.min(((v & v255) * vs + vhalf) >> 16u32, v255)
+    let g = std.simd.u32x8.min((((v >> 8u32) & v255) * vs + vhalf) >> 16u32, v255)
+    let b = std.simd.u32x8.min((((v >> 16u32) & v255) * vs + vhalf) >> 16u32, v255)
+    r | (g << 8u32) | (b << 16u32) | (av << 24u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpremul_word(px: u32) -> u32 {
+    let a = px >> 24u32
+    if a == 255u32 { return px }
+    if a == 0u32 { return 0u32 }
+    let s = UNPREMUL_SCALE[a.to_u64()]
+    let ur = ((px & 0xFFu32) * s + 32768u32) >> 16u32
+    let ug = (((px >> 8u32) & 0xFFu32) * s + 32768u32) >> 16u32
+    let ub = (((px >> 16u32) & 0xFFu32) * s + 32768u32) >> 16u32
+    (if ur > 255u32 { 255u32 } else { ur }) |
+    ((if ug > 255u32 { 255u32 } else { ug }) << 8u32) |
+    ((if ub > 255u32 { 255u32 } else { ub }) << 16u32) |
+    (a << 24u32)
+}
+
+/// Unpremultiplies premultiplied RGBA8 `from` into straight RGBA8 `to`, bit-exact with `canvas::read`:
+/// `a == 255 => c`, `a == 0 => [0, 0, 0, 0]`, else `min(255, (c * 255 + a / 2) / a)`.
+@overflow(wrap)
+pub fn unpremultiply_row(from: [u8], mut to: [u8]) {
+    let n = std.num.min(to.len(), from.len()) & ~3u64
+    let vzero = std.simd.u32x8.splat(0u32)
+    let v255 = std.simd.u32x8.splat(255u32)
+    let i: u64 = 0
+    while i + 32u64 <= n {
+        let v = std.simd.u32x8.load(from, i)
+        let av = v >> 24u32
+        let is_opaque = av == v255
+        let is_zero = av == vzero
+        if is_opaque.bitmask() == 0xFFu32 {
+            std.simd.u32x8.store(v, mut to, i)
+        } else if is_zero.bitmask() == 0xFFu32 {
+            std.simd.u32x8.store(vzero, mut to, i)
+        } else if (is_opaque | is_zero).bitmask() == 0xFFu32 {
+            std.simd.u32x8.store(std.simd.u32x8.select(is_zero, vzero, v), mut to, i)
+        } else {
+            std.simd.u32x8.store(unpremul_u32x8(v, av), mut to, i)
+        }
+        i += 32u64
+    }
+    while i < n {
+        let px = std.bytes.load_u32_le(from, i)
+        std.bytes.store_u32_le_slice(mut to, i, unpremul_word(px))
+        i += 4u64
+    }
+}
+
+@export("vk_unpremultiply_row")
+pub fn vk_unpremultiply_row(from: [u8], mut to: [u8]) {
+    unpremultiply_row(from, mut to)
+}
+
+/// Unpremultiplies premultiplied RGBA8 `px` in place, bit-exact with `canvas::read`.
+@overflow(wrap)
+pub fn unpremultiply_in_place(mut px: [u8]) {
+    let n = px.len() & ~3u64
+    let vzero = std.simd.u32x8.splat(0u32)
+    let v255 = std.simd.u32x8.splat(255u32)
+    let i: u64 = 0
+    while i + 32u64 <= n {
+        let v = std.simd.u32x8.load(px, i)
+        let av = v >> 24u32
+        let is_opaque = av == v255
+        if is_opaque.bitmask() != 0xFFu32 {
+            let is_zero = av == vzero
+            if is_zero.bitmask() == 0xFFu32 {
+                std.simd.u32x8.store(vzero, mut px, i)
+            } else if (is_opaque | is_zero).bitmask() == 0xFFu32 {
+                std.simd.u32x8.store(std.simd.u32x8.select(is_zero, vzero, v), mut px, i)
+            } else {
+                std.simd.u32x8.store(unpremul_u32x8(v, av), mut px, i)
+            }
+        }
+        i += 32u64
+    }
+    while i < n {
+        let word = std.bytes.load_u32_le(px, i)
+        let a = word >> 24u32
+        if a != 255u32 {
+            std.bytes.store_u32_le_slice(mut px, i, unpremul_word(word))
+        }
+        i += 4u64
+    }
+}
+
+@export("vk_unpremultiply_in_place")
+pub fn vk_unpremultiply_in_place(mut px: [u8]) {
+    unpremultiply_in_place(mut px)
+}
+
+/// Strips the alpha channel from RGBA8 `from` into tightly packed RGB8 `to` (3 bytes/pixel).
+@overflow(wrap)
+pub fn rgba_to_rgb(from: [u8], mut to: [u8]) {
+    let n = std.num.min(from.len() / 4u64, to.len() / 3u64)
+    let shuf = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16])
+    let i: u64 = 0
+    // Each 8-pixel step writes `dst..dst + 28`, staying strictly inside `0..n * 3` when `i + 10 <= n`.
+    while i + 10u64 <= n {
+        let src = i * 4u64
+        let dst = i * 3u64
+        let p0 = std.simd.u8x16.load(from, src)
+        let p1 = std.simd.u8x16.load(from, src + 16u64)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(p0, shuf), mut to, dst)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(p1, shuf), mut to, dst + 12u64)
+        i += 8u64
+    }
+    while i < n {
+        let src = i * 4u64
+        let dst = i * 3u64
+        to[dst] = from[src]
+        to[dst + 1u64] = from[src + 1u64]
+        to[dst + 2u64] = from[src + 2u64]
+        i += 1u64
+    }
+}
+
+@export("vk_rgba_to_rgb")
+pub fn vk_rgba_to_rgb(from: [u8], mut to: [u8]) {
+    rgba_to_rgb(from, mut to)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clamp_byte(v: i32) -> u8 {
+    let x = v >> 10i32
+    let y = if x < 0i32 { 0i32 } else { x }
+    (if y > 255i32 { 255i32 } else { y }).to_u8()
+}
+
+@inline(always)
+priv fn load_eight_i32(b: [u8], at: u64) -> simd<i32, 8> {
+    let word = std.bytes.load_u64_le(b, at)
+    let lo = (word & 0xFFFF_FFFFu64).to_u32()
+    let hi = (word >> 32u64).to_u32()
+    std.simd.i32x8.from_array([
+        (lo & 255u32).to_i32(), ((lo >> 8u32) & 255u32).to_i32(),
+        ((lo >> 16u32) & 255u32).to_i32(), (lo >> 24u32).to_i32(),
+        (hi & 255u32).to_i32(), ((hi >> 8u32) & 255u32).to_i32(),
+        ((hi >> 16u32) & 255u32).to_i32(), (hi >> 24u32).to_i32(),
+    ])
+}
+
+@inline(always)
+priv fn load_twice_i32(b: [u8], at: u64) -> simd<i32, 8> {
+    let word = std.bytes.load_u32_le(b, at)
+    let p = (word & 255u32).to_i32()
+    let q = ((word >> 8u32) & 255u32).to_i32()
+    let r = ((word >> 16u32) & 255u32).to_i32()
+    let s = (word >> 24u32).to_i32()
+    std.simd.i32x8.from_array([p, p, q, q, r, r, s, s])
+}
+
+@inline(always)
+priv fn clamp_bytes_i32x8(v: simd<i32, 8>) -> simd<i32, 8> {
+    std.simd.i32x8.clamp(v >> 10i32, 0i32, 255i32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn video_pixel(y: u8, u: u8, v: u8, rv: i32, gu: i32, gv: i32, bu: i32, mut to: [u8], at: u64) {
+    let l = (y.to_i32() - 16i32) * 1192i32 + 512i32
+    let (cu, cv) = (u.to_i32() - 128i32, v.to_i32() - 128i32)
+    to[at] = clamp_byte(l + rv * cv)
+    to[at + 1u64] = clamp_byte(l - gu * cu - gv * cv)
+    to[at + 2u64] = clamp_byte(l + bu * cu)
+    to[at + 3u64] = 255u8
+}
+
+/// Converts a YUV 8-bit video row into opaque RGBA8 (`sub == 1` for 4:2:0/4:2:2 horizontal chroma
+/// subsampling, `sub == 0` for 4:4:4 full chroma), vectorized with `i32x8` SIMD in both modes.
+@overflow(wrap)
+pub fn video_row(ys: [u8], us: [u8], vs: [u8], sub: u32, rv: i32, gu: i32, gv: i32, bu: i32, mut to: [u8]) {
+    let n = std.num.min(ys.len(), to.len() / 4u64)
+    let (rv8, gu8, gv8, bu8) = (
+        std.simd.i32x8.splat(rv), std.simd.i32x8.splat(gu),
+        std.simd.i32x8.splat(gv), std.simd.i32x8.splat(bu),
+    )
+    let (mid, scale, dark, solid) = (
+        std.simd.i32x8.splat(128i32),
+        std.simd.i32x8.splat(1192i32),
+        std.simd.i32x8.splat(16i32 * 1192i32 - 512i32),
+        std.simd.i32x8.splat(-16777216i32),
+    )
+    if sub == 1u32 {
+        let half = std.num.min(us.len(), vs.len())
+        let i: u64 = 0
+        while i + 8u64 <= n && i / 2u64 + 4u64 <= half {
+            let c = i / 2u64
+            let l = load_eight_i32(ys, i) * scale - dark
+            let u = load_twice_i32(us, c) - mid
+            let v = load_twice_i32(vs, c) - mid
+            let r = clamp_bytes_i32x8(l + rv8 * v)
+            let g = clamp_bytes_i32x8(l - gu8 * u - gv8 * v)
+            let b = clamp_bytes_i32x8(l + bu8 * u)
+            std.simd.i32x8.store(r | (g << 8i32) | (b << 16i32) | solid, mut to, i * 4u64)
+            i += 8u64
+        }
+        while i < n && i / 2u64 < half {
+            video_pixel(ys[i], us[i / 2u64], vs[i / 2u64], rv, gu, gv, bu, mut to, i * 4u64)
+            i += 1u64
+        }
+        return
+    }
+    let m = std.num.min(n, std.num.min(us.len(), vs.len()))
+    let i: u64 = 0
+    while i + 8u64 <= m {
+        let l = load_eight_i32(ys, i) * scale - dark
+        let u = load_eight_i32(us, i) - mid
+        let v = load_eight_i32(vs, i) - mid
+        let r = clamp_bytes_i32x8(l + rv8 * v)
+        let g = clamp_bytes_i32x8(l - gu8 * u - gv8 * v)
+        let b = clamp_bytes_i32x8(l + bu8 * u)
+        std.simd.i32x8.store(r | (g << 8i32) | (b << 16i32) | solid, mut to, i * 4u64)
+        i += 8u64
+    }
+    while i < m {
+        video_pixel(ys[i], us[i], vs[i], rv, gu, gv, bu, mut to, i * 4u64)
+        i += 1u64
+    }
+}
+
+@export("vk_video_row")
+pub fn vk_video_row(ys: [u8], us: [u8], vs: [u8], sub: u32, rv: i32, gu: i32, gv: i32, bu: i32, mut to: [u8]) {
+    video_row(ys, us, vs, sub, rv, gu, gv, bu, mut to)
+}

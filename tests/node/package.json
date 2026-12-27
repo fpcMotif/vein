@@ -1,0 +1,14 @@
+{
+  "name": "vein-node-suite",
+  "version": "1.0.0",
+  "private": true,
+  "imports": {
+    "#internal": "./fixtures/internal/helper.cjs",
+    "#sub/*": "./fixtures/internal/*.cjs",
+    "#dual": {
+      "import": "./fixtures/internal/dual.mjs",
+      "require": "./fixtures/internal/dual.cjs",
+      "default": "./fixtures/internal/dual.cjs"
+    }
+  }
+}

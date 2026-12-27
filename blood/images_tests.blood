@@ -1,0 +1,265 @@
+//! Roundtrip, SVG fallback, FFI contract, error-handling, and benchmark tests for `images.blood`.
+namespace veinkit
+
+/// Builds a synthetic premultiplied RGBA8 test image containing opaque, translucent, and fully
+/// transparent pixels (every premultiplied channel satisfies `c <= a`, and roundtrips cleanly).
+priv fn make_test_premul(w: u32, h: u32, binary_alpha: bool) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let idx = y * w + x
+            let a = if binary_alpha {
+                if (idx % 5u32) == 0u32 { 0u8 } else { 255u8 }
+            } else {
+                match idx % 4u32 {
+                    0u32 => 255u8,
+                    1u32 => 0u8,
+                    2u32 => 128u8,
+                    _ => 64u8,
+                }
+            }
+            let r = if a == 0u8 { 0u8 } else { ((x * 37u32 + y * 13u32) & 0xFFu32).to_u8() }
+            let g = if a == 0u8 { 0u8 } else { ((x * 17u32 + y * 53u32) & 0xFFu32).to_u8() }
+            let b = if a == 0u8 { 0u8 } else { ((x * 71u32 + y * 29u32) & 0xFFu32).to_u8() }
+            raw.push(r)
+            raw.push(g)
+            raw.push(b)
+            raw.push(a)
+        }
+    }
+    let n = raw.len()
+    premultiply_in_place(mut raw.slice_mut(0, n))
+    raw
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn assert_premul_close(expected: [u8], actual: [u8], tol: u8) {
+    assert expected.len() == actual.len()
+    for i in 0..expected.len() {
+        assert abs_diff_u8(expected[i], actual[i]) <= tol
+    }
+}
+
+test "roundtrip lossless formats with translucent premultiplied RGBA8: PNG, WebP, BMP, QOI" {
+    let w = 13u32
+    let h = 11u32
+    let src = make_test_premul(w, h, false)
+
+    // 1. PNG
+    let png_bytes = encode_png(src.view_of(), w, h)?
+    let png_hdr = inspect_header(png_bytes.view_of(), 0u32)?
+    assert png_hdr.format == .Png && png_hdr.w == w && png_hdr.h == h && png_hdr.has_alpha
+    let png_dec = decode_rgba_premul(png_bytes.view_of(), 0u32)?
+    assert png_dec.format == .Png && png_dec.w == w && png_dec.h == h
+    // Unpremul -> straight -> premul can shift by at most 0 bytes for valid premul pixels!
+    assert png_dec.pixels == src
+
+    // 2. WebP (VP8L lossless)
+    let webp_bytes = encode_webp(src.view_of(), w, h)?
+    let webp_hdr = inspect_header(webp_bytes.view_of(), 0u32)?
+    assert webp_hdr.format == .Webp && webp_hdr.w == w && webp_hdr.h == h && webp_hdr.has_alpha
+    let webp_dec = decode_rgba_premul(webp_bytes.view_of(), 0u32)?
+    assert webp_dec.format == .Webp && webp_dec.w == w && webp_dec.h == h
+    assert webp_dec.pixels == src
+
+    // 3. BMP (32-bit V4 BGRA)
+    let bmp_bytes = encode_bmp(src.view_of(), w, h)?
+    let bmp_hdr = inspect_header(bmp_bytes.view_of(), 0u32)?
+    assert bmp_hdr.format == .Bmp && bmp_hdr.w == w && bmp_hdr.h == h && bmp_hdr.has_alpha
+    let bmp_dec = decode_rgba_premul(bmp_bytes.view_of(), 0u32)?
+    assert bmp_dec.format == .Bmp && bmp_dec.w == w && bmp_dec.h == h
+    assert bmp_dec.pixels == src
+
+    // 4. QOI (RGBA8)
+    let qoi_bytes = encode_qoi(src.view_of(), w, h)?
+    let qoi_hdr = inspect_header(qoi_bytes.view_of(), 0u32)?
+    assert qoi_hdr.format == .Qoi
+    assert qoi_hdr.w == w && qoi_hdr.h == h && qoi_hdr.has_alpha
+    let qoi_dec = decode_rgba_premul(qoi_bytes.view_of(), 0u32)?
+    assert qoi_dec.format == .Qoi && qoi_dec.w == w && qoi_dec.h == h
+    assert qoi_dec.pixels == src
+}
+
+test "roundtrip GIF (1-bit alpha), PPM (opaque RGB), and JPEG (quality 95 + transparent-on-black matte)" {
+    let w = 8u32
+    let h = 8u32
+    let gif_src = make_test_premul(w, h, true)
+
+    // 5. GIF89a with transparent and opaque pixels
+    let gif_bytes = encode_gif(gif_src.view_of(), w, h)?
+    let gif_hdr = inspect_header(gif_bytes.view_of(), 0u32)?
+    assert gif_hdr.format == .Gif && gif_hdr.w == w && gif_hdr.h == h && gif_hdr.has_alpha
+    let gif_dec = decode_rgba_premul(gif_bytes.view_of(), 0u32)?
+    assert gif_dec.format == .Gif && gif_dec.w == w && gif_dec.h == h
+    assert gif_dec.pixels == gif_src
+
+    // 6. PPM (P6 binary RGB: transparent pixels composite onto black)
+    let ppm_bytes = encode_ppm(gif_src.view_of(), w, h)?
+    let ppm_hdr = inspect_header(ppm_bytes.view_of(), 0u32)?
+    assert ppm_hdr.format == .Ppm && ppm_hdr.w == w && ppm_hdr.h == h && !ppm_hdr.has_alpha
+    let ppm_dec = decode_rgba_premul(ppm_bytes.view_of(), 0u32)?
+    assert ppm_dec.format == .Ppm && ppm_dec.w == w && ppm_dec.h == h
+    for i in 0u64..(w.to_u64() * h.to_u64()) {
+        let at = i * 4u64
+        assert ppm_dec.pixels[at] == gif_src[at]
+        assert ppm_dec.pixels[at + 1u64] == gif_src[at + 1u64]
+        assert ppm_dec.pixels[at + 2u64] == gif_src[at + 2u64]
+        assert ppm_dec.pixels[at + 3u64] == 255u8
+    }
+
+    // 7. JPEG: uniform premultiplied translucent coral (straight [200, 100, 50] @ alpha 128 -> premul [100, 50, 25])
+    let jpeg_src: Vec<u8> = Vec.with_capacity(64u64 * 4u64)
+    for _ in 0u64..64u64 {
+        jpeg_src.push(100u8)
+        jpeg_src.push(50u8)
+        jpeg_src.push(25u8)
+        jpeg_src.push(128u8)
+    }
+    let jpeg_bytes = encode_jpeg(jpeg_src.view_of(), 8u32, 8u32, 95u32)?
+    let jpeg_hdr = inspect_header(jpeg_bytes.view_of(), 0u32)?
+    assert jpeg_hdr.format == .Jpeg && jpeg_hdr.w == 8u32 && jpeg_hdr.h == 8u32 && !jpeg_hdr.has_alpha
+    let jpeg_dec = decode_rgba_premul(jpeg_bytes.view_of(), 0u32)?
+    assert jpeg_dec.format == .Jpeg && jpeg_dec.w == 8u32 && jpeg_dec.h == 8u32
+    for i in 0u64..64u64 {
+        let at = i * 4u64
+        assert abs_diff_u8(jpeg_dec.pixels[at], 100u8) <= 3u8
+        assert abs_diff_u8(jpeg_dec.pixels[at + 1u64], 50u8) <= 3u8
+        assert abs_diff_u8(jpeg_dec.pixels[at + 2u64], 25u8) <= 3u8
+        assert jpeg_dec.pixels[at + 3u64] == 255u8
+    }
+}
+
+test "SVG fallback decodes XML-prolog and plain SVG documents into premultiplied RGBA8 and roundtrips to PNG" {
+    let svg_doc: [u8] = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- pure Blood SVG fallback -->
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12" viewBox="0 0 16 12">
+  <rect x="0" y="0" width="8" height="12" fill="#ff0000"/>
+  <rect x="8" y="0" width="8" height="12" fill="#00ff00" fill-opacity="0.5"/>
+</svg>
+"""
+    let hdr = inspect_header(svg_doc, 0u32)?
+    assert hdr.format == .Svg && hdr.w == 16u32 && hdr.h == 12u32 && hdr.channels == 4u8 && hdr.has_alpha
+
+    let dec = decode_rgba_premul(svg_doc, 0u32)?
+    assert dec.format == .Svg && dec.w == 16u32 && dec.h == 12u32
+    assert dec.pixels.len() == 16u64 * 12u64 * 4u64
+
+    // Left half pixel (2, 6): opaque red [255, 0, 0, 255]
+    let left_at = (6u64 * 16u64 + 2u64) * 4u64
+    assert dec.pixels[left_at] == 255u8
+    assert dec.pixels[left_at + 1u64] == 0u8
+    assert dec.pixels[left_at + 2u64] == 0u8
+    assert dec.pixels[left_at + 3u64] == 255u8
+
+    // Right half pixel (12, 6): 50% green in premultiplied RGBA8 (~[0, 128, 0, 128])
+    let right_at = (6u64 * 16u64 + 12u64) * 4u64
+    assert dec.pixels[right_at] == 0u8
+    assert abs_diff_u8(dec.pixels[right_at + 1u64], 128u8) <= 1u8
+    assert dec.pixels[right_at + 2u64] == 0u8
+    assert abs_diff_u8(dec.pixels[right_at + 3u64], 128u8) <= 1u8
+
+    // Roundtrip SVG raster through PNG -> decode_rgba_premul
+    let png = encode_png(dec.pixels.view_of(), dec.w, dec.h)?
+    let png_dec = decode_rgba_premul(png.view_of(), 0u32)?
+    assert_premul_close(dec.pixels.view_of(), png_dec.pixels.view_of(), 0u8)
+}
+
+test "vk_image_* C-ABI functions handle probe, decode_into, buffer-too-small sizing, max_side limits, and non-image rejection" {
+    let src = make_test_premul(10u32, 6u32, false)
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+
+    // Buffer too small returns negative exact byte count needed
+    let tiny: [u8; 4] = [0u8; 4]
+    let need_neg = vk_image_encode_webp(src.view_of(), 10u32, 6u32, mut tiny)
+    assert need_neg < 0i64
+
+    let webp_len = vk_image_encode_webp(src.view_of(), 10u32, 6u32, mut buf.slice_mut(0, 4096u64))
+    assert webp_len == -need_neg
+    let webp_slice = buf.view_of()[0..webp_len.to_u64()]
+
+    // Inspect via C-ABI
+    let hdr_abi: [u8; 16] = [0u8; 16]
+    assert vk_image_inspect(webp_slice, 0u32, mut hdr_abi) == VK_IMAGE_OK
+    assert std.bytes.load_u32_le(hdr_abi, 0u64) == 10u32
+    assert std.bytes.load_u32_le(hdr_abi, 4u64) == 6u32
+    assert hdr_abi[8] == ImageFormat.Webp.code()
+
+    // max_side limit enforcement
+    assert vk_image_inspect(webp_slice, 8u32, mut hdr_abi) == VK_IMAGE_PIXEL_LIMIT
+
+    // Decode into undersized pixel buffer populates meta and returns VK_IMAGE_BUFFER_TOO_SMALL
+    let meta: [u32; 3] = [0u32; 3]
+    let small_px: [u8; 16] = [0u8; 16]
+    assert vk_image_decode_premul_into(webp_slice, 0u32, mut small_px, mut meta) == VK_IMAGE_BUFFER_TOO_SMALL
+    assert meta[0] == 10u32 && meta[1] == 6u32 && meta[2] == ImageFormat.Webp.code().to_u32()
+
+    // Decode into exact pixel buffer
+    let out_px: Vec<u8> = Vec.filled(10u64 * 6u64 * 4u64, 0u8)
+    assert vk_image_decode_premul_into(webp_slice, 0u32, mut out_px.slice_mut(0, out_px.len()), mut meta) == VK_IMAGE_OK
+    assert out_px == src
+
+    // Non-image inputs (corrupt PNG, HTML document, empty slice, random garbage) must NOT fall through to a fake 300x150 SVG
+    let html: [u8] = "<!DOCTYPE html><html><body><svg width='10' height='10'/></body></html>"
+    assert vk_image_inspect(html, 0u32, mut hdr_abi) != VK_IMAGE_OK
+    let bad_png: [u8; 10] = [0x89u8, 'P', 'N', 'G', '\r', '\n', 0x1Au8, '\n', 0u8, 0u8]
+    assert vk_image_inspect(bad_png, 0u32, mut hdr_abi) != VK_IMAGE_OK
+    let empty: [u8; 0] = []
+    assert vk_image_inspect(empty, 0u32, mut hdr_abi) != VK_IMAGE_OK
+}
+
+test "property: randomized premultiplied images roundtrip PNG/WebP/BMP/QOI and adversarial bytes never trap" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let w = random.uint_span(1u64, 8u64).to_u32()
+    let h = random.uint_span(1u64, 8u64).to_u32()
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for _ in 0..(w.to_u64() * h.to_u64()) {
+        px.push(random.uint_span(0u64, 255u64).to_u8())
+        px.push(random.uint_span(0u64, 255u64).to_u8())
+        px.push(random.uint_span(0u64, 255u64).to_u8())
+        px.push(random.uint_span(0u64, 255u64).to_u8())
+    }
+    premultiply_in_place(mut px.slice_mut(0, px.len()))
+
+    let png = encode_png(px.view_of(), w, h)?
+    let webp = encode_webp(px.view_of(), w, h)?
+    let bmp = encode_bmp(px.view_of(), w, h)?
+    let qoi = encode_qoi(px.view_of(), w, h)?
+    assert decode_rgba_premul(png.view_of(), 0u32)?.pixels == px
+    assert decode_rgba_premul(webp.view_of(), 0u32)?.pixels == px
+    assert decode_rgba_premul(bmp.view_of(), 0u32)?.pixels == px
+    assert decode_rgba_premul(qoi.view_of(), 0u32)?.pixels == px
+
+    // Adversarial byte fuzzing against vk_image_inspect and vk_image_decode_premul_into
+    let fuzz_len = random.uint_span(0u64, 64u64)
+    let fuzz: Vec<u8> = Vec.with_capacity(fuzz_len)
+    for _ in 0..fuzz_len { fuzz.push(random.uint_span(0u64, 255u64).to_u8()) }
+    let hdr_abi: [u8; 16] = [0u8; 16]
+    let meta: [u32; 3] = [0u32; 3]
+    let scratch: [u8; 256] = [0u8; 256]
+    let _ = vk_image_inspect(fuzz.view_of(), 32u32, mut hdr_abi)
+    let _ = vk_image_decode_premul_into(fuzz.view_of(), 32u32, mut scratch, mut meta)
+}
+
+pub fn bench_image_png_roundtrip_64x64(mut b: std.perf.Bencher) -> u64 {
+    let src = make_test_premul(64u32, 64u32, false)
+    let dec_buf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        let encoded: Vec<u8> = encode_png(src.view_of(), 64u32, 64u32) catch {
+            ImageError.Malformed | ImageError.Unsupported | ImageError.PixelLimit { .. } | ImageError.BufferTooSmall { .. } => [],
+        }
+        let hdr_opt: Option<ImageHeader> = try {
+            .Some(decode_rgba_premul_into(encoded.view_of(), 0u32, mut dec_buf.slice_mut(0, dec_buf.len()))?)
+        } catch {
+            ImageError.Malformed | ImageError.Unsupported | ImageError.PixelLimit { .. } | ImageError.BufferTooSmall { .. } => .None,
+        }
+        let w = match hdr_opt { .Some(h) => h.w.to_u64(), .None => 0u64 }
+        acc = acc.wrapping_add(encoded.len()).wrapping_add(w).wrapping_add(dec_buf[128u64].to_u64())
+    }
+    acc
+}

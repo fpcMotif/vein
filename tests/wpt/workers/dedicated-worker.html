@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Dedicated Workers: isolation, transferables, MessagePort handoff, module workers, and termination</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+"use strict";
+
+function blobWorker(code, options) {
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  return new Worker(url, options);
+}
+
+function nextMessage(target) {
+  return new Promise((resolve, reject) => {
+    target.addEventListener("message", (e) => resolve(e.data), { once: true });
+    target.addEventListener("error", (e) => reject(new Error(e.message || "worker error")), { once: true });
+    if (typeof target.start === "function") target.start();
+  });
+}
+
+promise_test(async (t) => {
+  const w = blobWorker(
+    `postMessage({
+      hasDocument: typeof document !== "undefined",
+      hasWindow: typeof window !== "undefined",
+      selfIsGlobal: self === globalThis,
+      workerName: self.name,
+      hasImportScripts: typeof importScripts === "function"
+    });`,
+    { name: "vein-worker-1" }
+  );
+  t.add_cleanup(() => w.terminate());
+
+  const info = await nextMessage(w);
+  assert_false(info.hasDocument, "Worker global scope has no document");
+  assert_false(info.hasWindow, "Worker global scope has no window");
+  assert_true(info.selfIsGlobal, "self === globalThis inside Worker");
+  assert_equals(info.workerName, "vein-worker-1");
+  assert_true(info.hasImportScripts);
+}, "Dedicated Worker global environment isolation and options.name");
+
+promise_test(async (t) => {
+  const w = blobWorker(`onmessage = (e) => {
+    const view = new Uint8Array(e.data.buf);
+    view[0] = 99;
+    postMessage({ len: view.byteLength, buf: e.data.buf }, [e.data.buf]);
+  };`);
+  t.add_cleanup(() => w.terminate());
+
+  const ab = new Uint8Array(4096).fill(7).buffer;
+  w.postMessage({ buf: ab }, [ab]);
+  assert_equals(ab.byteLength, 0, "Main-thread ArrayBuffer detached immediately upon transfer");
+
+  const reply = await nextMessage(w);
+  assert_equals(reply.len, 4096);
+  assert_equals(new Uint8Array(reply.buf)[0], 99);
+}, "Transferring ArrayBuffer to Worker and back with zero-copy detachment");
+
+promise_test(async (t) => {
+  const producer = blobWorker(`onmessage = (e) => { e.ports[0].postMessage("direct-peer-ping"); };`);
+  const consumer = blobWorker(`onmessage = (e) => {
+    e.ports[0].onmessage = (m) => postMessage("received:" + m.data);
+  };`);
+  t.add_cleanup(() => {
+    producer.terminate();
+    consumer.terminate();
+  });
+
+  const ch = new MessageChannel();
+  consumer.postMessage(null, [ch.port2]);
+  producer.postMessage(null, [ch.port1]);
+
+  const out = await nextMessage(consumer);
+  assert_equals(out, "received:direct-peer-ping");
+}, "Transferring MessageChannel ports for direct Worker-to-Worker communication");
+
+promise_test(async (t) => {
+  const modWorker = new Worker(
+    "data:text/javascript,import { v } from 'data:text/javascript,export const v = 21;'; postMessage(v * 2);",
+    { type: "module" }
+  );
+  t.add_cleanup(() => modWorker.terminate());
+
+  const val = await nextMessage(modWorker);
+  assert_equals(val, 42);
+}, "Module Worker ({ type: 'module' }) evaluates static ES module imports");
+
+promise_test(async (t) => {
+  const bc = new BroadcastChannel("worker-bridge");
+  const w = blobWorker(`
+    const bc = new BroadcastChannel("worker-bridge");
+    bc.onmessage = (e) => bc.postMessage({ doubled: e.data * 2 });
+    postMessage("listening");
+  `);
+  t.add_cleanup(() => {
+    bc.close();
+    w.terminate();
+  });
+
+  assert_equals(await nextMessage(w), "listening");
+  const replyPromise = nextMessage(bc);
+  bc.postMessage(19);
+  const reply = await replyPromise;
+  assert_equals(reply.doubled, 38);
+}, "BroadcastChannel bridges Window and Dedicated Worker heaps");
+
+promise_test(async () => {
+  const infinite = blobWorker(`postMessage("started"); for (;;) {}`);
+  assert_equals(await nextMessage(infinite), "started");
+  infinite.terminate();
+}, "Worker.prototype.terminate() halts tight infinite loop without hanging page");
+</script>

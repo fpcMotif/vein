@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>DOM Event 3-phase propagation, options, CustomEvent, and Shadow DOM composedPath</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="stage"></div>
+<script>
+"use strict";
+
+function buildChain() {
+  const stage = document.getElementById("stage");
+  stage.replaceChildren();
+  const outer = document.createElement("div");
+  const mid = document.createElement("section");
+  const leaf = document.createElement("button");
+  outer.appendChild(mid);
+  mid.appendChild(leaf);
+  stage.appendChild(outer);
+  return { outer, mid, leaf };
+}
+
+test(() => {
+  const { outer, mid, leaf } = buildChain();
+  const log = [];
+
+  outer.addEventListener("ping", (e) => log.push(`outer-cap:${e.eventPhase}`), true);
+  mid.addEventListener("ping", (e) => log.push(`mid-cap:${e.eventPhase}`), { capture: true });
+  leaf.addEventListener("ping", (e) => log.push(`leaf-cap:${e.eventPhase}`), true);
+  leaf.addEventListener("ping", (e) => log.push(`leaf-bub:${e.eventPhase}`), false);
+  mid.addEventListener("ping", (e) => log.push(`mid-bub:${e.eventPhase}`), false);
+  outer.addEventListener("ping", (e) => log.push(`outer-bub:${e.eventPhase}`), false);
+
+  leaf.dispatchEvent(new Event("ping", { bubbles: true }));
+  assert_array_equals(log, [
+    "outer-cap:1",
+    "mid-cap:1",
+    "leaf-cap:2",
+    "leaf-bub:2",
+    "mid-bub:3",
+    "outer-bub:3",
+  ]);
+}, "3-phase event dispatch order: CAPTURING_PHASE (1) -> AT_TARGET (2) -> BUBBLING_PHASE (3)");
+
+test(() => {
+  const { outer, mid, leaf } = buildChain();
+  const log = [];
+  leaf.addEventListener("nonbubble", () => log.push("leaf"));
+  mid.addEventListener("nonbubble", () => log.push("mid-cap"), true);
+  mid.addEventListener("nonbubble", () => log.push("mid-bub"), false);
+  outer.addEventListener("nonbubble", () => log.push("outer-bub"), false);
+
+  leaf.dispatchEvent(new Event("nonbubble", { bubbles: false }));
+  assert_array_equals(log, ["mid-cap", "leaf"]);
+}, "Non-bubbling Event still runs capture listeners and target listeners only");
+
+test(() => {
+  const { outer, mid, leaf } = buildChain();
+  const log = [];
+  mid.addEventListener("halt", (e) => {
+    log.push("mid-1");
+    e.stopPropagation();
+  });
+  mid.addEventListener("halt", () => log.push("mid-2"));
+  outer.addEventListener("halt", () => log.push("outer"));
+
+  leaf.dispatchEvent(new Event("halt", { bubbles: true }));
+  assert_array_equals(log, ["mid-1", "mid-2"], "stopPropagation allows sibling listeners on same node");
+
+  const immLog = [];
+  mid.addEventListener("imm", (e) => {
+    immLog.push("imm-1");
+    e.stopImmediatePropagation();
+  });
+  mid.addEventListener("imm", () => immLog.push("imm-2"));
+  leaf.dispatchEvent(new Event("imm", { bubbles: true }));
+  assert_array_equals(immLog, ["imm-1"], "stopImmediatePropagation blocks remaining listeners on same node");
+}, "Event.stopPropagation() vs Event.stopImmediatePropagation()");
+
+test(() => {
+  const et = new EventTarget();
+  const cancelableEv = new Event("act", { cancelable: true });
+  const nonCancelableEv = new Event("act", { cancelable: false });
+  et.addEventListener("act", (e) => e.preventDefault());
+
+  assert_false(et.dispatchEvent(cancelableEv), "dispatchEvent returns false when cancelable event is canceled");
+  assert_true(cancelableEv.defaultPrevented);
+
+  assert_true(et.dispatchEvent(nonCancelableEv), "preventDefault is a no-op when cancelable is false");
+  assert_false(nonCancelableEv.defaultPrevented);
+}, "Event.preventDefault() and cancelable invariant");
+
+test(() => {
+  const et = new EventTarget();
+  let count = 0;
+  et.addEventListener("once-ev", () => count++, { once: true });
+  et.dispatchEvent(new Event("once-ev"));
+  et.dispatchEvent(new Event("once-ev"));
+  assert_equals(count, 1);
+
+  const ac = new AbortController();
+  let sigCount = 0;
+  et.addEventListener("sig-ev", () => sigCount++, { signal: ac.signal });
+  et.dispatchEvent(new Event("sig-ev"));
+  ac.abort();
+  et.dispatchEvent(new Event("sig-ev"));
+  assert_equals(sigCount, 1, "Aborting listener signal removes listener");
+}, "addEventListener { once: true } and { signal } options");
+
+test(() => {
+  const et = new EventTarget();
+  let received = null;
+  et.addEventListener("payload", (e) => {
+    received = e.detail;
+  });
+  const payloadObj = { ok: true, items: [1, 2, 3] };
+  et.dispatchEvent(new CustomEvent("payload", { detail: payloadObj }));
+  assert_equals(received, payloadObj);
+  assert_equals(new CustomEvent("empty").detail, null, "CustomEvent detail defaults to null");
+}, "CustomEvent carries arbitrary detail reference and defaults detail to null");
+
+test(() => {
+  const { outer } = buildChain();
+  const sr = outer.attachShadow({ mode: "open" });
+  const innerBtn = document.createElement("button");
+  sr.appendChild(innerBtn);
+
+  let outerSawUncomposed = false;
+  let outerTarget = null;
+  let innerPathLen = 0;
+
+  outer.addEventListener("secret", () => {
+    outerSawUncomposed = true;
+  });
+  innerBtn.dispatchEvent(new Event("secret", { bubbles: true, composed: false }));
+  assert_false(outerSawUncomposed, "composed: false stops event at ShadowRoot boundary");
+
+  innerBtn.addEventListener("public", (e) => {
+    innerPathLen = e.composedPath().length;
+  });
+  outer.addEventListener("public", (e) => {
+    outerTarget = e.target;
+  });
+  innerBtn.dispatchEvent(new Event("public", { bubbles: true, composed: true }));
+  assert_equals(outerTarget, outer, "Event.target retargets to shadow host outside shadow tree");
+  assert_greater_than(innerPathLen, 3, "composedPath() inside open shadow root includes full ancestor chain");
+}, "Shadow DOM event retargeting and composed vs non-composed boundary behavior");
+</script>

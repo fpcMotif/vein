@@ -1,0 +1,832 @@
+//! Pure-Blood Node.js CommonJS & ES Module resolver (`vk_node_resolve`) over `std.sys.Fs`.
+namespace veinkit
+
+/// Resolution outcome category.
+@derive(Copy, Eq, Show)
+pub enum ResolveKind {
+    NotFound
+    Builtin
+    File
+}
+
+/// Resolved file module format.
+@derive(Copy, Eq, Show)
+pub enum ModuleFormat {
+    None
+    Cjs
+    Esm
+    Json
+}
+
+/// Complete Node.js module resolution result.
+@derive(Eq, Show)
+pub struct Resolved {
+    pub kind: ResolveKind
+    pub path: str
+    pub format: ModuleFormat
+}
+
+priv fn not_found() -> Resolved {
+    Resolved { kind: .NotFound, path: "", format: .None }
+}
+
+/// Returns true if `name` is a standard Node.js built-in module accessible both bare (`'fs'`) and with `'node:fs'`.
+pub fn is_bare_node_builtin(name: str) -> bool {
+    match name {
+        "assert" | "assert/strict" | "async_hooks" | "buffer" | "child_process" | "cluster"
+        | "console" | "constants" | "crypto" | "dgram" | "diagnostics_channel" | "dns"
+        | "dns/promises" | "domain" | "events" | "fs" | "fs/promises" | "http" | "http2"
+        | "https" | "inspector" | "inspector/promises" | "module" | "net" | "os" | "path"
+        | "path/posix" | "path/win32" | "perf_hooks" | "process" | "punycode" | "querystring"
+        | "readline" | "readline/promises" | "repl" | "stream" | "stream/consumers"
+        | "stream/promises" | "stream/web" | "string_decoder" | "sys" | "timers"
+        | "timers/promises" | "tls" | "trace_events" | "tty" | "url" | "util" | "util/types"
+        | "v8" | "vm" | "worker_threads" | "zlib" => true
+        _ => false
+    }
+}
+
+/// Returns true if `name` is a `node:`-prefix-only built-in module (Node 22: `node:sqlite`, `node:test`, `node:sea`, `node:wasi`).
+pub fn is_prefixed_only_node_builtin(name: str) -> bool {
+    match name {
+        "sqlite" | "test" | "test/reporters" | "sea" | "wasi" => true
+        _ => false
+    }
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10u8)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Decodes a `file://` URL into a POSIX filesystem path, rejecting encoded path separators (`%2F`, `%5C`) and NUL (`%00`).
+pub fn file_url_to_path(url: str) -> Option<str> {
+    if !url.starts_with("file://") {
+        return .None
+    }
+    let rest = url[7..url.len()]
+    let raw_path = if rest.starts_with("localhost/") {
+        rest[9..rest.len()]
+    } else if rest.starts_with("/") {
+        rest
+    } else {
+        return .None
+    }
+    // Strip query `?` or hash `#` if present on a module URL? Note: `fileURLToPath` operates on pathname;
+    // stop before `?` or `#` when converting module URL to filesystem path.
+    let b: [u8] = raw_path
+    let stop = b.len()
+    let k: u64 = 0
+    while k < b.len() {
+        if b[k] == '?' || b[k] == '#' {
+            stop = k
+            break
+        }
+        k += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(stop)
+    let i: u64 = 0
+    while i < stop {
+        if b[i] == '%' {
+            if i + 2 >= stop {
+                return .None
+            }
+            let .Some(hi) = hex_nibble(b[i + 1]) else { return .None }
+            let .Some(lo) = hex_nibble(b[i + 2]) else { return .None }
+            let decoded = (hi << 4u8) | lo
+            // Per Node.js WHATWG fileURLToPath spec: forbid `%00`, `%2F` (`/`), `%5C` (`\`)
+            if decoded == 0u8 || decoded == '/' || decoded == '\\' {
+                return .None
+            }
+            out.push_byte(decoded)
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    let s = out.into_str() catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+/// Follows symlinks to determine whether `path` is a regular file or directory.
+priv fn stat_followed_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    match st.kind {
+        .File => .Some(.File)
+        .Dir => .Some(.Dir)
+        .Symlink => {
+            let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+            let rst = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return .None }
+            if rst.kind == .File || rst.kind == .Dir {
+                .Some(rst.kind)
+            } else {
+                .None
+            }
+        }
+        .Other => .None
+    }
+}
+
+@inline
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    stat_followed_kind(path) == .Some(std.sys.FileKind.File)
+}
+
+@inline
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    stat_followed_kind(path) == .Some(std.sys.FileKind.Dir)
+}
+
+priv fn realpath_or_norm(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => std.path.normalize(path) }
+}
+
+priv fn posix_parent(p: str) -> Option<str> {
+    let norm = std.path.normalize(p)
+    if norm == "/" || norm == "." || norm.is_empty() {
+        return .None
+    }
+    let .Some(par_v) = std.path.parent_view(norm) else { return .None }
+    let par = par_v.to_owned()
+    if par == norm {
+        .None
+    } else {
+        .Some(par)
+    }
+}
+
+priv fn is_node_modules_dir(p: str) -> bool {
+    if std.path.file_name_view(p) is .Some(name) {
+        name == "node_modules"
+    } else {
+        false
+    }
+}
+
+priv fn read_json_file(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if !is_regular_file(path) {
+        return .None
+    }
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let val = std.json.Value.parse(txt) catch { std.json.Bad { .. } => return .None }
+    if !val.is_object() {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Walks upward from `start_dir` stopping BEFORE a `node_modules` boundary, returning `(pkg_dir, package_json)`.
+priv fn find_package_scope(start_dir: str) -> Option<(str, std.json.Value)> needs { std.sys.Fs } {
+    let cur_dir = std.path.normalize(start_dir)
+    while true {
+        if is_node_modules_dir(cur_dir) {
+            return .None
+        }
+        let pjson_path = std.path.join(cur_dir, "package.json")
+        if read_json_file(pjson_path) is .Some(val) {
+            return .Some((cur_dir, val))
+        }
+        let .Some(par) = posix_parent(cur_dir) else { break }
+        cur_dir = par
+    }
+    .None
+}
+
+/// Determines `ModuleFormat` (`.Esm`, `.Cjs`, `.Json`) for a resolved file path per Node.js rules.
+priv fn detect_file_format(file_path: str) -> ModuleFormat needs { std.sys.Fs } {
+    if file_path.ends_with(".mjs") {
+        return .Esm
+    }
+    if file_path.ends_with(".cjs") {
+        return .Cjs
+    }
+    if file_path.ends_with(".json") {
+        return .Json
+    }
+    // For `.js` (or extensionless scripts), consult nearest `package.json` `"type"` field
+    let dir = if std.path.parent_view(file_path) is .Some(pv) { pv.to_owned() } else { "." }
+    if find_package_scope(dir) is .Some((_, pkg)) {
+        if pkg.get_view("type") is .Some(tval) {
+            if tval.as_str() == .Some("module") {
+                return .Esm
+            }
+        }
+    }
+    .Cjs
+}
+
+priv fn finalize_file(path: str) -> Resolved needs { std.sys.Fs } {
+    let real = realpath_or_norm(path)
+    let fmt = detect_file_format(real)
+    Resolved { kind: .File, path: real, format: fmt }
+}
+
+/// Substitutes every `'*'` in `template` with `replacement`.
+priv fn substitute_star(template: str, replacement: str) -> str {
+    let b: [u8] = template
+    let out = std.bytes.Bytes.with_capacity(template.len() + replacement.len() * 2)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '*' {
+            out.push_str(replacement)
+        } else {
+            out.push_byte(b[i])
+        }
+        i += 1
+    }
+    out.into_str() catch { std.Malformed { .. } => template.clone() }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let i: u64 = 0
+    while i < ab.len() {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Validates a relative `"./..."` package target path per Node's `RESOLVE_PACKAGE_TARGET`:
+/// forbids `"."`, `".."`, `"node_modules"` segments, and percent-encoded separators.
+priv fn is_valid_package_rel_target(rel: str) -> bool {
+    if !rel.starts_with("./") || rel.len() <= 2 {
+        return false
+    }
+    let rest = rel[2..rel.len()].clone()
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." || ascii_eq_ignore_case(seg, "node_modules") {
+            return false
+        }
+        if seg.contains("%2f") || seg.contains("%2F") || seg.contains("%5c") || seg.contains("%5C") {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum TargetOutcome {
+    Unmatched
+    Blocked
+    Found
+}
+
+priv struct TargetResult {
+    outcome: TargetOutcome
+    resolved: Resolved
+}
+
+priv fn is_condition_active(cond: str, is_esm: bool) -> bool {
+    if cond == "default" || cond == "node" {
+        return true
+    }
+    if is_esm && cond == "import" {
+        return true
+    }
+    if !is_esm && cond == "require" {
+        return true
+    }
+    false
+}
+
+/// Resolves a target value (`String`, `Object` conditions, `List` fallbacks, or `Null` block)
+/// inside `package.json` `"exports"` or `"imports"`.
+priv fn resolve_package_target(
+    pkg_dir: str,
+    target: std.json.Value,
+    pattern_match: Option<str>,
+    is_imports: bool,
+    is_esm: bool,
+    depth: u32,
+) -> TargetResult needs { std.sys.Fs } {
+    if depth > 16u32 {
+        return TargetResult { outcome: .Blocked, resolved: not_found() }
+    }
+    match target {
+        .Null => TargetResult { outcome: .Blocked, resolved: not_found() }
+        .Str { value } => {
+            let expanded = if pattern_match is .Some(pm) {
+                substitute_star(value, pm)
+            } else {
+                value.clone()
+            }
+            if expanded.starts_with("./") {
+                if !is_valid_package_rel_target(expanded) {
+                    return TargetResult { outcome: .Blocked, resolved: not_found() }
+                }
+                let full = std.path.join(pkg_dir, expanded[2..expanded.len()].clone())
+                if is_regular_file(full) {
+                    return TargetResult { outcome: .Found, resolved: finalize_file(full) }
+                }
+                return TargetResult { outcome: .Blocked, resolved: not_found() }
+            }
+            // In `"imports"`, targets may map to bare packages or `node:*` built-ins!
+            if is_imports && !expanded.starts_with("/") && !expanded.starts_with("../") && !expanded.starts_with("#") {
+                let fake_importer = std.path.join(pkg_dir, "__imports__.js")
+                let sub_res = resolve_inner(expanded, fake_importer, is_esm, depth + 1u32)
+                if sub_res.kind != .NotFound {
+                    return TargetResult { outcome: .Found, resolved: sub_res }
+                }
+            }
+            TargetResult { outcome: .Blocked, resolved: not_found() }
+        }
+        .List { items } => {
+            if items.len() == 0 {
+                return TargetResult { outcome: .Blocked, resolved: not_found() }
+            }
+            let saw_block = false
+            for idx in 0u64..items.len() {
+                let r = resolve_package_target(pkg_dir, items[idx], pattern_match, is_imports, is_esm, depth + 1u32)
+                if r.outcome == .Found {
+                    return r
+                }
+                if r.outcome == .Blocked {
+                    saw_block = true
+                }
+            }
+            let out = if saw_block { TargetOutcome.Blocked } else { TargetOutcome.Unmatched }
+            TargetResult { outcome: out, resolved: not_found() }
+        }
+        .Object { keys, values } => {
+            // Node.js specification: iterate object keys in exact declaration order!
+            for idx in 0u64..keys.len() {
+                let k = keys[idx]
+                if is_condition_active(k, is_esm) {
+                    let r = resolve_package_target(pkg_dir, values[idx], pattern_match, is_imports, is_esm, depth + 1u32)
+                    if r.outcome == .Found || r.outcome == .Blocked {
+                        return r
+                    }
+                }
+            }
+            TargetResult { outcome: .Unmatched, resolved: not_found() }
+        }
+        _ => TargetResult { outcome: .Blocked, resolved: not_found() }
+    }
+}
+
+/// Finds single `'*'` index in `key`, returning `.None` if zero or multiple `'*'` exist.
+priv fn single_star_index(key: str) -> Option<u64> {
+    let b: [u8] = key
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '*' {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+/// Resolves `match_key` against a subpath map (`"."`/`"./*"` in `"exports"`, or `"#..."` in `"imports"`).
+priv fn resolve_imports_exports_map(
+    pkg_dir: str,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    match_key: str,
+    is_imports: bool,
+    is_esm: bool,
+    depth: u32,
+) -> Resolved from {} needs { std.sys.Fs } {
+    // 1. Exact non-wildcard key match
+    for idx in 0u64..keys.len() {
+        let k = keys[idx]
+        if k == match_key && !k.contains("*") {
+            let r = resolve_package_target(pkg_dir, values[idx], .None, is_imports, is_esm, depth)
+            if r.outcome == .Found {
+                return r.resolved
+            }
+            return not_found()
+        }
+    }
+
+    // 2. Wildcard `'./*'` / `'#*'` pattern match ordered by Node's `PATTERN_KEY_COMPARE`
+    let best_idx: Option<u64> = .None
+    let best_prefix_len: u64 = 0
+    let best_key_len: u64 = 0
+    let best_match = ""
+
+    for idx in 0u64..keys.len() {
+        let k = keys[idx]
+        if single_star_index(k) is .Some(star_pos) {
+            let prefix = k[0..star_pos]
+            let suffix = k[star_pos + 1 .. k.len()]
+            if match_key.len() >= prefix.len() + suffix.len() && match_key.starts_with(prefix) && match_key.ends_with(suffix) {
+                let is_better = if best_idx.is_none() {
+                    true
+                } else if prefix.len() > best_prefix_len {
+                    true
+                } else if prefix.len() == best_prefix_len && k.len() > best_key_len {
+                    true
+                } else {
+                    false
+                }
+                if is_better {
+                    best_idx = .Some(idx)
+                    best_prefix_len = prefix.len()
+                    best_key_len = k.len()
+                    best_match = match_key[prefix.len() .. match_key.len() - suffix.len()].clone()
+                }
+            }
+        }
+    }
+
+    if best_idx is .Some(bidx) {
+        let r = resolve_package_target(pkg_dir, values[bidx], .Some(best_match), is_imports, is_esm, depth)
+        if r.outcome == .Found {
+            return r.resolved
+        }
+    }
+    not_found()
+}
+
+/// Resolves `subpath` (`"."` or `"./..."`) against `package.json` `"exports"` value.
+priv fn resolve_package_exports(
+    pkg_dir: str,
+    exports_val: std.json.Value,
+    subpath: str,
+    is_esm: bool,
+    depth: u32,
+) -> Resolved needs { std.sys.Fs } {
+    match exports_val {
+        .Null => not_found()
+        .Str { .. } | .List { .. } => {
+            if subpath != "." {
+                return not_found()
+            }
+            let r = resolve_package_target(pkg_dir, exports_val, .None, false, is_esm, depth)
+            if r.outcome == .Found { r.resolved } else { not_found() }
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                return not_found()
+            }
+            // Distinguish subpath map (keys start with `'.'`) vs top-level conditions sugar (`{ "import": ..., "require": ... }`)
+            let has_subpath_keys = keys[0].starts_with(".")
+            if has_subpath_keys {
+                resolve_imports_exports_map(pkg_dir, keys, values, subpath, false, is_esm, depth)
+            } else {
+                if subpath != "." {
+                    return not_found()
+                }
+                let r = resolve_package_target(pkg_dir, exports_val, .None, false, is_esm, depth)
+                if r.outcome == .Found { r.resolved } else { not_found() }
+            }
+        }
+        _ => not_found()
+    }
+}
+
+/// Probes `candidate` as an exact file or with standard extensions (`.js`, `.mjs`, `.cjs`, `.json`).
+priv fn load_as_file(candidate: str, is_esm: bool) -> Option<Resolved> needs { std.sys.Fs } {
+    if is_regular_file(candidate) {
+        return .Some(finalize_file(candidate))
+    }
+    let exts = if is_esm {
+        [".mjs", ".js", ".cjs", ".json"]
+    } else {
+        [".js", ".cjs", ".json", ".mjs"]
+    }
+    for ext in exts {
+        let with_ext = "$candidate$ext"
+        if is_regular_file(with_ext) {
+            return .Some(finalize_file(with_ext))
+        }
+    }
+    .None
+}
+
+/// Probes directory index files (`index.js`, `index.mjs`, `index.cjs`, `index.json`).
+priv fn load_index(dir: str, is_esm: bool) -> Option<Resolved> needs { std.sys.Fs } {
+    let names = if is_esm {
+        ["index.mjs", "index.js", "index.cjs", "index.json"]
+    } else {
+        ["index.js", "index.cjs", "index.json", "index.mjs"]
+    }
+    for nm in names {
+        let idx_path = std.path.join(dir, nm)
+        if is_regular_file(idx_path) {
+            return .Some(finalize_file(idx_path))
+        }
+    }
+    .None
+}
+
+/// Probes `dir` via `dir/package.json` (`"exports"` or `"main"`) and `dir/index.*`.
+priv fn load_as_directory(dir: str, is_esm: bool, depth: u32) -> Option<Resolved> needs { std.sys.Fs } {
+    if !is_directory(dir) {
+        return .None
+    }
+    let pjson_path = std.path.join(dir, "package.json")
+    if read_json_file(pjson_path) is .Some(pkg) {
+        if pkg.get_view("exports") is .Some(exp_val) {
+            let r = resolve_package_exports(dir, exp_val.clone(), ".", is_esm, depth)
+            if r.kind != .NotFound {
+                return .Some(r)
+            }
+            return .None
+        }
+        if pkg.get_view("main") is .Some(main_val) {
+            if main_val.as_str() is .Some(main_str) {
+                if !main_str.is_empty() {
+                    let main_target = std.path.normalize(std.path.join(dir, main_str))
+                    if load_as_file(main_target, is_esm) is .Some(found) {
+                        return .Some(found)
+                    }
+                    if load_index(main_target, is_esm) is .Some(found_idx) {
+                        return .Some(found_idx)
+                    }
+                }
+            }
+        }
+    }
+    load_index(dir, is_esm)
+}
+
+priv fn load_file_or_dir(target: str, force_dir: bool, is_esm: bool, depth: u32) -> Resolved needs { std.sys.Fs } {
+    let norm = std.path.normalize(target)
+    if !force_dir {
+        if load_as_file(norm, is_esm) is .Some(r) {
+            return r
+        }
+    }
+    if load_as_directory(norm, is_esm, depth) is .Some(r) {
+        return r
+    }
+    not_found()
+}
+
+/// Splits a bare package specifier (`"pkg"`, `"pkg/a/b"`, `"@scope/pkg"`, `"@scope/pkg/a/b"`) into `(pkg_name, subpath)`.
+priv fn split_bare_specifier(spec: str) -> Option<(str, str)> from {} {
+    if spec.is_empty() {
+        return .None
+    }
+    if spec.starts_with("@") {
+        let slash1 = spec.find("/") catch { std.NotFound { .. } => return .None }
+        if slash1 <= 1 || slash1 + 1 >= spec.len() {
+            return .None
+        }
+        let slash2_opt: Option<u64> = try { .Some(spec.find_from("/", slash1 + 1)?) } catch { std.NotFound { .. } => .None }
+        if slash2_opt is .Some(slash2) {
+            let pkg_name = spec[0..slash2].clone()
+            let sub = "./${spec[slash2 + 1 .. spec.len()]}"
+            return .Some((pkg_name, sub))
+        }
+        return .Some((spec.clone(), "."))
+    }
+    let slash_opt: Option<u64> = try { .Some(spec.find("/")?) } catch { std.NotFound { .. } => .None }
+    if slash_opt is .Some(slash) {
+        if slash == 0 {
+            return .None
+        }
+        let pkg_name = spec[0..slash].clone()
+        let sub = "./${spec[slash + 1 .. spec.len()]}"
+        return .Some((pkg_name, sub))
+    }
+    .Some((spec.clone(), "."))
+}
+
+/// Resolves importer string (filesystem path, directory with trailing `/`, `file://` URL, or empty) into its base directory.
+priv fn importer_base_dir(importer: str) -> str needs { std.sys.Fs } {
+    if importer.is_empty() {
+        return "/"
+    }
+    let clean = if importer.starts_with("file://") {
+        file_url_to_path(importer) ?? "/"
+    } else {
+        importer.clone()
+    }
+    let norm = std.path.normalize(clean)
+    if clean.ends_with("/") || is_directory(clean) {
+        return norm
+    }
+    if std.path.parent_view(norm) is .Some(pv) {
+        pv.to_owned()
+    } else {
+        "/"
+    }
+}
+
+priv fn resolve_inner(specifier: str, importer: str, is_esm: bool, depth: u32) -> Resolved needs { std.sys.Fs } {
+    if specifier.is_empty() || depth > 16u32 {
+        return not_found()
+    }
+
+    // 1. `node:*` prefixed built-in modules
+    if specifier.starts_with("node:") {
+        let sub = specifier[5..specifier.len()]
+        if is_bare_node_builtin(sub) || is_prefixed_only_node_builtin(sub) {
+            return Resolved { kind: .Builtin, path: specifier.clone(), format: .None }
+        }
+        return not_found()
+    }
+
+    // 2. `file://` URL specifiers
+    if specifier.starts_with("file://") {
+        let .Some(file_path) = file_url_to_path(specifier) else { return not_found() }
+        let force_dir = file_path.ends_with("/") && file_path.len() > 1
+        return load_file_or_dir(file_path, force_dir, is_esm, depth)
+    }
+
+    // Reject other URL schemes (`http://`, `https://`, `data:`)
+    if specifier.contains("://") || specifier.starts_with("data:") {
+        return not_found()
+    }
+
+    let base_dir = importer_base_dir(importer)
+
+    // 3. Absolute paths (`/foo/bar`)
+    if specifier.starts_with("/") {
+        let force_dir = specifier.ends_with("/") && specifier.len() > 1
+        return load_file_or_dir(specifier, force_dir, is_esm, depth)
+    }
+
+    // 4. Relative paths (`.`, `..`, `./...`, `../...`)
+    if specifier == "." || specifier == ".." || specifier.starts_with("./") || specifier.starts_with("../") {
+        let force_dir = specifier == "." || specifier == ".." || specifier.ends_with("/")
+        let joined = std.path.join(base_dir, specifier)
+        return load_file_or_dir(joined, force_dir, is_esm, depth)
+    }
+
+    // 5. `#imports` subpath imports via nearest `package.json` `"imports"`
+    if specifier.starts_with("#") {
+        if specifier == "#" || specifier.starts_with("#/") {
+            return not_found()
+        }
+        let .Some((pkg_dir, pkg_json)) = find_package_scope(base_dir) else { return not_found() }
+        let .Some(imp_val) = pkg_json.get_view("imports") else { return not_found() }
+        match imp_val.clone() {
+            .Object { keys, values } => {
+                return resolve_imports_exports_map(pkg_dir, keys, values, specifier, true, is_esm, depth)
+            }
+            _ => return not_found()
+        }
+    }
+
+    // 6. Bare Node.js built-in modules (`fs`, `path`, `fs/promises`, etc.)
+    if is_bare_node_builtin(specifier) {
+        let bpath = if is_esm { "node:$specifier" } else { specifier.clone() }
+        return Resolved { kind: .Builtin, path: bpath, format: .None }
+    }
+
+    // 7. Bare package resolution (`pkg`, `pkg/sub`, `@scope/pkg`, `@scope/pkg/sub`)
+    let .Some((pkg_name, subpath)) = split_bare_specifier(specifier) else { return not_found() }
+
+    // 7a. Package self-reference (when nearest `package.json` has `"name" == pkg_name` and `"exports"`)
+    if find_package_scope(base_dir) is .Some((scope_dir, scope_json)) {
+        if scope_json.get_view("name") is .Some(nval) {
+            if nval.as_str() == .Some(pkg_name.clone()) {
+                if scope_json.get_view("exports") is .Some(exp_val) {
+                    return resolve_package_exports(scope_dir, exp_val.clone(), subpath, is_esm, depth)
+                }
+            }
+        }
+    }
+
+    // 7b. Walk `node_modules` upward from `base_dir` to `/`
+    let cur_dir = base_dir
+    while true {
+        if !is_node_modules_dir(cur_dir) {
+            let nm_pkg_dir = std.path.join(std.path.join(cur_dir, "node_modules"), pkg_name)
+            if is_directory(nm_pkg_dir) {
+                let pjson_path = std.path.join(nm_pkg_dir, "package.json")
+                if read_json_file(pjson_path) is .Some(pkg_json) {
+                    // If `"exports"` is defined, it strictly encapsulates the package (no outer fallback!)
+                    if pkg_json.get_view("exports") is .Some(exp_val) {
+                        return resolve_package_exports(nm_pkg_dir, exp_val.clone(), subpath, is_esm, depth)
+                    }
+                    if subpath == "." {
+                        let resolved = load_as_directory(nm_pkg_dir, is_esm, depth)
+                        if resolved is .Some(r) {
+                            return r
+                        }
+                    } else {
+                        let sub_rel = subpath[2..subpath.len()].clone()
+                        let force_dir = sub_rel.ends_with("/")
+                        let target = std.path.join(nm_pkg_dir, sub_rel)
+                        let r = load_file_or_dir(target, force_dir, is_esm, depth)
+                        if r.kind != .NotFound {
+                            return r
+                        }
+                    }
+                } else {
+                    // Legacy directory in `node_modules` without `package.json`
+                    let target = if subpath == "." {
+                        nm_pkg_dir
+                    } else {
+                        std.path.join(nm_pkg_dir, subpath[2..subpath.len()].clone())
+                    }
+                    let force_dir = subpath == "." || subpath.ends_with("/")
+                    let r = load_file_or_dir(target, force_dir, is_esm, depth)
+                    if r.kind != .NotFound {
+                        return r
+                    }
+                }
+            }
+        }
+        let .Some(par) = posix_parent(cur_dir) else { break }
+        cur_dir = par
+    }
+
+    not_found()
+}
+
+/// Resolves a Node.js CommonJS (`is_esm = false`) or ES Module (`is_esm = true`) specifier relative to `importer`.
+pub fn node_resolve(specifier: str, importer: str, is_esm: bool) -> Resolved needs { std.sys.Fs } {
+    resolve_inner(specifier, importer, is_esm, 0u32)
+}
+
+// ============================================================================
+// C ABI Export (`vk_node_resolve`)
+// ============================================================================
+
+priv fn format_code(fmt: ModuleFormat) -> u64 {
+    match fmt {
+        .None => 0u64
+        .Cjs => 1u64
+        .Esm => 2u64
+        .Json => 3u64
+    }
+}
+
+/// C ABI: `int32_t vk_node_resolve(const uint8_t *spec, size_t spec_len, const uint8_t *importer, size_t importer_len, uint32_t is_esm, uint8_t *out_path, size_t out_path_cap, uint64_t *out_meta, size_t out_meta_cap)`
+/// `out_meta` must have length >= 2:
+/// - `out_meta[0]`: exact byte length of `resolved_path`
+/// - `out_meta[1]`: format (`0` = none/builtin, `1` = `cjs`, `2` = `esm`, `3` = `json`)
+/// Returns:
+/// - `0`: `not_found`
+/// - `1`: `builtin` (`out_path[0..out_meta[0]]` holds canonical builtin name, e.g. `"fs"` or `"node:fs"`)
+/// - `2`: `file` (`out_path[0..out_meta[0]]` holds canonical resolved path, `out_meta[1]` holds format)
+/// - `3`: `out_path` buffer too small (`out_meta[0]` holds required byte length)
+/// - `-1`: invalid UTF-8 input or `out_meta.len() < 2`
+@export("vk_node_resolve")
+pub fn vk_node_resolve(
+    specifier: [u8],
+    importer: [u8],
+    is_esm: u32,
+    mut out_path: [u8],
+    mut out_meta: [u64],
+) -> i32 {
+    if out_meta.len() < 2 {
+        return -1i32
+    }
+    let spec_str = std.text.from_utf8_slice(specifier) catch {
+        std.Malformed { .. } => {
+            out_meta[0] = 0
+            out_meta[1] = 0
+            return -1i32
+        }
+    }
+    let imp_str = std.text.from_utf8_slice(importer) catch {
+        std.Malformed { .. } => {
+            out_meta[0] = 0
+            out_meta[1] = 0
+            return -1i32
+        }
+    }
+    let res = provide { std.sys.SystemFs } {
+        node_resolve(spec_str, imp_str, is_esm != 0u32)
+    }
+    out_meta[1] = format_code(res.format)
+    match res.kind {
+        .NotFound => {
+            out_meta[0] = 0
+            0i32
+        }
+        .Builtin | .File => {
+            let pb: [u8] = res.path
+            out_meta[0] = pb.len()
+            if out_path.len() < pb.len() {
+                return 3i32
+            }
+            let i: u64 = 0
+            while i < pb.len() {
+                out_path[i] = pb[i]
+                i += 1
+            }
+            if res.kind == .Builtin { 1i32 } else { 2i32 }
+        }
+    }
+}

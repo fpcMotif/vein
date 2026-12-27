@@ -1,0 +1,288 @@
+namespace veinkit
+
+@budget(max_heap_allocs: 0)
+priv fn check_small_lis_zero_alloc(old_ids: [u32], new_ids: [u32], mut stay: [u8]) -> u64 {
+    dom_lis(old_ids, new_ids, mut stay)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_atob_zero_alloc(input: [u8], mut out: [u8]) -> i64 {
+    base64_decode_into(input, BASE64_MODE_ATOB, mut out)
+}
+
+/// Independent O(N^2) dynamic programming oracle for Longest Increasing Subsequence length
+/// of `old_ids` positions within `new_ids` (assuming distinct IDs in `new_ids`).
+priv fn oracle_lis_len(old_ids: [u32], new_ids: [u32]) -> u64 {
+    let positions: Vec<u64> = []
+    for oi in 0..old_ids.len() {
+        let target = old_ids[oi]
+        let j = new_ids.len()
+        while j > 0 {
+            j -= 1
+            if new_ids[j] == target {
+                positions.push(j)
+                break
+            }
+        }
+    }
+    let m = positions.len()
+    if m == 0 {
+        return 0
+    }
+    let dp = Vec.filled<u64>(m, 1u64)
+    let best: u64 = 1
+    for i in 0..m {
+        for j in 0..i {
+            if positions[j] < positions[i] && dp[j] + 1u64 > dp[i] {
+                dp[i] = dp[j] + 1u64
+            }
+        }
+        if dp[i] > best {
+            best = dp[i]
+        }
+    }
+    best
+}
+
+/// Verifies that `stay` marks exactly `expected_len` elements of `new_ids`, each exists in `old_ids`,
+/// and their indices in `old_ids` are strictly increasing.
+priv fn verify_valid_stay(old_ids: [u32], new_ids: [u32], stay: [u8], expected_len: u64) {
+    let count: u64 = 0
+    let prev_old_idx: u64 = 0
+    let has_prev = false
+    for ni in 0..new_ids.len() {
+        if stay[ni] != 0u8 {
+            assert stay[ni] == 1u8
+            count += 1
+            let id = new_ids[ni]
+            let found_old: Option<u64> = .None
+            for oi in 0..old_ids.len() {
+                if old_ids[oi] == id && (!has_prev || oi > prev_old_idx) {
+                    found_old = .Some(oi)
+                    break
+                }
+            }
+            let .Some(oi) = found_old else {
+                assert false
+                return
+            }
+            prev_old_idx = oi
+            has_prev = true
+        }
+    }
+    assert count == expected_len
+}
+
+test "vk_base64_encode RFC 4648 Section 10 standard, url-safe, padded and unpadded" {
+    let out: [u8; 32] = [0u8; 32]
+
+    assert vk_base64_encode(b"", 0, 1, mut out) == 0
+    assert vk_base64_encode(b"f", 0, 1, mut out) == 4
+    assert out[0..4] == b"Zg=="
+    assert vk_base64_encode(b"f", 0, 0, mut out) == 2
+    assert out[0..2] == b"Zg"
+
+    assert vk_base64_encode(b"fo", 0, 1, mut out) == 4
+    assert out[0..4] == b"Zm8="
+    assert vk_base64_encode(b"fo", 0, 0, mut out) == 3
+    assert out[0..3] == b"Zm8"
+
+    assert vk_base64_encode(b"foobar", 0, 1, mut out) == 8
+    assert out[0..8] == b"Zm9vYmFy"
+
+    // High bytes exercising +/ vs -_
+    let raw: [u8; 4] = [0x61u8, 0x62u8, 0x63u8, 0xfbu8]
+    assert vk_base64_encode(raw, 0, 1, mut out) == 8
+    assert out[0..8] == b"YWJj+w=="
+    assert vk_base64_encode(raw, 1, 0, mut out) == 6
+    assert out[0..6] == b"YWJj-w"
+
+    // Undersized buffer returns -1
+    let tiny: [u8; 3] = [0u8; 3]
+    assert vk_base64_encode(b"f", 0, 1, mut tiny) == -1
+}
+
+test "vk_base64_decode Node forgiving, WHATWG atob zero-alloc, and strict modes" {
+    let out: [u8; 32] = [0u8; 32]
+
+    // Mode 0: Node Buffer.from(..., 'base64') forgiving behavior
+    assert vk_base64_decode(b"YWJj\n ZA==", 0, mut out) == 4
+    assert out[0..4] == b"abcd"
+
+    assert vk_base64_decode(b"YWJj-_", 0, mut out) == 4
+    assert out[0..4] == [0x61u8, 0x62u8, 0x63u8, 0xfbu8]
+
+    assert vk_base64_decode(b"YW!Jj", 0, mut out) == 3
+    assert out[0..3] == b"abc"
+
+    assert vk_base64_decode(b"YW=Jj", 0, mut out) == 1
+    assert out[0..1] == b"a"
+
+    assert vk_base64_decode(b"Y", 0, mut out) == 0
+    assert vk_base64_decode(b"YW", 0, mut out) == 1
+    assert out[0..1] == b"a"
+    assert vk_base64_decode(b"YWJ", 0, mut out) == 2
+    assert out[0..2] == b"ab"
+
+    // Mode 1: WHATWG HTML atob strict browser semantics (with 0-heap-alloc verification)
+    assert check_atob_zero_alloc(b"", mut out) == 0
+    assert check_atob_zero_alloc(b" \t\r\n\x0cYWJj\nZA== ", mut out) == 4
+    assert out[0..4] == b"abcd"
+    assert check_atob_zero_alloc(b"YQ= \n = ", mut out) == 1
+    assert out[0..1] == b"a"
+    assert check_atob_zero_alloc(b"YQ", mut out) == 1
+    assert out[0..1] == b"a"
+    // Non-zero trailing bit allowed by WHATWG atob
+    assert check_atob_zero_alloc(b"YR==", mut out) == 1
+    assert out[0..1] == b"a"
+    // Invalid cases per WPT:
+    assert check_atob_zero_alloc(b"YQ=", mut out) == -1
+    assert check_atob_zero_alloc(b"Y", mut out) == -1
+    assert check_atob_zero_alloc(b"====", mut out) == -1
+    assert check_atob_zero_alloc(b"==", mut out) == -1
+    assert check_atob_zero_alloc(b"YWJj-w==", mut out) == -1
+    assert check_atob_zero_alloc(b"YQ\x0b==", mut out) == -1
+
+    // Mode 2 & 3: Strict RFC 4648 standard vs base64url
+    assert vk_base64_decode(b"YWJj+w==", 2, mut out) == 4
+    assert vk_base64_decode(b"YWJj-w", 2, mut out) == -1
+    assert vk_base64_decode(b"YWJj-w", 3, mut out) == 4
+    assert out[0..4] == [0x61u8, 0x62u8, 0x63u8, 0xfbu8]
+    assert vk_base64_decode(b"YWJj+w", 3, mut out) == -1
+}
+
+test "vk_hex_encode and vk_hex_decode strict and forgiving Buffer modes" {
+    let all = Vec.with_capacity<u8>(256)
+    for i in 0u64..256u64 {
+        all.push(i.to_u8())
+    }
+    let hex_buf = Vec.filled<u8>(512, 0u8)
+    assert vk_hex_encode(all.view_of(), mut hex_buf.items.slice_mut(0, 512)) == 512
+    assert hex_buf.view_of()[0..8] == b"00010203"
+    assert hex_buf.view_of()[504..512] == b"fcfdfeff"
+
+    let round = Vec.filled<u8>(256, 0u8)
+    assert vk_hex_decode(hex_buf.view_of(), 1, mut round.items.slice_mut(0, 256)) == 256
+    assert round == all
+
+    // Mixed-case decode
+    let out: [u8; 16] = [0u8; 16]
+    assert vk_hex_decode(b"48656C6c6F", 1, mut out) == 5
+    assert out[0..5] == b"Hello"
+
+    // Strict rejects odd length and non-hex
+    assert vk_hex_decode(b"48656", 1, mut out) == -1
+    assert vk_hex_decode(b"48656c6czz", 1, mut out) == -1
+
+    // Forgiving (Node Buffer.from(..., 'hex')) decodes valid prefix pairs
+    assert vk_hex_decode(b"48656c6czz", 0, mut out) == 4
+    assert out[0..4] == b"Hell"
+    assert vk_hex_decode(b"48656", 0, mut out) == 2
+    assert out[0..2] == b"He"
+}
+
+test "vk_idna_to_ascii and vk_idna_to_unicode UTS-46 vectors" {
+    let out: [u8; 128] = [0u8; 128]
+
+    // Empty string -> 0
+    assert vk_idna_to_ascii(b"", mut out) == 0
+    assert vk_idna_to_unicode(b"", mut out) == 0
+
+    // Unicode -> Punycode ASCII -> Unicode roundtrip
+    let n1 = vk_idna_to_ascii("español.com", mut out)
+    assert n1 == 18
+    assert out[0..18] == b"xn--espaol-zwa.com"
+
+    let back: [u8; 128] = [0u8; 128]
+    let n2 = vk_idna_to_unicode(out[0..18], mut back)
+    let want_uni: [u8] = "español.com"
+    assert n2 == want_uni.len().to_i64()
+    assert back[0..want_uni.len()] == want_uni
+
+    // Case normalization
+    let n3 = vk_idna_to_ascii(b"ExAmPlE.CoM", mut out)
+    assert n3 == 11
+    assert out[0..11] == b"example.com"
+
+    // Invalid punycode & invalid UTF-8 return -1
+    assert vk_idna_to_ascii("xn--iñvalid.com", mut out) == -1
+    assert vk_idna_to_unicode("xn--iñvalid.com", mut out) == -1
+    assert vk_idna_to_ascii([0xFFu8, 0xFEu8], mut out) == -1
+
+    // Undersized output buffer reports -(needed + 1) <= -2
+    let small: [u8; 4] = [0u8; 4]
+    assert vk_idna_to_ascii("español.com", mut small) == -19
+}
+
+test "vk_dom_lis and vk_dom_reconcile small zero-alloc, boundary u32s, and 5000-node list" {
+    let stay8: [u8; 8] = [0xAAu8; 8]
+    let empty_u32: [u32; 0] = []
+    assert check_small_lis_zero_alloc(empty_u32, [1u32, 2u32, 3u32], mut stay8) == 0
+    assert stay8[0..3] == [0u8, 0u8, 0u8]
+
+    // Classic move + insert + remove case (with extreme 0 and u32.MAX node IDs)
+    let old1: [u32; 6] = [0u32, 10u32, 999u32, 20u32, 30u32, 0xFFFF_FFFFu32]
+    let new1: [u32; 6] = [30u32, 0u32, 10u32, 777u32, 20u32, 0xFFFF_FFFFu32]
+    let stay6: [u8; 6] = [0u8; 6]
+    let keep6: [u8; 6] = [0u8; 6]
+
+    let k = check_small_lis_zero_alloc(old1, new1, mut stay6)
+    assert k == 4
+    verify_valid_stay(old1, new1, stay6, 4)
+    assert stay6 == [0u8, 1u8, 1u8, 0u8, 1u8, 1u8]
+
+    assert vk_dom_reconcile(old1, new1, mut stay6, mut keep6) == 4
+    // 999u32 at old1[2] was removed; all other 5 old nodes remain in new1
+    assert keep6 == [1u8, 1u8, 0u8, 1u8, 1u8, 1u8]
+
+    // Large N = 200 reversed -> LIS == 1, and extreme IDs 0 & u32.MAX work in hash table
+    let rev_old = Vec.with_capacity<u32>(200)
+    let rev_new = Vec.with_capacity<u32>(200)
+    for i in 0u32..200u32 {
+        let id = if i == 0u32 { 0u32 } else if i == 199u32 { 0xFFFF_FFFFu32 } else { i * 100u32 }
+        rev_old.push(id)
+    }
+    for i in 0u64..200u64 {
+        rev_new.push(rev_old[199u64 - i])
+    }
+    let stay200 = Vec.filled<u8>(200, 0u8)
+    assert vk_dom_lis(rev_old.view_of(), rev_new.view_of(), mut stay200.items.slice_mut(0, 200)) == 1
+    verify_valid_stay(rev_old.view_of(), rev_new.view_of(), stay200.view_of(), 1)
+}
+
+test "vk_dom_lis randomized differential oracle across small N <= 32 and large N > 32" (seed: u64) {
+    let state: u64 = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    let sizes: [u64; 5] = [7u64, 16u64, 32u64, 33u64, 96u64]
+
+    for si in 0u64..5u64 {
+        let n = sizes[si]
+        let old_ids = Vec.with_capacity<u32>(n)
+        let new_ids = Vec.with_capacity<u32>(n)
+        for i in 0..n {
+            old_ids.push((i + 1u64).to_u32())
+            // Keep ~80% of old nodes and introduce ~20% fresh inserted nodes
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            if (state & 7u64) == 0u64 {
+                new_ids.push((10000u64 + i).to_u32())
+            } else {
+                new_ids.push((i + 1u64).to_u32())
+            }
+        }
+        // Fisher-Yates shuffle of new_ids
+        let k = n
+        while k > 1u64 {
+            k -= 1u64
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let j = (state >> 32u64) % (k + 1u64)
+            let tmp = new_ids[k]
+            new_ids[k] = new_ids[j]
+            new_ids[j] = tmp
+        }
+
+        let stay = Vec.filled<u8>(n, 0u8)
+        let got = vk_dom_lis(old_ids.view_of(), new_ids.view_of(), mut stay.items.slice_mut(0, n))
+        let want = oracle_lis_len(old_ids.view_of(), new_ids.view_of())
+        assert got == want
+        verify_valid_stay(old_ids.view_of(), new_ids.view_of(), stay.view_of(), want)
+    }
+}

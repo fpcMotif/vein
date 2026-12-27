@@ -1,0 +1,357 @@
+//! Exhaustive unit tests, property tests (`std.Tape`), and `blood bench` benchmarks for `pixels.blood`.
+namespace veinkit
+
+@overflow(wrap)
+priv fn ref_video_channel(x: i32) -> u8 {
+    std.num.clamp(x >> 10i32, 0i32, 255i32).to_u8()
+}
+
+priv fn ref_unpremul_channel(c: u8, a: u8) -> u8 {
+    let raw = (c.to_u32() * 255u32 + a.to_u32() / 2u32) / a.to_u32()
+    std.num.min(raw, 255u32).to_u8()
+}
+
+@overflow(wrap)
+priv fn xorshift_bytes(count: u64) -> Vec<u8> {
+    let r: u64 = 1u64
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        r ^= r << 13u64
+        r ^= r >> 7u64
+        r ^= r << 17u64
+        out.push((r >> 24u64).to_u8())
+    }
+    out
+}
+
+test "vk_screen_row and vk_video_row match src/veinkit.rs same_as_rust across widths 0..70, 1919, 1920" {
+    let px = xorshift_bytes(40_000u64)
+    let widths: Vec<u64> = []
+    for w in 0u64..70u64 { widths.push(w) }
+    widths.push(1919u64)
+    widths.push(1920u64)
+    let matrices: [[i32; 4]; 2] = [[1836, 218, 546, 2163], [1634, 401, 832, 2066]]
+
+    for w in widths {
+        let a: Vec<u32> = Vec.filled(w, 0xDEAD_BEEFu32)
+        vk_screen_row(px.view_of()[0..w * 4u64], mut a.slice_mut(0, w))
+        for i in 0..w {
+            let at = i * 4u64
+            let expected = (px[at].to_u32() << 16u32) | (px[at + 1u64].to_u32() << 8u32) | px[at + 2u64].to_u32()
+            assert a[i] == expected
+        }
+
+        for sub in [0u32, 1u32] {
+            let shift = sub.to_u64()
+            let chroma_n = (w + shift) >> shift
+            for k in matrices {
+                let out: Vec<u8> = Vec.filled(w * 4u64, 0u8)
+                let y = px.view_of()[0..w]
+                let u = px.view_of()[5000u64..5000u64 + chroma_n]
+                let v = px.view_of()[9000u64..9000u64 + chroma_n]
+                vk_video_row(y, u, v, sub, k[0], k[1], k[2], k[3], mut out.slice_mut(0, w * 4u64))
+                for i in 0..w {
+                    let y_val = (y[i].to_i32() - 16i32) * 1192i32 + 512i32
+                    let cu = u[i >> shift].to_i32() - 128i32
+                    let cv = v[i >> shift].to_i32() - 128i32
+                    let at = i * 4u64
+                    assert out[at] == ref_video_channel(y_val + k[0] * cv)
+                    assert out[at + 1u64] == ref_video_channel(y_val - k[1] * cu - k[2] * cv)
+                    assert out[at + 2u64] == ref_video_channel(y_val + k[3] * cu)
+                    assert out[at + 3u64] == 255u8
+                }
+            }
+        }
+    }
+}
+
+test "vk_premultiply_row and vk_premultiply_in_place are bit-exact across all 65,536 (channel, alpha) pairs" {
+    let all: Vec<u8> = Vec.with_capacity(65536u64 * 4u64)
+    for n in 0u32..=65535u32 {
+        let c = (n & 0xFFu32).to_u8()
+        let a = (n >> 8u32).to_u8()
+        all.push(c)
+        all.push(255u8 - c)
+        all.push(c / 2u8)
+        all.push(a)
+    }
+    let out: Vec<u8> = Vec.filled(all.len(), 0u8)
+    vk_premultiply_row(all.view_of(), mut out.slice_mut(0, all.len()))
+
+    let in_place = all.clone()
+    vk_premultiply_in_place(mut in_place.slice_mut(0, in_place.len()))
+    assert out == in_place
+
+    for idx in 0u64..65536u64 {
+        let at = idx * 4u64
+        let a = all[at + 3u64].to_u32()
+        for ch in 0u64..3u64 {
+            let expected = ((all[at + ch].to_u32() * a + 127u32) / 255u32).to_u8()
+            assert out[at + ch] == expected
+        }
+        assert out[at + 3u64] == all[at + 3u64]
+    }
+}
+
+test "vk_unpremultiply_row and vk_unpremultiply_in_place are bit-exact across all 65,536 (channel, alpha) pairs and fast-path blocks" {
+    // Exhaustive over every (c, a) in 0..=255 x 0..=255, including malformed c > a and non-zero RGB behind a == 0.
+    let all: Vec<u8> = Vec.with_capacity(65536u64 * 4u64)
+    for n in 0u32..=65535u32 {
+        let c = (n & 0xFFu32).to_u8()
+        let a = (n >> 8u32).to_u8()
+        all.push(c)
+        all.push(255u8 - c)
+        all.push(c / 3u8)
+        all.push(a)
+    }
+    let out: Vec<u8> = Vec.filled(all.len(), 0xAAu8)
+    vk_unpremultiply_row(all.view_of(), mut out.slice_mut(0, all.len()))
+
+    let in_place = all.clone()
+    vk_unpremultiply_in_place(mut in_place.slice_mut(0, in_place.len()))
+    assert out == in_place
+
+    for idx in 0u64..65536u64 {
+        let at = idx * 4u64
+        let a = all[at + 3u64]
+        if a == 255u8 {
+            assert out[at] == all[at]
+            assert out[at + 1u64] == all[at + 1u64]
+            assert out[at + 2u64] == all[at + 2u64]
+            assert out[at + 3u64] == 255u8
+        } else if a == 0u8 {
+            assert out[at] == 0u8
+            assert out[at + 1u64] == 0u8
+            assert out[at + 2u64] == 0u8
+            assert out[at + 3u64] == 0u8
+        } else {
+            assert out[at] == ref_unpremul_channel(all[at], a)
+            assert out[at + 1u64] == ref_unpremul_channel(all[at + 1u64], a)
+            assert out[at + 2u64] == ref_unpremul_channel(all[at + 2u64], a)
+            assert out[at + 3u64] == a
+        }
+    }
+
+    // Explicitly exercise 8-pixel SIMD silhouette blocks (mixed a == 0 with hidden RGB + a == 255).
+    let sil: Vec<u8> = []
+    for i in 0u8..19u8 {
+        let a = if (i & 1u8) == 0u8 { 0u8 } else { 255u8 }
+        sil.push(100u8 + i)
+        sil.push(50u8 + i)
+        sil.push(200u8 - i)
+        sil.push(a)
+    }
+    let sil_out: Vec<u8> = Vec.filled(sil.len(), 0x77u8)
+    vk_unpremultiply_row(sil.view_of(), mut sil_out.slice_mut(0, sil.len()))
+    for i in 0u64..19u64 {
+        let at = i * 4u64
+        if (i & 1u64) == 0u64 {
+            assert sil_out[at] == 0u8 && sil_out[at + 1u64] == 0u8 && sil_out[at + 2u64] == 0u8 && sil_out[at + 3u64] == 0u8
+        } else {
+            assert sil_out[at] == sil[at] && sil_out[at + 1u64] == sil[at + 1u64] && sil_out[at + 2u64] == sil[at + 2u64] && sil_out[at + 3u64] == 255u8
+        }
+    }
+}
+
+test "vk_rgba_to_rgb packs exact RGB triples across all tail lengths without clobbering sentinel bytes" {
+    let px = xorshift_bytes(1024u64)
+    for n in 0u64..75u64 {
+        let out: Vec<u8> = Vec.filled(n * 3u64 + 17u64, 0xEEu8)
+        vk_rgba_to_rgb(px.view_of()[0..n * 4u64], mut out.slice_mut(0, n * 3u64))
+        for i in 0..n {
+            assert out[i * 3u64] == px[i * 4u64]
+            assert out[i * 3u64 + 1u64] == px[i * 4u64 + 1u64]
+            assert out[i * 3u64 + 2u64] == px[i * 4u64 + 2u64]
+        }
+        // Sentinel bytes past `n * 3` must remain untouched even if a larger `to` slice is passed.
+        for s in n * 3u64..out.len() {
+            assert out[s] == 0xEEu8
+        }
+    }
+}
+
+test "property: pixel kernels match scalar references on arbitrary lengths and mismatched slice bounds" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n_pix = random.uint_span(0u64, 48u64)
+    let extra_from = random.uint_span(0u64, 7u64)
+    let extra_to = random.uint_span(0u64, 7u64)
+    let src: Vec<u8> = Vec.with_capacity(n_pix * 4u64 + extra_from)
+    for _ in 0..(n_pix * 4u64 + extra_from) {
+        src.push(random.uint_span(0u64, 255u64).to_u8())
+    }
+
+    // 1. screen_row with asymmetric buffers
+    let to_u32_len = if random.bool() && n_pix > 0u64 { n_pix - 1u64 } else { n_pix + extra_to }
+    let screen_out: Vec<u32> = Vec.filled(to_u32_len, 0xCAFE_BABEu32)
+    vk_screen_row(src.view_of(), mut screen_out.slice_mut(0, to_u32_len))
+    let eff_screen = std.num.min(to_u32_len, src.len() / 4u64)
+    for i in 0..eff_screen {
+        let at = i * 4u64
+        assert screen_out[i] == ((src[at].to_u32() << 16u32) | (src[at + 1u64].to_u32() << 8u32) | src[at + 2u64].to_u32())
+    }
+    for i in eff_screen..to_u32_len {
+        assert screen_out[i] == 0xCAFE_BABEu32
+    }
+
+    // 2. premultiply_row + unpremultiply_row
+    let dst_len = n_pix * 4u64 + extra_to
+    let premul: Vec<u8> = Vec.filled(dst_len, 0x5Au8)
+    vk_premultiply_row(src.view_of(), mut premul.slice_mut(0, dst_len))
+    let eff_bytes = std.num.min(src.len(), dst_len) & ~3u64
+    let i: u64 = 0
+    while i < eff_bytes {
+        let a = src[i + 3u64].to_u32()
+        for k in 0u64..3u64 {
+            assert premul[i + k] == ((src[i + k].to_u32() * a + 127u32) / 255u32).to_u8()
+        }
+        assert premul[i + 3u64] == src[i + 3u64]
+        i += 4u64
+    }
+    for t in eff_bytes..dst_len { assert premul[t] == 0x5Au8 }
+
+    let unpremul: Vec<u8> = Vec.filled(dst_len, 0xA5u8)
+    vk_unpremultiply_row(src.view_of(), mut unpremul.slice_mut(0, dst_len))
+    let j: u64 = 0
+    while j < eff_bytes {
+        let a = src[j + 3u64]
+        if a == 255u8 {
+            for k in 0u64..4u64 { assert unpremul[j + k] == src[j + k] }
+        } else if a == 0u8 {
+            for k in 0u64..4u64 { assert unpremul[j + k] == 0u8 }
+        } else {
+            for k in 0u64..3u64 { assert unpremul[j + k] == ref_unpremul_channel(src[j + k], a) }
+            assert unpremul[j + 3u64] == a
+        }
+        j += 4u64
+    }
+    for t in eff_bytes..dst_len { assert unpremul[t] == 0xA5u8 }
+
+    // 3. rgba_to_rgb
+    let rgb_len = n_pix * 3u64 + extra_to
+    let rgb: Vec<u8> = Vec.filled(rgb_len, 0x3Cu8)
+    vk_rgba_to_rgb(src.view_of(), mut rgb.slice_mut(0, rgb_len))
+    let eff_rgb = std.num.min(src.len() / 4u64, rgb_len / 3u64)
+    for k in 0..eff_rgb {
+        assert rgb[k * 3u64] == src[k * 4u64]
+        assert rgb[k * 3u64 + 1u64] == src[k * 4u64 + 1u64]
+        assert rgb[k * 3u64 + 2u64] == src[k * 4u64 + 2u64]
+    }
+    for t in eff_rgb * 3u64..rgb_len { assert rgb[t] == 0x3Cu8 }
+}
+
+test "property: vk_video_row matches scalar YUV math for arbitrary sub in {0, 1} and coefficients" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let w = random.uint_span(0u64, 41u64)
+    let sub = if random.bool() { 1u32 } else { 0u32 }
+    let shift = sub.to_u64()
+    let chroma_len = (w + shift) >> shift
+    let ys: Vec<u8> = Vec.with_capacity(w)
+    for _ in 0..w { ys.push(random.uint_span(0u64, 255u64).to_u8()) }
+    let us: Vec<u8> = Vec.with_capacity(chroma_len)
+    let vs: Vec<u8> = Vec.with_capacity(chroma_len)
+    for _ in 0..chroma_len {
+        us.push(random.uint_span(0u64, 255u64).to_u8())
+        vs.push(random.uint_span(0u64, 255u64).to_u8())
+    }
+    let rv = random.int_span(1200i64, 2200i64).to_i32()
+    let gu = random.int_span(150i64, 600i64).to_i32()
+    let gv = random.int_span(400i64, 1100i64).to_i32()
+    let bu = random.int_span(1500i64, 2400i64).to_i32()
+    let out: Vec<u8> = Vec.filled(w * 4u64, 0u8)
+    vk_video_row(ys.view_of(), us.view_of(), vs.view_of(), sub, rv, gu, gv, bu, mut out.slice_mut(0, w * 4u64))
+    for i in 0..w {
+        let l = (ys[i].to_i32() - 16i32) * 1192i32 + 512i32
+        let cu = us[i >> shift].to_i32() - 128i32
+        let cv = vs[i >> shift].to_i32() - 128i32
+        let at = i * 4u64
+        assert out[at] == ref_video_channel(l + rv * cv)
+        assert out[at + 1u64] == ref_video_channel(l - gu * cu - gv * cv)
+        assert out[at + 2u64] == ref_video_channel(l + bu * cu)
+        assert out[at + 3u64] == 255u8
+    }
+}
+
+// ---- Benchmarks (1920-pixel 1080p scanlines) ----
+
+pub fn bench_screen_row_1920(mut b: std.perf.Bencher) -> u64 {
+    let src = xorshift_bytes(1920u64 * 4u64)
+    let dst: Vec<u32> = Vec.filled(1920u64, 0u32)
+    let acc: u64 = 0u64
+    while b.step() {
+        screen_row(src.view_of(), mut dst.slice_mut(0, 1920u64))
+        acc = acc.wrapping_add(dst[1919u64].to_u64())
+    }
+    acc
+}
+
+pub fn bench_premultiply_row_1920(mut b: std.perf.Bencher) -> u64 {
+    let src = xorshift_bytes(1920u64 * 4u64)
+    let dst: Vec<u8> = Vec.filled(1920u64 * 4u64, 0u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        premultiply_row(src.view_of(), mut dst.slice_mut(0, 1920u64 * 4u64))
+        acc = acc.wrapping_add(dst[7676u64].to_u64())
+    }
+    acc
+}
+
+pub fn bench_unpremultiply_row_mixed_1920(mut b: std.perf.Bencher) -> u64 {
+    let src = xorshift_bytes(1920u64 * 4u64)
+    premultiply_in_place(mut src.slice_mut(0, 1920u64 * 4u64))
+    let dst: Vec<u8> = Vec.filled(1920u64 * 4u64, 0u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        unpremultiply_row(src.view_of(), mut dst.slice_mut(0, 1920u64 * 4u64))
+        acc = acc.wrapping_add(dst[7676u64].to_u64())
+    }
+    acc
+}
+
+pub fn bench_unpremultiply_row_opaque_1920(mut b: std.perf.Bencher) -> u64 {
+    let src = xorshift_bytes(1920u64 * 4u64)
+    for i in 0u64..1920u64 { src[i * 4u64 + 3u64] = 255u8 }
+    let dst: Vec<u8> = Vec.filled(1920u64 * 4u64, 0u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        unpremultiply_row(src.view_of(), mut dst.slice_mut(0, 1920u64 * 4u64))
+        acc = acc.wrapping_add(dst[7676u64].to_u64())
+    }
+    acc
+}
+
+pub fn bench_rgba_to_rgb_1920(mut b: std.perf.Bencher) -> u64 {
+    let src = xorshift_bytes(1920u64 * 4u64)
+    let dst: Vec<u8> = Vec.filled(1920u64 * 3u64, 0u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        rgba_to_rgb(src.view_of(), mut dst.slice_mut(0, 1920u64 * 3u64))
+        acc = acc.wrapping_add(dst[5759u64].to_u64())
+    }
+    acc
+}
+
+pub fn bench_video_row_420_1920(mut b: std.perf.Bencher) -> u64 {
+    let y = xorshift_bytes(1920u64)
+    let u = xorshift_bytes(960u64)
+    let v = xorshift_bytes(960u64)
+    let dst: Vec<u8> = Vec.filled(1920u64 * 4u64, 0u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        video_row(y.view_of(), u.view_of(), v.view_of(), 1u32, 1836i32, 218i32, 546i32, 2163i32, mut dst.slice_mut(0, 1920u64 * 4u64))
+        acc = acc.wrapping_add(dst[7676u64].to_u64())
+    }
+    acc
+}
+
+pub fn bench_video_row_444_1920(mut b: std.perf.Bencher) -> u64 {
+    let y = xorshift_bytes(1920u64)
+    let u = xorshift_bytes(1920u64)
+    let v = xorshift_bytes(1920u64)
+    let dst: Vec<u8> = Vec.filled(1920u64 * 4u64, 0u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        video_row(y.view_of(), u.view_of(), v.view_of(), 0u32, 1836i32, 218i32, 546i32, 2163i32, mut dst.slice_mut(0, 1920u64 * 4u64))
+        acc = acc.wrapping_add(dst[7676u64].to_u64())
+    }
+    acc
+}

@@ -3,4 +3,10 @@ Package {
     version: "0.1.0"
     entry: "veinkit"
     ffi: Ffi { symbols: ["vk_*"] }
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
 }

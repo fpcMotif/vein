@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>HTML5 parsing rules, entity decoding, inert &lt;template&gt;, DOMParser, and form controls</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="html-box"></div>
+<script>
+"use strict";
+
+function parseFrag(markup) {
+  const d = document.createElement("div");
+  d.innerHTML = markup;
+  return d;
+}
+
+test(() => {
+  // Block element inside <p> implicitly closes <p>
+  assert_equals(parseFrag("<p>alpha<div>beta</div></p>").innerHTML, "<p>alpha</p><div>beta</div><p></p>");
+  // Sibling <li> implicitly closes previous <li>
+  assert_equals(parseFrag("<ul><li>one<li>two<li>three</ul>").innerHTML, "<ul><li>one</li><li>two</li><li>three</li></ul>");
+  // Adoption agency algorithm for misnested formatting elements
+  assert_equals(parseFrag("<b>1<i>2</b>3</i>").innerHTML, "<b>1<i>2</i></b><i>3</i>");
+}, "HTML5 tree builder implicit tag closure and adoption agency formatting reconstruction");
+
+test(() => {
+  const table = document.createElement("table");
+  table.innerHTML = "<tr><td>cell-1</td><td>cell-2</td></tr>";
+  assert_equals(table.firstElementChild.tagName, "TBODY", "Parser synthesizes implicit <tbody>");
+  assert_equals(table.querySelectorAll("td").length, 2);
+}, "HTML5 table parsing synthesizes implicit <tbody> wrapper");
+
+test(() => {
+  const d = parseFrag("&lt;tag&gt; &amp; &copy; &nbsp; &#65; &#x1F680;");
+  assert_equals(d.textContent, "<tag> & \u00A9 \u00A0 A 🚀");
+}, "Named, decimal, and hexadecimal character reference decoding");
+
+test(() => {
+  const d = parseFrag('<img src="a.png"><br><hr><input type="text">text');
+  assert_equals(d.childNodes.length, 5, "Void elements do not swallow subsequent siblings");
+}, "HTML void elements close immediately without consuming siblings");
+
+test(() => {
+  window.__wpt_template_ran = false;
+  const holder = parseFrag(
+    '<template id="tpl"><div class="card"><span class="label">Item</span></div><script>window.__wpt_template_ran = true;<\/script></template>'
+  );
+  const tpl = holder.firstElementChild;
+  assert_true(tpl instanceof HTMLTemplateElement);
+  assert_equals(tpl.childNodes.length, 0, "<template> has no direct childNodes; children live in tpl.content");
+  assert_true(tpl.content instanceof DocumentFragment);
+  assert_equals(tpl.content.querySelector(".label").textContent, "Item");
+  assert_false(window.__wpt_template_ran, "Scripts inside <template> remain inert during parsing");
+
+  const imported = document.importNode(tpl.content, true);
+  assert_equals(imported.querySelector(".card .label").textContent, "Item");
+}, "HTMLTemplateElement inert DocumentFragment content and document.importNode cloning");
+
+test(() => {
+  const doc = new DOMParser().parseFromString(
+    "<!DOCTYPE html><html><head><title>ParsedDoc</title></head><body><main><p id='msg'>ok</p></main></body></html>",
+    "text/html"
+  );
+  assert_equals(doc.title, "ParsedDoc");
+  assert_equals(doc.getElementById("msg").textContent, "ok");
+  assert_not_equals(doc, document, "DOMParser produces a distinct Document instance");
+}, "DOMParser.prototype.parseFromString('text/html') builds isolated HTML Document");
+
+test(() => {
+  const wrap = parseFrag(`
+    <form>
+      <input name="user" value="ada">
+      <input name="disabledField" value="skip" disabled>
+      <input type="checkbox" name="optA" value="yes" checked>
+      <input type="checkbox" name="optB" value="no">
+      <select name="tier">
+        <option value="free">Free</option>
+        <option value="pro" selected>Pro</option>
+      </select>
+    </form>
+  `);
+  const form = wrap.querySelector("form");
+  const select = form.querySelector("select");
+  assert_equals(select.selectedIndex, 1);
+  assert_equals(select.value, "pro");
+
+  const fd = new FormData(form);
+  assert_equals(fd.get("user"), "ada");
+  assert_false(fd.has("disabledField"), "Disabled controls omitted from FormData");
+  assert_equals(fd.get("optA"), "yes");
+  assert_false(fd.has("optB"), "Unchecked checkboxes omitted from FormData");
+  assert_equals(fd.get("tier"), "pro");
+}, "Form control state (<select>, checkboxes, disabled) and FormData(form) extraction");
+</script>

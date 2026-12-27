@@ -1,0 +1,8 @@
+{
+  "engine": "vein",
+  "fast": true,
+  "numbers": [10, 20, 30],
+  "nested": {
+    "status": "ok"
+  }
+}

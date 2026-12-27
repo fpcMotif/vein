@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Shadow DOM encapsulation, open vs closed roots, and slot distribution</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="host-area"></div>
+<script>
+"use strict";
+
+function makeHost(tag = "div") {
+  const area = document.getElementById("host-area");
+  area.replaceChildren();
+  const el = document.createElement(tag);
+  area.appendChild(el);
+  return el;
+}
+
+test(() => {
+  const host = makeHost();
+  const sr = host.attachShadow({ mode: "open" });
+  assert_equals(host.shadowRoot, sr, "Open shadow root exposed via host.shadowRoot");
+  assert_equals(sr.host, host);
+  assert_equals(sr.mode, "open");
+  assert_equals(sr.nodeType, Node.DOCUMENT_FRAGMENT_NODE);
+}, "Element.attachShadow({ mode: 'open' }) exposes shadowRoot and host");
+
+test(() => {
+  const host = makeHost();
+  const sr = host.attachShadow({ mode: "closed" });
+  assert_equals(host.shadowRoot, null, "Closed shadow root hides host.shadowRoot");
+  assert_equals(sr.host, host);
+  assert_equals(sr.mode, "closed");
+}, "Element.attachShadow({ mode: 'closed' }) keeps host.shadowRoot null");
+
+test(() => {
+  const host = makeHost();
+  host.attachShadow({ mode: "open" });
+  assert_throws_dom("NotSupportedError", () => {
+    host.attachShadow({ mode: "open" });
+  }, "Second attachShadow on same host throws NotSupportedError");
+}, "Calling attachShadow twice on an element throws NotSupportedError");
+
+test(() => {
+  const host = makeHost();
+  const sr = host.attachShadow({ mode: "open" });
+  const inner = document.createElement("span");
+  inner.id = "inside-shadow";
+  sr.appendChild(inner);
+
+  assert_equals(document.getElementById("inside-shadow"), null, "Shadow tree IDs do not leak to document.getElementById");
+  assert_equals(document.querySelector("#inside-shadow"), null, "Light DOM querySelector does not pierce shadow boundary");
+  assert_equals(sr.getElementById ? sr.getElementById("inside-shadow") : sr.querySelector("#inside-shadow"), inner);
+  assert_equals(inner.getRootNode(), sr, "getRootNode() returns enclosing ShadowRoot");
+  assert_equals(inner.getRootNode({ composed: true }), document, "getRootNode({ composed: true }) pierces shadow boundary to Document");
+}, "Shadow tree scoping and Node.getRootNode({ composed })");
+
+test(() => {
+  const host = makeHost();
+  const sr = host.attachShadow({ mode: "open" });
+  sr.innerHTML = '<header><slot name="title"></slot></header><main><slot></slot></main>';
+
+  const titleSlot = sr.querySelector('slot[name="title"]');
+  const defaultSlot = sr.querySelector("main > slot");
+
+  const h1 = document.createElement("h1");
+  h1.slot = "title";
+  h1.textContent = "Heading";
+
+  const p1 = document.createElement("p");
+  p1.textContent = "Body 1";
+  const rawText = document.createTextNode(" raw");
+  const unused = document.createElement("aside");
+  unused.slot = "missing";
+
+  host.append(h1, p1, rawText, unused);
+
+  assert_array_equals(titleSlot.assignedElements(), [h1]);
+  assert_array_equals(titleSlot.assignedNodes(), [h1]);
+  assert_array_equals(defaultSlot.assignedElements(), [p1]);
+  assert_array_equals(defaultSlot.assignedNodes(), [p1, rawText]);
+}, "Named and default <slot> assignedNodes() and assignedElements()");
+
+test(() => {
+  const host = makeHost();
+  const sr = host.attachShadow({ mode: "open" });
+  sr.innerHTML = '<slot name="a"></slot><slot name="b"></slot>';
+  const [slotA, slotB] = sr.querySelectorAll("slot");
+
+  const item = document.createElement("div");
+  item.slot = "a";
+  host.appendChild(item);
+  assert_array_equals(slotA.assignedElements(), [item]);
+  assert_array_equals(slotB.assignedElements(), []);
+
+  item.slot = "b";
+  assert_array_equals(slotA.assignedElements(), []);
+  assert_array_equals(slotB.assignedElements(), [item]);
+}, "Dynamic slot attribute mutation reassigns element across slots");
+</script>

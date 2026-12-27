@@ -1,0 +1,579 @@
+//! Pure-Blood image header inspection, straight-to-premultiplied RGBA8 decoding (PNG, JPEG, WebP,
+//! GIF, BMP, QOI, PPM via `pkg/image`, plus SVG 1.1 fallback via `pkg/svg`), and premultiplied
+//! RGBA8 encoders (`encode_png`, `encode_jpeg`, `encode_webp`, `encode_gif`, `encode_bmp`,
+//! `encode_qoi`, `encode_ppm`) with zero-friction `vk_image_*` C-ABI exports.
+namespace veinkit
+
+pub const DEFAULT_MAX_SIDE: u32 = 16_384
+pub const IMAGE_HEADER_ABI_BYTES: u64 = 16
+
+pub const VK_IMAGE_OK: i32 = 0
+pub const VK_IMAGE_UNSUPPORTED: i32 = -1
+pub const VK_IMAGE_MALFORMED: i32 = -2
+pub const VK_IMAGE_PIXEL_LIMIT: i32 = -3
+pub const VK_IMAGE_BUFFER_TOO_SMALL: i32 = -4
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Qoi,
+    Ppm,
+    Svg,
+}
+
+pub fn ImageFormat.code(f: ImageFormat) -> u8 {
+    match f {
+        .Png => 1u8,
+        .Jpeg => 2u8,
+        .Gif => 3u8,
+        .Webp => 4u8,
+        .Bmp => 5u8,
+        .Qoi => 6u8,
+        .Ppm => 7u8,
+        .Svg => 8u8,
+    }
+}
+
+pub fn ImageFormat.mime(f: ImageFormat) -> str {
+    match f {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Gif => "image/gif",
+        .Webp => "image/webp",
+        .Bmp => "image/bmp",
+        .Qoi => "image/qoi",
+        .Ppm => "image/x-portable-pixmap",
+        .Svg => "image/svg+xml",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImageHeader {
+    pub format: ImageFormat,
+    pub w: u32,
+    pub h: u32,
+    pub channels: u8,
+    pub has_alpha: bool,
+}
+
+pub struct DecodedImage {
+    pub format: ImageFormat,
+    pub w: u32,
+    pub h: u32,
+    /// Tightly packed premultiplied RGBA8 (`w * h * 4` bytes).
+    pub pixels: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageError {
+    Malformed,
+    Unsupported,
+    PixelLimit { w: u32, h: u32 },
+    BufferTooSmall { needed: u64 },
+}
+
+priv fn from_raster_format(f: image.Format) -> ImageFormat {
+    match f {
+        .Png => .Png,
+        .Jpeg => .Jpeg,
+        .Gif => .Gif,
+        .Webp => .Webp,
+        .Bmp => .Bmp,
+        .Qoi => .Qoi,
+        .Ppm => .Ppm,
+    }
+}
+
+priv fn map_image_error(e: image.Error) -> ImageError {
+    match e {
+        .Malformed => .Malformed,
+        .Unsupported => .Unsupported,
+        .PixelLimit { w, h } => .PixelLimit { w, h },
+    }
+}
+
+priv fn map_svg_error(e: svg.Error) -> ImageError {
+    match e {
+        .CanvasTooLarge { width, height } => .PixelLimit {
+            w: std.num.min(width, std.u32.MAX_U64).to_u32(),
+            h: std.num.min(height, std.u32.MAX_U64).to_u32(),
+        },
+        .InvalidDimension => .Malformed,
+        .LimitExceeded => .Malformed,
+    }
+}
+
+priv fn error_code(e: ImageError) -> i32 {
+    match e {
+        .Unsupported => VK_IMAGE_UNSUPPORTED,
+        .Malformed => VK_IMAGE_MALFORMED,
+        .PixelLimit { .. } => VK_IMAGE_PIXEL_LIMIT,
+        .BufferTooSmall { .. } => VK_IMAGE_BUFFER_TOO_SMALL,
+    }
+}
+
+priv fn effective_side(max_side: u32) -> u32 {
+    if max_side == 0u32 { DEFAULT_MAX_SIDE } else { max_side }
+}
+
+priv fn caps_for_side(side: u32) -> image.Caps {
+    let area = side.to_u64() * side.to_u64()
+    image.Caps { max_pixels: std.num.min(image.MAX_RASTER_PIXELS, area) }
+}
+
+priv fn check_dimensions(w: u32, h: u32, side: u32) -> u64 fails { ImageError } {
+    if w == 0u32 || h == 0u32 { fail .Malformed }
+    if w > side || h > side { fail .PixelLimit { w, h } }
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels > image.MAX_RASTER_PIXELS { fail .PixelLimit { w, h } }
+    pixels * 4u64
+}
+
+@inline
+priv fn is_xml_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+priv fn is_ncname_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+/// Checks whether `data` starts with an XML prolog / comments / DOCTYPE followed by a root `<svg>`
+/// (or `<prefix:svg>`) open tag, rejecting non-SVG binary data and HTML documents.
+priv fn has_svg_root(data: [u8]) -> bool {
+    let n = data.len()
+    let i: u64 = 0
+    if n >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        i = 3u64
+    }
+    while i < n {
+        while i < n && is_xml_space(data[i]) { i += 1u64 }
+        if i + 4u64 <= n && data[i] == '<' && data[i + 1u64] == '!' && data[i + 2u64] == '-' && data[i + 3u64] == '-' {
+            i += 4u64
+            let closed = false
+            while i + 3u64 <= n {
+                if data[i] == '-' && data[i + 1u64] == '-' && data[i + 2u64] == '>' {
+                    i += 3u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { return false }
+        } else if i + 2u64 <= n && data[i] == '<' && data[i + 1u64] == '?' {
+            i += 2u64
+            let closed = false
+            while i + 2u64 <= n {
+                if data[i] == '?' && data[i + 1u64] == '>' {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { return false }
+        } else if i + 9u64 <= n && data[i] == '<' && data[i + 1u64] == '!' &&
+            (data[i + 2u64] == 'D' || data[i + 2u64] == 'd') &&
+            (data[i + 3u64] == 'O' || data[i + 3u64] == 'o') &&
+            (data[i + 4u64] == 'C' || data[i + 4u64] == 'c')
+        {
+            i += 9u64
+            let bracket_depth: u64 = 0
+            let quote: u8 = 0
+            let closed = false
+            while i < n {
+                let c = data[i]
+                i += 1u64
+                if quote != 0u8 {
+                    if c == quote { quote = 0u8 }
+                } else if c == '"' || c == '\'' {
+                    quote = c
+                } else if c == '[' {
+                    bracket_depth += 1u64
+                } else if c == ']' && bracket_depth > 0u64 {
+                    bracket_depth -= 1u64
+                } else if c == '>' && bracket_depth == 0u64 {
+                    closed = true
+                    break
+                }
+            }
+            if !closed { return false }
+        } else {
+            break
+        }
+    }
+    if i + 4u64 > n || data[i] != '<' { return false }
+    i += 1u64
+    let start = i
+    while i < n && is_ncname_char(data[i]) { i += 1u64 }
+    if i < n && data[i] == ':' {
+        if i == start { return false }
+        i += 1u64
+        start = i
+        while i < n && is_ncname_char(data[i]) { i += 1u64 }
+    }
+    if i - start != 3u64 { return false }
+    if data[start] != 's' || data[start + 1u64] != 'v' || data[start + 2u64] != 'g' {
+        return false
+    }
+    i < n && (is_xml_space(data[i]) || data[i] == '>' || data[i] == '/')
+}
+
+/// Probes width, height, and format for PNG, JPEG, GIF, WebP, BMP, QOI, PPM, or SVG without decoding pixels.
+pub fn inspect_header(bytes: [u8], max_side: u32) -> ImageHeader fails { ImageError } {
+    let side = effective_side(max_side)
+    let caps = caps_for_side(side)
+    let raster: Result<image.Header, image.Error> = try {
+        .Ok(image.inspect(bytes, caps)?)
+    } catch {
+        err => .Err(err),
+    }
+    match raster {
+        .Ok(h) => {
+            let _ = check_dimensions(h.w, h.h, side)?
+            ImageHeader {
+                format: from_raster_format(h.format),
+                w: h.w,
+                h: h.h,
+                channels: h.channels,
+                has_alpha: h.has_alpha,
+            }
+        },
+        .Err(err) => {
+            if err is .PixelLimit { w, h } {
+                fail .PixelLimit { w, h }
+            }
+            if !has_svg_root(bytes) {
+                fail map_image_error(err)
+            }
+            let vp = svg.probe_svg_viewport(bytes, 0u64, 0u64) catch {
+                se => fail map_svg_error(se),
+            }
+            if vp.width > std.u32.MAX_U64 || vp.height > std.u32.MAX_U64 {
+                fail .PixelLimit {
+                    w: std.num.min(vp.width, std.u32.MAX_U64).to_u32(),
+                    h: std.num.min(vp.height, std.u32.MAX_U64).to_u32(),
+                }
+            }
+            let w = vp.width.to_u32()
+            let h = vp.height.to_u32()
+            let _ = check_dimensions(w, h, side)?
+            ImageHeader {
+                format: .Svg,
+                w,
+                h,
+                channels: 4u8,
+                has_alpha: true,
+            }
+        },
+    }
+}
+
+/// Decodes PNG, JPEG, GIF, WebP, BMP, QOI, PPM, or SVG into tightly packed premultiplied RGBA8.
+pub fn decode_rgba_premul(bytes: [u8], max_side: u32) -> DecodedImage fails { ImageError } {
+    let side = effective_side(max_side)
+    let caps = caps_for_side(side)
+    let raster_hdr: Result<image.Header, image.Error> = try {
+        .Ok(image.inspect(bytes, caps)?)
+    } catch {
+        err => .Err(err),
+    }
+    match raster_hdr {
+        .Ok(hdr) => {
+            let fmt = from_raster_format(hdr.format)
+            let _ = check_dimensions(hdr.w, hdr.h, side)?
+            let px: Vec<u8> = []
+            let decoded_hdr = image.decode_into(bytes, caps, mut px) catch {
+                err => fail map_image_error(err),
+            }
+            let n = px.len()
+            premultiply_in_place(mut px.slice_mut(0, n))
+            DecodedImage {
+                format: fmt,
+                w: decoded_hdr.w,
+                h: decoded_hdr.h,
+                pixels: move px,
+            }
+        },
+        .Err(err) => {
+            if err is .PixelLimit { w, h } {
+                fail .PixelLimit { w, h }
+            }
+            if !has_svg_root(bytes) {
+                fail map_image_error(err)
+            }
+            let vp = svg.probe_svg_viewport(bytes, 0u64, 0u64) catch {
+                se => fail map_svg_error(se),
+            }
+            if vp.width > std.u32.MAX_U64 || vp.height > std.u32.MAX_U64 {
+                fail .PixelLimit {
+                    w: std.num.min(vp.width, std.u32.MAX_U64).to_u32(),
+                    h: std.num.min(vp.height, std.u32.MAX_U64).to_u32(),
+                }
+            }
+            let w = vp.width.to_u32()
+            let h = vp.height.to_u32()
+            let _ = check_dimensions(w, h, side)?
+            // `svg.Canvas` renders directly into premultiplied RGBA8 (`0xAABBGGRR`).
+            // For huge documents (> 6 MiB) validate XML budgets via `svg.render` first.
+            if bytes.len() > 6_291_456u64 {
+                let surf = svg.render(bytes, 0u64, 0u64) catch {
+                    se => fail map_svg_error(se),
+                }
+                let px = move surf.pixels
+                let n = px.len()
+                premultiply_in_place(mut px.slice_mut(0, n))
+                return DecodedImage { format: .Svg, w, h, pixels: move px }
+            }
+            let canvas = svg.canvas_try_new(vp.width, vp.height) catch {
+                se => fail map_svg_error(se),
+            }
+            let ctx = svg.svg_context_new()
+            svg.render_svg_into(bytes, vp, 0u32, false, mut canvas, mut ctx)
+            DecodedImage {
+                format: .Svg,
+                w,
+                h,
+                pixels: move canvas.pixels,
+            }
+        },
+    }
+}
+
+/// Decodes PNG, JPEG, GIF, WebP, BMP, QOI, PPM, or SVG as premultiplied RGBA8 into caller buffer `out`.
+pub fn decode_rgba_premul_into(bytes: [u8], max_side: u32, mut out: [u8]) -> ImageHeader fails { ImageError } {
+    let hdr = inspect_header(bytes, max_side)?
+    let need = hdr.w.to_u64() * hdr.h.to_u64() * 4u64
+    if out.len() < need {
+        fail .BufferTooSmall { needed: need }
+    }
+    let decoded = decode_rgba_premul(bytes, max_side)?
+    let actual = decoded.w.to_u64() * decoded.h.to_u64() * 4u64
+    if out.len() < actual {
+        fail .BufferTooSmall { needed: actual }
+    }
+    for i in 0..actual {
+        out[i] = decoded.pixels[i]
+    }
+    ImageHeader {
+        format: decoded.format,
+        w: decoded.w,
+        h: decoded.h,
+        channels: hdr.channels,
+        has_alpha: hdr.has_alpha,
+    }
+}
+
+priv fn premul_to_straight_image(premul_rgba: [u8], w: u32, h: u32) -> image.Image fails { ImageError } {
+    let need = check_dimensions(w, h, DEFAULT_MAX_SIDE)?
+    if premul_rgba.len() < need { fail .Malformed }
+    let straight: Vec<u8> = Vec.filled(need, 0u8)
+    unpremultiply_row(premul_rgba[0..need], mut straight.slice_mut(0, need))
+    image.Image { w, h, pixels: move straight }
+}
+
+/// Encodes premultiplied RGBA8 into PNG (unpremultiplying alpha identically to `canvas::encode`).
+pub fn encode_png(premul_rgba: [u8], w: u32, h: u32) -> Vec<u8> fails { ImageError } {
+    let img = premul_to_straight_image(premul_rgba, w, h)?
+    image.png_encode(img) catch { err => fail map_image_error(err) }
+}
+
+/// Encodes premultiplied RGBA8 into baseline JPEG (quality clamped to `1..=100`).
+/// Premultiplied RGB channels already represent transparency composited over opaque black,
+/// matching HTML5 `<canvas>.toDataURL("image/jpeg")` and `src/canvas.rs` `encode`.
+pub fn encode_jpeg(premul_rgba: [u8], w: u32, h: u32, quality: u32) -> Vec<u8> fails { ImageError } {
+    let need = check_dimensions(w, h, DEFAULT_MAX_SIDE)?
+    if premul_rgba.len() < need { fail .Malformed }
+    let buf: Vec<u8> = Vec.with_capacity(need)
+    buf.push_bytes(premul_rgba[0..need])
+    let q = std.num.clamp(quality, 1u32, 100u32)
+    let img = image.Image { w, h, pixels: move buf }
+    image.jpeg_encode(img, q) catch {
+        err => fail map_image_error(err),
+    }
+}
+
+/// Encodes premultiplied RGBA8 into lossless WebP (VP8L).
+pub fn encode_webp(premul_rgba: [u8], w: u32, h: u32) -> Vec<u8> fails { ImageError } {
+    let img = premul_to_straight_image(premul_rgba, w, h)?
+    image.webp_encode(img) catch { err => fail map_image_error(err) }
+}
+
+/// Encodes premultiplied RGBA8 into GIF89a (exact palette up to 256 colors, 1-bit alpha `0`/`255`).
+pub fn encode_gif(premul_rgba: [u8], w: u32, h: u32) -> Vec<u8> fails { ImageError } {
+    let img = premul_to_straight_image(premul_rgba, w, h)?
+    image.gif_encode(img) catch { err => fail map_image_error(err) }
+}
+
+/// Encodes premultiplied RGBA8 into 32-bit V4 BGRA BMP with alpha mask.
+pub fn encode_bmp(premul_rgba: [u8], w: u32, h: u32) -> Vec<u8> fails { ImageError } {
+    let img = premul_to_straight_image(premul_rgba, w, h)?
+    image.bmp_encode(img) catch { err => fail map_image_error(err) }
+}
+
+/// Encodes premultiplied RGBA8 into QOI (sRGB RGBA8).
+pub fn encode_qoi(premul_rgba: [u8], w: u32, h: u32) -> Vec<u8> fails { ImageError } {
+    let img = premul_to_straight_image(premul_rgba, w, h)?
+    image.qoi_encode(img) catch { err => fail map_image_error(err) }
+}
+
+/// Encodes premultiplied RGBA8 into binary P6 PPM (composited on black, matching JPEG).
+pub fn encode_ppm(premul_rgba: [u8], w: u32, h: u32) -> Vec<u8> fails { ImageError } {
+    let need = check_dimensions(w, h, DEFAULT_MAX_SIDE)?
+    if premul_rgba.len() < need { fail .Malformed }
+    let buf: Vec<u8> = Vec.with_capacity(need)
+    buf.push_bytes(premul_rgba[0..need])
+    let img = image.Image { w, h, pixels: move buf }
+    image.ppm_encode(img) catch { err => fail map_image_error(err) }
+}
+
+// ---- C-ABI Exports for Rust `src/canvas.rs` ----
+
+/// Probes image dimensions and format into a 16-byte little-endian header:
+/// `[w: u32_le, h: u32_le, format: u8 (1..=8), channels: u8, has_alpha: u8, 0; 5]`.
+/// Returns `0` (`VK_IMAGE_OK`) on success or negative `VK_IMAGE_*` error code.
+@export("vk_image_inspect")
+pub fn vk_image_inspect(bytes: [u8], max_side: u32, mut out_header: [u8]) -> i32 {
+    if out_header.len() < IMAGE_HEADER_ABI_BYTES {
+        return VK_IMAGE_BUFFER_TOO_SMALL
+    }
+    for i in 0..IMAGE_HEADER_ABI_BYTES { out_header[i] = 0u8 }
+    let res: Result<ImageHeader, ImageError> = try {
+        .Ok(inspect_header(bytes, max_side)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(h) => {
+            std.bytes.store_u32_le_slice(mut out_header, 0u64, h.w)
+            std.bytes.store_u32_le_slice(mut out_header, 4u64, h.h)
+            out_header[8] = h.format.code()
+            out_header[9] = h.channels
+            out_header[10] = if h.has_alpha { 1u8 } else { 0u8 }
+            VK_IMAGE_OK
+        },
+        .Err(err) => error_code(err),
+    }
+}
+
+/// Decodes PNG, JPEG, GIF, WebP, BMP, QOI, PPM, or SVG as premultiplied RGBA8 into `out_pixels`.
+/// Writes `[w, h, format_code]` into `out_meta[0..3]` when `out_meta.len() >= 3`.
+/// If `out_pixels` is smaller than `w * h * 4`, populates `out_meta` and returns `VK_IMAGE_BUFFER_TOO_SMALL` (`-4`).
+@export("vk_image_decode_premul_into")
+pub fn vk_image_decode_premul_into(bytes: [u8], max_side: u32, mut out_pixels: [u8], mut out_meta: [u32]) -> i32 {
+    let probe_res: Result<ImageHeader, ImageError> = try {
+        .Ok(inspect_header(bytes, max_side)?)
+    } catch {
+        err => .Err(err),
+    }
+    let hdr = match probe_res {
+        .Ok(h) => h,
+        .Err(err) => return error_code(err),
+    }
+    if out_meta.len() >= 3u64 {
+        out_meta[0] = hdr.w
+        out_meta[1] = hdr.h
+        out_meta[2] = hdr.format.code().to_u32()
+    }
+    let needed = hdr.w.to_u64() * hdr.h.to_u64() * 4u64
+    if out_pixels.len() < needed {
+        return VK_IMAGE_BUFFER_TOO_SMALL
+    }
+    let dec_res: Result<DecodedImage, ImageError> = try {
+        .Ok(decode_rgba_premul(bytes, max_side)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move dec_res {
+        .Ok(img) => {
+            if out_meta.len() >= 3u64 {
+                out_meta[0] = img.w
+                out_meta[1] = img.h
+                out_meta[2] = img.format.code().to_u32()
+            }
+            let actual = img.w.to_u64() * img.h.to_u64() * 4u64
+            if out_pixels.len() < actual {
+                return VK_IMAGE_BUFFER_TOO_SMALL
+            }
+            for i in 0..actual {
+                out_pixels[i] = img.pixels[i]
+            }
+            VK_IMAGE_OK
+        },
+        .Err(err) => error_code(err),
+    }
+}
+
+priv fn copy_encoded_result(res: Result<Vec<u8>, ImageError>, mut out: [u8]) -> i64 {
+    match res {
+        .Ok(encoded) => {
+            let n = encoded.len()
+            if n == 0u64 { return 0i64 }
+            if out.len() < n { return -(n.to_i64()) }
+            for i in 0..n { out[i] = encoded[i] }
+            n.to_i64()
+        },
+        .Err(_) => 0i64,
+    }
+}
+
+/// Encodes premultiplied RGBA8 into PNG in `out`. Returns encoded byte count (`> 0`),
+/// `-(required_len)` (`< 0`) if `out` is too small, or `0` on error.
+@export("vk_image_encode_png")
+pub fn vk_image_encode_png(premul_rgba: [u8], w: u32, h: u32, mut out: [u8]) -> i64 {
+    let res: Result<Vec<u8>, ImageError> = try { .Ok(encode_png(premul_rgba, w, h)?) } catch { e => .Err(e) }
+    copy_encoded_result(res, mut out)
+}
+
+/// Encodes premultiplied RGBA8 into baseline JPEG (`quality` clamped to `1..=100`) in `out`.
+/// Returns encoded byte count (`> 0`), `-(required_len)` (`< 0`) if `out` is too small, or `0` on error.
+@export("vk_image_encode_jpeg")
+pub fn vk_image_encode_jpeg(premul_rgba: [u8], w: u32, h: u32, quality: u32, mut out: [u8]) -> i64 {
+    let res: Result<Vec<u8>, ImageError> = try { .Ok(encode_jpeg(premul_rgba, w, h, quality)?) } catch { e => .Err(e) }
+    copy_encoded_result(res, mut out)
+}
+
+/// Encodes premultiplied RGBA8 into lossless WebP in `out`.
+/// Returns encoded byte count (`> 0`), `-(required_len)` (`< 0`) if `out` is too small, or `0` on error.
+@export("vk_image_encode_webp")
+pub fn vk_image_encode_webp(premul_rgba: [u8], w: u32, h: u32, mut out: [u8]) -> i64 {
+    let res: Result<Vec<u8>, ImageError> = try { .Ok(encode_webp(premul_rgba, w, h)?) } catch { e => .Err(e) }
+    copy_encoded_result(res, mut out)
+}
+
+/// Encodes premultiplied RGBA8 into GIF89a in `out`.
+/// Returns encoded byte count (`> 0`), `-(required_len)` (`< 0`) if `out` is too small, or `0` on error.
+@export("vk_image_encode_gif")
+pub fn vk_image_encode_gif(premul_rgba: [u8], w: u32, h: u32, mut out: [u8]) -> i64 {
+    let res: Result<Vec<u8>, ImageError> = try { .Ok(encode_gif(premul_rgba, w, h)?) } catch { e => .Err(e) }
+    copy_encoded_result(res, mut out)
+}
+
+/// Encodes premultiplied RGBA8 into 32-bit V4 BGRA BMP in `out`.
+/// Returns encoded byte count (`> 0`), `-(required_len)` (`< 0`) if `out` is too small, or `0` on error.
+@export("vk_image_encode_bmp")
+pub fn vk_image_encode_bmp(premul_rgba: [u8], w: u32, h: u32, mut out: [u8]) -> i64 {
+    let res: Result<Vec<u8>, ImageError> = try { .Ok(encode_bmp(premul_rgba, w, h)?) } catch { e => .Err(e) }
+    copy_encoded_result(res, mut out)
+}
+
+/// Encodes premultiplied RGBA8 into QOI in `out`.
+/// Returns encoded byte count (`> 0`), `-(required_len)` (`< 0`) if `out` is too small, or `0` on error.
+@export("vk_image_encode_qoi")
+pub fn vk_image_encode_qoi(premul_rgba: [u8], w: u32, h: u32, mut out: [u8]) -> i64 {
+    let res: Result<Vec<u8>, ImageError> = try { .Ok(encode_qoi(premul_rgba, w, h)?) } catch { e => .Err(e) }
+    copy_encoded_result(res, mut out)
+}
+
+/// Encodes premultiplied RGBA8 into binary P6 PPM in `out`.
+/// Returns encoded byte count (`> 0`), `-(required_len)` (`< 0`) if `out` is too small, or `0` on error.
+@export("vk_image_encode_ppm")
+pub fn vk_image_encode_ppm(premul_rgba: [u8], w: u32, h: u32, mut out: [u8]) -> i64 {
+    let res: Result<Vec<u8>, ImageError> = try { .Ok(encode_ppm(premul_rgba, w, h)?) } catch { e => .Err(e) }
+    copy_encoded_result(res, mut out)
+}

@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>CSS box model layout, Flexbox geometry, getComputedStyle cascade/variables, and matchMedia</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+  }
+  :root {
+    --brand-gap: 24px;
+    --accent-rgb: rgb(18, 52, 86);
+  }
+  #layout-root {
+    position: relative;
+    width: 400px;
+  }
+  .content-box-sample {
+    box-sizing: content-box;
+    width: 120px;
+    height: 50px;
+    padding: 10px 15px;
+    border: 4px solid rgb(0, 0, 0);
+  }
+  .border-box-sample {
+    box-sizing: border-box;
+    width: 120px;
+    height: 50px;
+    padding: 10px 15px;
+    border: 4px solid rgb(0, 0, 0);
+  }
+  .flex-row {
+    display: flex;
+    width: 300px;
+    gap: 15px;
+  }
+  .flex-item-1 {
+    flex: 1 1 0px;
+    height: 40px;
+  }
+  .flex-item-2 {
+    flex: 2 1 0px;
+    height: 40px;
+  }
+  .cascade-base {
+    color: rgb(255, 0, 0);
+    padding-left: var(--brand-gap);
+  }
+  #layout-root .cascade-override {
+    color: var(--accent-rgb);
+  }
+</style>
+<div id="layout-root">
+  <div id="cb" class="content-box-sample"></div>
+  <div id="bb" class="border-box-sample"></div>
+  <div id="flex" class="flex-row">
+    <div id="f1" class="flex-item-1"></div>
+    <div id="f2" class="flex-item-2"></div>
+  </div>
+  <div id="casc" class="cascade-base cascade-override"><span id="inherited-child">text</span></div>
+</div>
+<script>
+"use strict";
+
+test(() => {
+  const cb = document.getElementById("cb");
+  const rect = cb.getBoundingClientRect();
+  // 120 + 15*2 padding + 4*2 border = 158; 50 + 10*2 padding + 4*2 border = 78
+  assert_approx_equals(rect.width, 158, 0.5);
+  assert_approx_equals(rect.height, 78, 0.5);
+  assert_equals(cb.offsetWidth, 158);
+  assert_equals(cb.offsetHeight, 78);
+}, "CSS box-sizing: content-box outer geometry includes padding and border");
+
+test(() => {
+  const bb = document.getElementById("bb");
+  const rect = bb.getBoundingClientRect();
+  assert_approx_equals(rect.width, 120, 0.5);
+  assert_approx_equals(rect.height, 50, 0.5);
+  assert_equals(bb.offsetWidth, 120);
+  assert_equals(bb.offsetHeight, 50);
+}, "CSS box-sizing: border-box outer geometry equals specified width and height");
+
+test(() => {
+  const f1 = document.getElementById("f1").getBoundingClientRect();
+  const f2 = document.getElementById("f2").getBoundingClientRect();
+  // 300px container - 15px gap = 285px distributed 1:2 -> 95px and 190px
+  assert_approx_equals(f1.width, 95, 0.5);
+  assert_approx_equals(f2.width, 190, 0.5);
+  assert_approx_equals(f2.left - f1.right, 15, 0.5, "Flex gap separates items by 15px");
+}, "CSS Flexbox 1:2 flex-grow distribution and gap geometry");
+
+test(() => {
+  const casc = document.getElementById("casc");
+  const child = document.getElementById("inherited-child");
+  const cs = getComputedStyle(casc);
+  assert_equals(cs.color, "rgb(18, 52, 86)", "Higher-specificity selector with var(--accent-rgb) wins cascade");
+  assert_equals(cs.paddingLeft, "24px", "Custom property --brand-gap resolves to 24px");
+  assert_equals(getComputedStyle(child).color, "rgb(18, 52, 86)", "color inherits to descendant span");
+  assert_equals(cs.getPropertyValue("--brand-gap").trim(), "24px");
+}, "getComputedStyle cascade specificity, CSS custom properties var(), and inheritance");
+
+test(() => {
+  const el = document.createElement("div");
+  el.style.margin = "4px 8px 12px 16px";
+  document.getElementById("layout-root").appendChild(el);
+  assert_equals(el.style.marginTop, "4px");
+  assert_equals(el.style.marginRight, "8px");
+  assert_equals(el.style.marginBottom, "12px");
+  assert_equals(el.style.marginLeft, "16px");
+  assert_equals(getComputedStyle(el).marginLeft, "16px");
+  el.remove();
+}, "Inline CSSStyleDeclaration shorthand expansion and computed value reflection");
+
+test(() => {
+  const wide = window.matchMedia("(min-width: 1px)");
+  const impossible = window.matchMedia("(max-width: 0px)");
+  assert_true(wide.matches, "Viewport matches (min-width: 1px)");
+  assert_false(impossible.matches, "Viewport does not match (max-width: 0px)");
+  assert_equals(typeof wide.media, "string");
+  assert_equals(typeof wide.addEventListener, "function");
+}, "window.matchMedia evaluates viewport width media queries");
+</script>

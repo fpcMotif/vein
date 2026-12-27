@@ -1,0 +1,173 @@
+namespace veinkit
+
+priv fn take_handle_vec(handle: u64, n: u64) -> Vec<u8> {
+    if n == 0 {
+        assert handle == 0
+        return []
+    }
+    assert buf_len(handle) == n
+    let out = Vec.filled<u8>(n, 0u8)
+    assert buf_take(handle, mut out.items.slice_mut(0, n)) == n.to_i64()
+    // After take, the handle is retired and invalid
+    assert buf_len(handle) == 0
+    assert buf_free(handle) == -1
+    out
+}
+
+test "decompress official C zlib, libbrotli RFC 7932, and libzstd RFC 8878 vectors" {
+    let want = b"Hello from Vein pure-Blood compression & Brotli RFC 7932! Hello from Vein!"
+
+    let gz = std.enc.hex_decode_vec("1f8b0800000000000003f348cdc9c957482bcacf55084bcdcc5328282d4ad575cac9cf4f5148cecf2d284a2d2ececccf535053702aca2fc9c9540872735630b734365254f040d5a9080076049c464a000000")?
+    let zl = std.enc.hex_decode_vec("789cf348cdc9c957482bcacf55084bcdcc5328282d4ad575cac9cf4f5148cecf2d284a2d2ececccf535053702aca2fc9c9540872735630b734365254f040d5a90800c94118e4")?
+    let raw = std.enc.hex_decode_vec("f348cdc9c957482bcacf55084bcdcc5328282d4ad575cac9cf4f5148cecf2d284a2d2ececccf535053702aca2fc9c9540872735630b734365254f040d5a90800")?
+    let br = std.enc.hex_decode_vec("1b4900e02d8f773c6dad342fb83a98f3148d50e90d823424346f72ded244ca2a436466d2a84c2ed342d81aa4c58d0e6cc0817b8945b4005fb45c965e33da797542279d1e9bd90bf68f9c8e3801")?
+    let zs = std.enc.hex_decode_vec("28b52ffd204a1d0200b40348656c6c6f2066726f6d205665696e20707572652d426c6f6f6420636f6d7072657373696f6e20262042726f746c692052464320373933322120210100da3b0505")?
+
+    let h: u64 = 0
+    let n: u64 = 0
+
+    assert vk_decompress(1, 0, gz.view_of(), mut h, mut n) == 0
+    assert take_handle_vec(h, n).view_of() == want
+
+    assert vk_decompress(2, 0, zl.view_of(), mut h, mut n) == 0
+    assert take_handle_vec(h, n).view_of() == want
+
+    assert vk_decompress(3, 0, raw.view_of(), mut h, mut n) == 0
+    assert take_handle_vec(h, n).view_of() == want
+
+    assert vk_decompress(4, 0, br.view_of(), mut h, mut n) == 0
+    assert take_handle_vec(h, n).view_of() == want
+
+    assert vk_decompress(5, 0, zs.view_of(), mut h, mut n) == 0
+    assert take_handle_vec(h, n).view_of() == want
+
+    // Empty Brotli stream (0x3b) -> handle 0, len 0
+    let br_empty: [u8; 1] = [0x3bu8]
+    assert vk_decompress(4, 0, br_empty, mut h, mut n) == 0
+    assert h == 0 && n == 0
+
+    // Node 09_zlib.js RFC 7932 Brotli vectors (UTF-8 emoji + 3000-byte backreference run)
+    let br_emoji = std.enc.hex_decode_vec("0b128048656c6c6f2c205665696e2042726f746c69204465636f6d70726573736f722120f09f9a8003")?
+    assert vk_decompress(4, 0, br_emoji.view_of(), mut h, mut n) == 0
+    let want_emoji: [u8] = "Hello, Vein Brotli Decompressor! 🚀"
+    assert take_handle_vec(h, n).view_of() == want_emoji
+
+    let br_rep = std.enc.hex_decode_vec("1bb70b00045a7248a7d48282e4b7af555e2b61f3ce381f1b00a02700")?
+    assert vk_decompress(4, 0, br_rep.view_of(), mut h, mut n) == 0
+    assert n == 3000
+    let rep_bytes = take_handle_vec(h, n)
+    assert rep_bytes.view_of()[0..15] == b"vein-blood-jsc-"
+    assert rep_bytes.view_of()[2985..3000] == b"vein-blood-jsc-"
+
+    // Hard max_out cap enforced across all 5 decoders
+    assert vk_decompress(1, 16, gz.view_of(), mut h, mut n) == -1
+    assert vk_decompress(2, 16, zl.view_of(), mut h, mut n) == -1
+    assert vk_decompress(3, 16, raw.view_of(), mut h, mut n) == -1
+    assert vk_decompress(4, 16, br.view_of(), mut h, mut n) == -1
+    assert vk_decompress(5, 16, zs.view_of(), mut h, mut n) == -1
+
+    // Truncated / malformed streams rejected
+    assert vk_decompress(1, 0, b"bad", mut h, mut n) == -1
+    assert vk_decompress(2, 0, b"bad", mut h, mut n) == -1
+    assert vk_decompress(4, 0, [0xFFu8, 0xFFu8], mut h, mut n) == -1
+    assert vk_decompress(5, 0, b"bad", mut h, mut n) == -1
+    assert vk_decompress(99, 0, gz.view_of(), mut h, mut n) == -1
+}
+
+test "compress and decompress roundtrips across formats, levels, and 100 KiB payload" {
+    let big = Vec.with_capacity<u8>(102400)
+    for i in 0u64..102400u64 {
+        big.push((((i * 73u64) ^ (i >> 5u64)) & 0x7Fu64).to_u8())
+    }
+
+    let formats: [u32; 4] = [1u32, 2u32, 3u32, 5u32]
+    let levels: [i32; 4] = [-1i32, 0i32, 1i32, 9i32]
+
+    for fi in 0u64..4u64 {
+        let fmt = formats[fi]
+        for li in 0u64..4u64 {
+            let lvl = levels[li]
+            let eh: u64 = 0
+            let elen: u64 = 0
+
+            // Empty payload roundtrip
+            assert vk_compress(fmt, lvl, b"", mut eh, mut elen) == 0
+            let enc_empty = take_handle_vec(eh, elen)
+            let dh: u64 = 0
+            let dlen: u64 = 0
+            assert vk_decompress(fmt, 0, enc_empty.view_of(), mut dh, mut dlen) == 0
+            assert dh == 0 && dlen == 0
+
+            // 100 KiB payload roundtrip
+            assert vk_compress(fmt, lvl, big.view_of(), mut eh, mut elen) == 0
+            let enc = take_handle_vec(eh, elen)
+            assert vk_decompress(fmt, 200000, enc.view_of(), mut dh, mut dlen) == 0
+            let dec = take_handle_vec(dh, dlen)
+            assert dec == big
+        }
+    }
+
+    // Brotli encode (format 4) cleanly returns -1 (decode-only)
+    let bh: u64 = 0
+    let blen: u64 = 0
+    assert vk_compress(4, -1, b"abc", mut bh, mut blen) == -1
+}
+
+test "vk_compress_into, vk_decompress_into, vk_buf_read, and spill-to-handle" {
+    let payload = b"Fast caller-buffer compression with automatic zero-recompute spill to handle!"
+    let small: [u8; 8] = [0u8; 8]
+    let h: u64 = 0
+    let n: u64 = 0
+
+    // Undersized caller buffer -> returns 1 and spills into handle without losing output
+    assert vk_compress_into(1, 6, payload, mut small, mut h, mut n) == 1
+    assert h != 0 && n > 8
+
+    // Partial read via vk_buf_read keeps handle live
+    let head2: [u8; 2] = [0u8; 2]
+    assert vk_buf_read(h, 0, mut head2) == 2
+    assert head2 == [0x1fu8, 0x8bu8]
+
+    // Undersized vk_buf_take fails with -1 without retiring the handle
+    assert vk_buf_take(h, mut small) == -1
+    assert vk_buf_len(h) == n
+
+    let compressed = take_handle_vec(h, n)
+
+    // Sufficient caller buffer -> returns 0 with handle == 0 (single-call path!)
+    let room: [u8; 256] = [0u8; 256]
+    assert vk_decompress_into(1, 0, compressed.view_of(), mut room, mut h, mut n) == 0
+    assert h == 0 && n == payload.len()
+    assert room[0..n] == payload
+
+    // Explicit vk_buf_free on stashed buffer
+    assert vk_decompress_into(1, 0, compressed.view_of(), mut small, mut h, mut n) == 1
+    assert h != 0
+    assert vk_buf_free(h) == 0
+    assert vk_buf_free(0) == 0
+}
+
+test "vk_crc32 and vk_adler32 standard vectors and chunked chaining" {
+    // IEEE 802.3 CRC-32 standard check value ("123456789" -> 0xcbf43926)
+    assert vk_crc32(0, b"") == 0u32
+    assert vk_crc32(0, b"123456789") == 0xcbf43926u32
+    assert vk_crc32(0, b"hello") == 0x3610a686u32
+
+    let c1 = vk_crc32(0, b"1234")
+    let c2 = vk_crc32(c1, b"56789")
+    assert c2 == 0xcbf43926u32
+
+    // RFC 1950 Adler-32 standard vector ("Wikipedia" -> 0x11e60398)
+    assert vk_adler32(1, b"") == 1u32
+    assert vk_adler32(1, b"Wikipedia") == 0x11e60398u32
+
+    let a1 = vk_adler32(1, b"Wiki")
+    let a2 = vk_adler32(a1, b"pedia")
+    assert a2 == 0x11e60398u32
+
+    // Multi-chunk Adler-32 across > 5552 NMAX bytes
+    let block = Vec.filled<u8>(12000, 0xFEu8)
+    let full = vk_adler32(1, block.view_of())
+    let half = vk_adler32(1, block.view_of()[0..6000])
+    assert vk_adler32(half, block.view_of()[6000..12000]) == full
+}
