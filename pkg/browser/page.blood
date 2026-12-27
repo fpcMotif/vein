@@ -57,7 +57,7 @@ pub fn BrowserPage.report(mut page: BrowserPage, message: str) {
 }
 
 /// Records an uncaught script error, and stops the page's code if it ran out of budget.
-priv fn BrowserPage.script_failed(mut page: BrowserPage, error: str) {
+pub fn BrowserPage.script_failed(mut page: BrowserPage, error: str) {
     if page.vm.steps >= page.vm.step_limit {
         if !page.scripts_halted {
             page.scripts_halted = true
@@ -766,18 +766,22 @@ pub fn BrowserPage.dump_display_list(mut page: BrowserPage) -> str {
     vein_render.dump_display_list(dl)
 }
 
-/// Renders the current page into an RGBA8 `Framebuffer`.
+/// Renders the current page into an RGBA8 `Framebuffer`: the window's size, or with `--full` the whole page,
+/// times `--scale`.
 pub fn BrowserPage.render_framebuffer(mut page: BrowserPage) -> vein_render.Framebuffer {
-    page.flush_layout()
-    let bg = page_bg_color(page.config)
-    vein_render.paint_layout(page.dom, page.layout, page.config.width, page.config.height, bg, page.config.ahem)
+    let scale = page.config.scale
+    let dl = page.display_list()
+    let css_h = if page.config.full_page { page.content_height() } else { page.config.height.to_f32() }
+    // A framebuffer row or column beyond this helps nobody and can exhaust memory.
+    let w = std.f32.clamp(std.f32.round(page.config.width.to_f32() * scale), 1.0, 32767.0).to_u32()
+    let h = std.f32.clamp(std.f32.round(css_h * scale), 1.0, 32767.0).to_u32()
+    if scale == 1.0 { return page.paint_view(dl, w, h, 0.0, 1.0) }
+    page.paint_view(dl.scaled(scale), w, h, 0.0, scale)
 }
 
 /// Renders the current page into a lossless RGBA8 PNG byte vector.
 pub fn BrowserPage.render_png(mut page: BrowserPage) -> Vec<u8> {
-    page.flush_layout()
-    let bg = page_bg_color(page.config)
-    vein_render.paint_layout_to_png(page.dom, page.layout, page.config.width, page.config.height, bg, page.config.ahem)
+    vein_render.encode_png(page.render_framebuffer())
 }
 
 /// Renders the current page into a binary P6 PPM byte vector.
@@ -815,21 +819,53 @@ pub fn BrowserPage.console_output(page: BrowserPage) -> str from {} {
 /// Everything the browser commands need from the computer.
 pub bundle LoadHost = { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 
-priv fn load_page_for_cli(
+/// How many times in a row a page's script may send the reader on to another page.
+priv const MAX_SCRIPT_REDIRECTS: u32 = 5u32
+
+/// Opens `url` as a person asked for it, and follows pages whose scripts send the reader on at once.
+/// Reads and saves cookies and storage in `--profile`; `cookies` also carries them from page to page.
+pub fn open_page(
+    url: str,
+    config: BrowserConfig,
+    mut cookies: CookieJar,
+) -> Result<BrowserPage, str> needs { LoadHost } {
+    // Once is enough: afterwards the jar holds everything the file does.
+    if cookies.cookies.len() == 0u64 {
+        if config.profile_dir is .Some(dir) {
+            let _ok: bool = try {
+                cookies.load_from_profile(dir)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    let page = open_one_page(url, config, mut cookies, is_private_target(url))?
+    for _ in 0u32..MAX_SCRIPT_REDIRECTS {
+        let .Some(next) = page.take_navigation() else { break }
+        if !may_open(page.url, next) {
+            page.report("blocked: this page may not open $next")
+            break
+        }
+        // Only an address the person typed may lead to a private one.
+        page = open_one_page(next, config, mut cookies, is_private_target(url) && is_private_target(next))?
+    }
+    .Ok(move page)
+}
+
+priv fn load_page_for_cli(url: str, cfg: BrowserConfig) -> Result<BrowserPage, str> needs { LoadHost } {
+    let cookies = CookieJar.new()
+    open_page(url, cfg, mut cookies)
+}
+
+priv fn open_one_page(
     url: str,
     cfg: BrowserConfig,
+    mut cookies: CookieJar,
+    allow_private: bool,
 ) -> Result<BrowserPage, str> needs { LoadHost } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
-    let cookies = CookieJar.new()
-    if cfg.profile_dir is .Some(dir) {
-        let _ok: bool = try {
-            cookies.load_from_profile(dir)?
-            true
-        } catch { std.sys.IoError { .. } => false }
-    }
     // A public site must not reach this computer's own servers or the home network;
     // only a person typing such an address can.
-    let access = http.ClientFetchConfig { allow_http: true, allow_private_ips: is_private_target(url) }
+    let access = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }
     let page = try {
         provide { http.DnsLookup, http.ClientFetch(access) } {
             BrowserPage.load(url, cfg, mut cookies, now_secs)?

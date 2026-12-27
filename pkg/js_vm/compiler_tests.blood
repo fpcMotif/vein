@@ -580,3 +580,13 @@ test "compiler: Test262 Boost (Annex B for-in init, catch var shadow, CallExpr L
 
 
 
+
+test "getters and setters on the global object work by bare name" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+    let src = "var log=[]; Object.defineProperty(globalThis,'gx',{get(){return 41},set(v){log.push(v)},configurable:true}); function f(){ gx = 7; return gx + 1 } f(); f() + ':' + log.join() + ':' + typeof gx"
+    match eval_js_sync(mut vm, src, false) {
+        .Ok(v) => { assert vm.to_utf8(v) == "42:7,7:number" }
+        .Err(e) => { assert vm.to_utf8(e) == "" }
+    }
+}

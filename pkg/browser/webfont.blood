@@ -86,6 +86,7 @@ priv fn unpack_woff(d: [u8]) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 /// A cursor whose reads give 0 past the end.
+@derive(Copy)
 priv struct Reader {
     at: u64
     end: u64
@@ -140,6 +141,7 @@ priv const TAG_HMTX: u64 = 0x686D7478u64
 priv const TAG_HHEA: u64 = 0x68686561u64
 priv const TAG_HEAD: u64 = 0x68656164u64
 
+@derive(Copy)
 priv struct Woff2Table {
     tag: u64
     transformed: bool

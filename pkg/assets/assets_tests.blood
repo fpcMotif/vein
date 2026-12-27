@@ -1,0 +1,19 @@
+namespace vein_assets
+
+test "damaged fonts and pictures are refused, not trusted" {
+    let empty: Vec<u8> = []
+    let r1: Result<Font, FontError> = try Font.parse(move empty, 0u32)
+    assert r1 is .Err(FontError.NotAFont)
+    // A valid start whose table list points past the end.
+    let bad: Vec<u8> = [0u8, 1u8, 0u8, 0u8, 0u8, 40u8]
+    while bad.len() < 700u64 { bad.push(0xFFu8) }
+    let r2: Result<Font, FontError> = try Font.parse(move bad, 0u32)
+    assert r2 is .Err(_)
+    let junk: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 1u8, 2u8, 3u8]
+    assert decode_picture("x.png", junk.view_of()) is .None
+}
+
+test "UTF-8 decoding gives code points and lengths" {
+    let d: Vec<u8> = [0xE4u8, 0xB8u8, 0x96u8]
+    assert decode_utf8(d.view_of(), 0u64) == (0x4E16u32, 3u64)
+}

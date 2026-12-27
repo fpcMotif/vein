@@ -350,8 +350,7 @@ priv fn load_page_fonts(
             let cp = chars[ci]
             if page.font_search.hopeless.contains(cp) { continue }
             if book.covers(book.pick(u.families.view_of(), u.weight, u.italic), cp) { continue }
-            let covered = false
-            for key in FALLBACK_KEYS {
+            let covered = for key in FALLBACK_KEYS {
                 let mark = "fallback/$key"
                 if page.font_search.tried.contains(mark) { continue }
                 let ok = load_installed(mut book, files, key, "fallback:$key", 400u16, false)
@@ -359,9 +358,10 @@ priv fn load_page_fonts(
                 if !ok { continue }
                 book.fallbacks.push((book.faces.len() - 1u64).to_u32())
                 if book.covers(book.pick(u.families.view_of(), u.weight, u.italic), cp) {
-                    covered = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !covered { page.font_search.hopeless.insert(cp, true) }
         }

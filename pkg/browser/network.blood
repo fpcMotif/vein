@@ -189,6 +189,10 @@ pub fn CookieJar.new() -> CookieJar {
     CookieJar { cookies: [] }
 }
 
+/// Who reads or writes a cookie. Scripts neither see nor set `HttpOnly` ones.
+@derive(Copy, Eq, Show)
+pub enum CookieUser { Server, Script }
+
 /// Parses a `Set-Cookie` header value (or `document.cookie` assignment) and updates the jar.
 pub fn CookieJar.set_from_header(
     mut jar: CookieJar,
@@ -197,7 +201,7 @@ pub fn CookieJar.set_from_header(
     req_path: str,
     now_secs: i64 = 0i64,
     is_https: bool = true,
-    from_script: bool = false,
+    user: CookieUser = .Server,
 ) {
     let b: [u8] = header_val
     // Split on ';'
@@ -277,7 +281,7 @@ pub fn CookieJar.set_from_header(
     if !host_only && !may_set_domain(req_host, domain) {
         return
     }
-    if (secure && !is_https) || (http_only && from_script) {
+    if (secure && !is_https) || (http_only && user == .Script) {
         return
     }
     let expires_at: Option<i64> = if max_age is .Some(ma) { .Some(now_secs + ma) } else { expires_attr }
@@ -287,7 +291,7 @@ pub fn CookieJar.set_from_header(
     for ci in 0u64..jar.cookies.len() {
         let .Some(c) = jar.cookies.get_view(ci) else { continue }
         if c.name == name && c.domain == domain && c.path == path {
-            if from_script && c.http_only { return }
+            if user == .Script && c.http_only { return }
             continue
         }
         kept.push(Cookie {
@@ -314,7 +318,7 @@ pub fn CookieJar.cookie_header(
     jar: CookieJar,
     host: str,
     path: str,
-    include_http_only: bool,
+    user: CookieUser,
     now_secs: i64 = 0i64,
     is_https: bool = true,
 ) -> str {
@@ -322,7 +326,7 @@ pub fn CookieJar.cookie_header(
     let first = true
     for i in 0u64..jar.cookies.len() {
         let .Some(c) = jar.cookies.get_view(i) else { continue }
-        if !include_http_only && c.http_only {
+        if user == .Script && c.http_only {
             continue
         }
         if c.secure && !is_https {
@@ -721,10 +725,21 @@ pub fn may_load(page_url: str, target: str) -> bool {
     true
 }
 
+/// Whether a link or script on `page_url` may take the reader to `target`. Only a local page leads to local files.
+pub fn may_open(page_url: str, target: str) -> bool {
+    let from = url_scheme(page_url)
+    let to = url_scheme(target)
+    if from == "https" || from == "http" || from == "data" { return to == "https" || to == "http" }
+    true
+}
+
 /// Whether `url` names this computer or a private network, which only a person may open directly.
 pub fn is_private_target(url: str) -> bool {
     let host = url_host(url)
     if host == "" { return false }
+    // An IPv6 address wears brackets in a URL.
+    let hb: [u8] = host
+    if hb[0] == 91u8 && hb[hb.len() - 1u64] == 93u8 { return http.is_private(std.text.from_utf8_slice(hb[1u64..hb.len() - 1u64]) ?? "") }
     host == "localhost" || host.ends_with(".localhost") || http.is_private(host)
 }
 
@@ -772,7 +787,7 @@ pub fn fetch_resource(
         let use_cookies = page_host == "" || same_site(u.host, page_host)
         // The fragment stays in the browser.
         let wire_url = vein_core.Url { scheme: own_net_str(u.scheme), host: own_net_str(u.host), port: u.port, path: own_net_str(req_path), query: u.query.clone(), fragment: .None }.to_str()
-        let cookie_val = if use_cookies { cookies.cookie_header(u.host, req_path, true, now_secs, is_https) } else { "" }
+        let cookie_val = if use_cookies { cookies.cookie_header(u.host, req_path, .Server, now_secs, is_https) } else { "" }
 
         let resp = try {
             let req = http.ClientRequest.get(wire_url)
@@ -793,7 +808,7 @@ pub fn fetch_resource(
         let set_cookies = resp.headers.get_all("set-cookie")
         if use_cookies {
             for ci in 0u64..set_cookies.len() {
-                cookies.set_from_header(set_cookies[ci], u.host, req_path, now_secs, is_https, false)
+                cookies.set_from_header(set_cookies[ci], u.host, req_path, now_secs, is_https, .Server)
             }
         }
         if is_redirect_status(resp.status) {

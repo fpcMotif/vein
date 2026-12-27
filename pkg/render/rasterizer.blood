@@ -456,7 +456,7 @@ priv fn draw_glyphs(
             slot = known
         } else {
             slot = cache.masks.len().to_u32()
-            cache.masks.push(fonts.mask(g.face, g.glyph, px_size, quarter, bold, italic))
+            cache.masks.push(fonts.mask(g.face, g.glyph, px_size, quarter, vein_assets.GlyphStyle { bold, italic }))
             cache.index.insert(key, slot)
         }
         let m = cache.masks[slot.to_u64()]

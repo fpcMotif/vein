@@ -5497,6 +5497,24 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                     return .Continue
                 }
             }
+            // `innerWidth` and its like are getters on the global object.
+            if vm.lookup_prop_chain(vm.global_obj, atom) is .Some(found) && (found.3 & ATTR_ACCESSOR) != 0 {
+                let getter = vm.heap.get_accessor_pair(found.1, found.0).getter
+                if getter.is_obj() {
+                    let outcome = vm.invoke_with_post_action(getter, JsValue.from_obj(vm.global_obj), [], dst, true, stop_depth, .WriteDst)
+                    match outcome {
+                        .Value(v) => vm.regs[(base + dst.to_u32()).to_u64()] = v
+                        .PushedFrame => {}
+                        .YieldHost { host_fn_id, this_val: ht, args: hargs } => {
+                            return .Yield(.HostCall { host_fn_id, this_val: ht, args: hargs })
+                        }
+                        .Thrown(err) => {
+                            if !vm.unwind_exception(err, stop_depth) { return .Yield(.Throw(err)) }
+                        }
+                    }
+                    return .Continue
+                }
+            }
             let v = vm.get_prop_readonly(vm.global_obj, atom)
             vm.regs[(base + dst.to_u32()).to_u64()] = v
             return .Continue
@@ -5526,6 +5544,22 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                         vm.heap.objects[gidx].obj.dict[si].value = v
                         return .Continue
                     }
+                }
+            }
+            if vm.lookup_prop_chain(vm.global_obj, atom) is .Some(found) && (found.3 & ATTR_ACCESSOR) != 0 {
+                let setter = vm.heap.get_accessor_pair(found.1, found.0).setter
+                if setter.is_obj() {
+                    match vm.invoke_with_post_action(setter, JsValue.from_obj(vm.global_obj), [v], 0, true, stop_depth, .Discard) {
+                        .Value(_) => {}
+                        .PushedFrame => {}
+                        .YieldHost { host_fn_id, this_val: ht, args: hargs } => {
+                            return .Yield(.HostCall { host_fn_id, this_val: ht, args: hargs })
+                        }
+                        .Thrown(err) => {
+                            if !vm.unwind_exception(err, stop_depth) { return .Yield(.Throw(err)) }
+                        }
+                    }
+                    return .Continue
                 }
             }
             let _ = vm.set_prop(vm.global_obj, atom, v)

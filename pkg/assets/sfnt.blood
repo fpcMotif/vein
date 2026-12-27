@@ -4,6 +4,7 @@
 /// a damaged font draws wrong or empty glyphs, and never traps. PostScript (`CFF`) outlines are refused.
 namespace vein_assets
 
+@derive(Copy)
 pub enum FontError {
     NotAFont
     NoTrueTypeOutlines

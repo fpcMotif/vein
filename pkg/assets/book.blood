@@ -147,12 +147,19 @@ pub fn FontBook.metrics(book: FontBook, pick: FontPick, size: f32) -> (f32, f32,
     (std.f32.round(f.ascent * size), std.f32.round(f.descent * size), f.line_gap * size)
 }
 
+/// The style asked for. What the font lacks is faked: slanted or thickened outlines.
+@derive(Copy, Eq, Show)
+pub struct GlyphStyle {
+    pub bold: bool
+    pub italic: bool
+}
+
 /// Draws one placed glyph's mask at a quarter-pixel pen position.
-pub fn FontBook.mask(book: FontBook, face: u32, glyph: u32, size: f32, quarter: u32, bold: bool, italic: bool) -> GlyphMask {
+pub fn FontBook.mask(book: FontBook, face: u32, glyph: u32, size: f32, quarter: u32, style: GlyphStyle) -> GlyphMask {
     if face.to_u64() >= book.faces.len() { return GlyphMask.empty() }
     let f = book.faces[face.to_u64()]
-    let slant: f32 = if italic && !f.italic { 0.21 } else { 0.0 }
-    let extra: f32 = if bold && f.weight < 600u16 { std.f32.max(size / 24.0, 0.5) } else { 0.0 }
+    let slant: f32 = if style.italic && !f.italic { 0.21 } else { 0.0 }
+    let extra: f32 = if style.bold && f.weight < 600u16 { std.f32.max(size / 24.0, 0.5) } else { 0.0 }
     rasterize_outline(f.font.outline(glyph, size, slant), quarter.to_f32() * 0.25, extra)
 }
 
