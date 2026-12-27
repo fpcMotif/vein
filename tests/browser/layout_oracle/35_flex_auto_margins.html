@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Flex auto margins absorbing free space</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .f1 { display: flex; width: 400px; height: 60px; }
+        .left { width: 80px; height: 30px; }
+        .right { width: 80px; height: 30px; margin-left: auto; }
+        .f2 { display: flex; width: 400px; height: 100px; }
+        .ctr { width: 100px; height: 40px; margin: auto; }
+        
+</style>
+</head>
+<body>
+
+        <div class="f1"><div class="left" data-t="left"></div><div class="right" data-t="right"></div></div>
+        <div class="f2"><div class="ctr" data-t="ctr"></div></div>
+        
+</body>
+</html>

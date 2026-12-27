@@ -1,0 +1,2023 @@
+/// ECMA-262 (ES2024+) Recursive-Descent Statement & Declaration Parser.
+namespace vein_js_ast
+
+priv const MAX_PARSE_DEPTH: u32 = 512
+
+@derive(Copy, Eq, Show)
+priv struct LabelEntry {
+    pub name: vein_core.AtomId
+    pub is_iteration: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct PeekInfo {
+    pub kind: TokenKind
+    pub lt_before: bool
+    pub has_escape: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct ExprRes {
+    pub id: ExprId
+    pub parenthesized: bool
+    pub cover_init_span: Option<vein_core.Span>
+}
+
+priv struct Parser {
+    pub lex: Lexer
+    pub prog: Program
+    pub cur: Token
+    pub prev_end: u32
+    pub strict: bool
+    pub is_module: bool
+    pub in_function: bool
+    pub in_generator: bool
+    pub in_async: bool
+    pub in_class_static_block: bool
+    pub in_class: bool
+    pub allow_super_prop: bool
+    pub allow_super_call: bool
+    pub allow_in: bool
+    pub allow_new_target: bool
+    pub loop_depth: u32
+    pub switch_depth: u32
+    pub labels: Vec<LabelEntry>
+    pub expr_depth: u32
+}
+
+priv fn parser_new(src: str, is_module: bool, strict: bool, mut atoms: vein_core.AtomTable) -> Parser fails { ParseError } {
+    let lex = Lexer.new(src, is_module)
+    let first = lex.next_token(mut atoms)?
+    let mode: ProgramMode = if is_module { .Module } else if strict { .ScriptStrict } else { .ScriptSloppy }
+    let prog = Program.new(mode)
+    Parser {
+        lex: move lex
+        prog: move prog
+        cur: move first
+        prev_end: 0
+        strict
+        is_module
+        in_function: false
+        in_generator: false
+        in_async: false
+        in_class_static_block: false
+        in_class: false
+        allow_super_prop: false
+        allow_super_call: false
+        allow_in: true
+        allow_new_target: false
+        loop_depth: 0
+        switch_depth: 0
+        labels: Vec.new()
+        expr_depth: 0
+    }
+}
+
+priv fn parse_err(p: Parser, span: vein_core.Span, msg: str) -> ParseError {
+    ParseError.from_src(msg, span, p.lex.src)
+}
+
+priv fn err_cur(p: Parser, msg: str) -> ParseError {
+    ParseError.from_src(msg, p.cur.span, p.lex.src)
+}
+
+priv fn bump(mut p: Parser, mut atoms: vein_core.AtomTable) fails { ParseError } {
+    p.prev_end = p.cur.span.end
+    let next_tok = p.lex.next_token(mut atoms)?
+    p.cur = move next_tok
+}
+
+priv fn eat(mut p: Parser, mut atoms: vein_core.AtomTable, kind: TokenKind) -> bool fails { ParseError } {
+    if p.cur.kind == kind {
+        bump(mut p, mut atoms)?
+        return true
+    }
+    false
+}
+
+priv fn expect(mut p: Parser, mut atoms: vein_core.AtomTable, kind: TokenKind, msg: str) fails { ParseError } {
+    if p.cur.kind != kind {
+        fail err_cur(p, msg)
+    }
+    bump(mut p, mut atoms)?
+}
+
+/// Automatic Semicolon Insertion (ECMA-262 §12.9.1).
+priv fn expect_semi(mut p: Parser, mut atoms: vein_core.AtomTable) fails { ParseError } {
+    if p.cur.kind == .Semi {
+        bump(mut p, mut atoms)?
+        return
+    }
+    if p.cur.kind == .RBrace || p.cur.kind == .Eof || p.cur.line_terminator_before {
+        return
+    }
+    fail err_cur(p, "Expected ';' or line terminator")
+}
+
+/// Peeks the next token without mutating parser state.
+priv fn peek_next(mut p: Parser, mut atoms: vein_core.AtomTable) -> PeekInfo {
+    let cp = p.lex.checkpoint()
+    let tok_res: Result<Token, ParseError> = try p.lex.next_token(mut atoms)
+    p.lex.restore(cp)
+    match tok_res {
+        .Ok(tok) => PeekInfo {
+            kind: tok.kind
+            lt_before: tok.line_terminator_before
+            has_escape: tok.has_escape
+        }
+        .Err(_) => PeekInfo {
+            kind: .Eof
+            lt_before: false
+            has_escape: false
+        }
+    }
+}
+
+/// Interns the current token's identifier name (works for both `Ident` and any keyword).
+priv fn cur_ident_name_atom(p: Parser, mut atoms: vein_core.AtomTable) -> Option<vein_core.AtomId> {
+    if p.cur.kind == .Ident {
+        return .Some(p.cur.atom)
+    }
+    if keyword_text(p.cur.kind) is .Some(kw) {
+        return .Some(atoms.intern(kw))
+    }
+    .None
+}
+
+/// Parses an `IdentifierName` (any identifier or keyword, e.g. property name).
+priv fn parse_ident_name(mut p: Parser, mut atoms: vein_core.AtomTable) -> (vein_core.AtomId, vein_core.Span) fails { ParseError } {
+    let span = p.cur.span
+    if cur_ident_name_atom(p, mut atoms) is .Some(atom) {
+        bump(mut p, mut atoms)?
+        return (atom, span)
+    }
+    fail err_cur(p, "Expected identifier name")
+}
+
+/// Returns true if the current token is a valid `IdentifierReference` / `Identifier` in the current context.
+priv fn is_valid_ident_ref_token(p: Parser, atoms: vein_core.AtomTable) -> bool {
+    match p.cur.kind {
+        .Ident => {
+            if p.cur.has_escape {
+                let s = atoms.get(p.cur.atom)
+                if is_reserved_word_str(s) {
+                    return false
+                }
+                if p.strict && is_strict_reserved_word(s) {
+                    return false
+                }
+                if (p.in_async || p.is_module || p.in_class_static_block) && s == "await" {
+                    return false
+                }
+                if (p.in_generator || p.strict) && s == "yield" {
+                    return false
+                }
+            }
+            if p.strict {
+                let s = atoms.get(p.cur.atom)
+                if is_strict_reserved_word(s) {
+                    return false
+                }
+            }
+            true
+        }
+        .KwAsync | .KwOf | .KwFrom | .KwAs | .KwGet | .KwSet | .KwTarget | .KwMeta => true
+        .KwLet | .KwStatic => !p.strict
+        .KwYield => !p.strict && !p.in_generator
+        .KwAwait => !p.in_async && !p.is_module && !p.in_class_static_block
+        _ => false
+    }
+}
+
+/// Checks if an identifier atom is `eval` or `arguments` (forbidden in strict bindings/assignments).
+priv fn is_eval_or_arguments(atom: vein_core.AtomId) -> bool {
+    atom == vein_core.ATOM_EVAL || atom == vein_core.ATOM_ARGUMENTS
+}
+
+/// Parses an `IdentifierReference` (variable reference or label).
+priv fn parse_ident_ref(mut p: Parser, mut atoms: vein_core.AtomTable) -> (vein_core.AtomId, vein_core.Span) fails { ParseError } {
+    if !is_valid_ident_ref_token(p, atoms) {
+        fail err_cur(p, "Expected identifier")
+    }
+    let span = p.cur.span
+    let atom = if cur_ident_name_atom(p, mut atoms) is .Some(a) { a } else { fail err_cur(p, "Expected identifier") }
+    bump(mut p, mut atoms)?
+    (atom, span)
+}
+
+/// Parses a `BindingIdentifier`, enforcing strict-mode `eval`/`arguments` restriction.
+priv fn parse_binding_ident(mut p: Parser, mut atoms: vein_core.AtomTable) -> (vein_core.AtomId, vein_core.Span) fails { ParseError } {
+    let pair = parse_ident_ref(mut p, mut atoms)?
+    if p.strict && is_eval_or_arguments(pair.0) {
+        fail parse_err(p, pair.1, "Cannot bind 'eval' or 'arguments' in strict mode")
+    }
+    pair
+}
+
+/// Collects all bound `AtomId`s inside a `Pat` into `out` (iteratively via explicit stack).
+priv fn collect_pat_bound_names(prog: Program, root: PatId, mut out: Vec<(vein_core.AtomId, vein_core.Span)>) {
+    let stack: Vec<PatId> = Vec.new()
+    stack.push(root)
+    while stack.len() > 0 {
+        let pop_res: Option<PatId> = try stack.pop()
+        let .Some(pid) = pop_res else { break }
+        let pat = prog.pat(pid)
+        match pat.kind {
+            .Ident(atom) => {
+                out.push((atom, pat.span))
+            }
+            .Array { elems, rest } => {
+                for i in 0..elems.len() {
+                    if elems[i] is .Some(eid) {
+                        stack.push(eid)
+                    }
+                }
+                if rest is .Some(rid) {
+                    stack.push(rid)
+                }
+            }
+            .Object { props, rest } => {
+                for i in 0..props.len() {
+                    stack.push(props[i].value)
+                }
+                if rest is .Some(rid) {
+                    stack.push(rid)
+                }
+            }
+            .Assign { left, right: _ } => {
+                stack.push(left)
+            }
+            .ExprTarget(_) => ()
+        }
+    }
+}
+
+/// Checks for duplicate bindings inside a `let`/`const` lexical declaration and forbids `let` as name.
+priv fn validate_lexical_names(
+    p: Parser,
+    atoms: vein_core.AtomTable,
+    names: Vec<(vein_core.AtomId, vein_core.Span)>,
+    forbid_let_name: bool,
+) fails { ParseError } {
+    let seen: Set<vein_core.AtomId> = Set.new()
+    for i in 0..names.len() {
+        let pair = names[i]
+        let atom = pair.0
+        let span = pair.1
+        if forbid_let_name && atoms.get(atom) == "let" {
+            fail parse_err(p, span, "'let' is disallowed as a lexically bound name")
+        }
+        if seen.contains(atom) {
+            fail parse_err(p, span, "Duplicate lexical binding in declaration")
+        }
+        seen.insert(atom)
+    }
+}
+
+/// Checks if a statement list has duplicate lexical declarations or lex/var collisions.
+priv fn validate_block_scope_decls(
+    p: Parser,
+    stmts: Vec<StmtId>,
+    is_top_level: bool,
+    param_names: Option<Vec<(vein_core.AtomId, vein_core.Span)>>,
+) fails { ParseError } {
+    let lex_names: Set<vein_core.AtomId> = Set.new()
+    let var_names: Set<vein_core.AtomId> = Set.new()
+
+    if param_names is .Some(pnames) {
+        for i in 0..pnames.len() {
+            var_names.insert(pnames[i].0)
+        }
+    }
+
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        let st = p.prog.stmt(sid)
+        let st_span = st.span
+        match st.kind {
+            .VarDecl { kind, decls } => {
+                let bound: Vec<(vein_core.AtomId, vein_core.Span)> = Vec.new()
+                for d in 0..decls.len() {
+                    collect_pat_bound_names(p.prog, decls[d].pat, mut bound)
+                }
+                match kind {
+                    .Var => {
+                        for k in 0..bound.len() {
+                            let atom = bound[k].0
+                            if lex_names.contains(atom) {
+                                fail parse_err(p, bound[k].1, "Identifier has already been declared lexically")
+                            }
+                            var_names.insert(atom)
+                        }
+                    }
+                    .Let | .Const => {
+                        for k in 0..bound.len() {
+                            let atom = bound[k].0
+                            if lex_names.contains(atom) || var_names.contains(atom) {
+                                fail parse_err(p, bound[k].1, "Identifier has already been declared")
+                            }
+                            lex_names.insert(atom)
+                        }
+                    }
+                }
+            }
+            .ClassDecl(cid) => {
+                let cls = p.prog.class(cid)
+                if cls.name is .Some(atom) {
+                    if lex_names.contains(atom) || var_names.contains(atom) {
+                        fail parse_err(p, st_span, "Class identifier has already been declared")
+                    }
+                    lex_names.insert(atom)
+                }
+            }
+            .FnDecl(fid) => {
+                let f = p.prog.func(fid)
+                if f.name is .Some(atom) {
+                    // Function declarations are lexical inside blocks & modules, var-like at script/function top level.
+                    if !is_top_level || p.is_module {
+                        if lex_names.contains(atom) || var_names.contains(atom) {
+                            fail parse_err(p, st_span, "Function identifier has already been declared")
+                        }
+                        lex_names.insert(atom)
+                    } else {
+                        if lex_names.contains(atom) {
+                            fail parse_err(p, st_span, "Function identifier collides with lexical binding")
+                        }
+                        var_names.insert(atom)
+                    }
+                }
+            }
+            .ExportNamed { decl, specifiers: _, source: _ } => {
+                if decl is .Some(dsid) {
+                    let inner: Vec<StmtId> = Vec.new()
+                    inner.push(dsid)
+                    // Collect exported declaration names into current module scope
+                    let dst = p.prog.stmt(dsid)
+                    match dst.kind {
+                        .VarDecl { kind, decls } => {
+                            let bound: Vec<(vein_core.AtomId, vein_core.Span)> = Vec.new()
+                            for d in 0..decls.len() {
+                                collect_pat_bound_names(p.prog, decls[d].pat, mut bound)
+                            }
+                            for k in 0..bound.len() {
+                                let atom = bound[k].0
+                                if lex_names.contains(atom) || var_names.contains(atom) {
+                                    fail parse_err(p, bound[k].1, "Duplicate exported binding")
+                                }
+                                if kind == .Var {
+                                    var_names.insert(atom)
+                                } else {
+                                    lex_names.insert(atom)
+                                }
+                            }
+                        }
+                        .ClassDecl(cid) => {
+                            if p.prog.class(cid).name is .Some(atom) {
+                                if lex_names.contains(atom) || var_names.contains(atom) {
+                                    fail parse_err(p, st_span, "Duplicate exported class binding")
+                                }
+                                lex_names.insert(atom)
+                            }
+                        }
+                        .FnDecl(fid) => {
+                            if p.prog.func(fid).name is .Some(atom) {
+                                if lex_names.contains(atom) || var_names.contains(atom) {
+                                    fail parse_err(p, st_span, "Duplicate exported function binding")
+                                }
+                                lex_names.insert(atom)
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            .ImportDecl { specifiers, source: _ } => {
+                for k in 0..specifiers.len() {
+                    let loc = match specifiers[k] {
+                        .Named { imported: _, local, span } => (local, span)
+                        .Default { local, span } => (local, span)
+                        .Namespace { local, span } => (local, span)
+                    }
+                    if lex_names.contains(loc.0) || var_names.contains(loc.0) {
+                        fail parse_err(p, loc.1, "Duplicate imported binding")
+                    }
+                    lex_names.insert(loc.0)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Parses a statement list up to `end_kind` (`Eof` or `RBrace`), handling `"use strict"` directive prologue.
+priv fn parse_stmt_list(
+    mut p: Parser,
+    mut atoms: vein_core.AtomTable,
+    end_kind: TokenKind,
+    check_directives: bool,
+    has_simple_params: bool,
+    is_top_level: bool,
+    param_names: Option<Vec<(vein_core.AtomId, vein_core.Span)>>,
+) -> (Vec<StmtId>, bool) fails { ParseError } {
+    let stmts: Vec<StmtId> = Vec.new()
+    let in_prologue = check_directives
+    let became_strict = false
+    let prologue_legacy_octal: Option<vein_core.Span> = .None
+
+    while p.cur.kind != end_kind && p.cur.kind != .Eof {
+        // Detect directive candidates before parsing the statement.
+        let is_str_start = in_prologue && p.cur.kind == .StrLit
+        let str_has_escape = p.cur.has_escape
+        let str_legacy_octal = p.cur.legacy_octal
+        let str_span = p.cur.span
+
+        let sid = parse_stmt_list_item(mut p, mut atoms)?
+        if in_prologue {
+            let st = p.prog.stmt(sid)
+            let is_dir_stmt = if is_str_start {
+                match st.kind {
+                    .ExprStmt(eid) => {
+                        match p.prog.expr(eid).kind {
+                            .StrLit(s) => {
+                                if str_legacy_octal && prologue_legacy_octal is .None {
+                                    prologue_legacy_octal = .Some(str_span)
+                                }
+                                if !str_has_escape && s == "use strict" {
+                                    if !has_simple_params {
+                                        fail parse_err(p, str_span, "Illegal 'use strict' directive in function with non-simple parameter list")
+                                    }
+                                    if prologue_legacy_octal is .Some(oct_sp) {
+                                        fail parse_err(p, oct_sp, "Octal escape sequences are not allowed in strict mode")
+                                    }
+                                    p.strict = true
+                                    became_strict = true
+                                }
+                                true
+                            }
+                            _ => false
+                        }
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
+            if !is_dir_stmt {
+                in_prologue = false
+            }
+        }
+        stmts.push(sid)
+    }
+
+    validate_block_scope_decls(p, stmts, is_top_level, param_names)?
+    (move stmts, became_strict)
+}
+
+/// True if `let` at current token begins a lexical declaration (as opposed to identifier `let`).
+priv fn is_let_decl_start(mut p: Parser, mut atoms: vein_core.AtomTable) -> bool {
+    if p.cur.kind != .KwLet || p.cur.has_escape {
+        return false
+    }
+    let pk = peek_next(mut p, mut atoms)
+    match pk.kind {
+        .LBracket | .LBrace | .Ident => true
+        .KwLet | .KwStatic | .KwYield | .KwAwait | .KwAsync | .KwOf
+        | .KwFrom | .KwAs | .KwGet | .KwSet | .KwTarget | .KwMeta => true
+        _ => false
+    }
+}
+
+/// True if `async [no LT] function` is at current position.
+priv fn is_async_fn_start(mut p: Parser, mut atoms: vein_core.AtomTable) -> bool {
+    if p.cur.kind != .KwAsync || p.cur.has_escape {
+        return false
+    }
+    let pk = peek_next(mut p, mut atoms)
+    pk.kind == .KwFunction && !pk.lt_before
+}
+
+/// Parses a StatementListItem (Statement or Declaration).
+priv fn parse_stmt_list_item(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    match p.cur.kind {
+        .KwFunction => return parse_fn_decl(mut p, mut atoms, false, false)?
+        .KwClass => return parse_class_decl(mut p, mut atoms, false)?
+        .KwConst => return parse_var_decl_stmt(mut p, mut atoms, .Const)?
+        .KwLet => {
+            if is_let_decl_start(mut p, mut atoms) {
+                return parse_var_decl_stmt(mut p, mut atoms, .Let)?
+            }
+        }
+        .KwAsync => {
+            if is_async_fn_start(mut p, mut atoms) {
+                return parse_fn_decl(mut p, mut atoms, true, false)?
+            }
+        }
+        .KwImport => {
+            let pk = peek_next(mut p, mut atoms)
+            if pk.kind != .LParen && pk.kind != .Dot {
+                if !p.is_module {
+                    fail err_cur(p, "'import' declaration may only appear at top level of a module")
+                }
+                return parse_import_decl(mut p, mut atoms)?
+            }
+        }
+        .KwExport => {
+            if !p.is_module {
+                fail err_cur(p, "'export' declaration may only appear at top level of a module")
+            }
+            return parse_export_decl(mut p, mut atoms)?
+        }
+        _ => ()
+    }
+    parse_stmt(mut p, mut atoms, false)?
+}
+
+/// Parses a single Statement (non-declaration, except sloppy Annex B single-stmt function if `allow_fn`).
+priv fn parse_stmt(mut p: Parser, mut atoms: vein_core.AtomTable, allow_legacy_fn: bool) -> StmtId fails { ParseError } {
+    if p.expr_depth >= MAX_PARSE_DEPTH {
+        fail err_cur(p, "Maximum parser nesting depth exceeded")
+    }
+    p.expr_depth += 1
+    let res: Result<StmtId, ParseError> = try parse_stmt_inner(mut p, mut atoms, allow_legacy_fn)
+    p.expr_depth -= 1
+    match res {
+        .Ok(sid) => sid
+        .Err(e) => fail e
+    }
+}
+
+priv fn parse_stmt_inner(mut p: Parser, mut atoms: vein_core.AtomTable, allow_legacy_fn: bool) -> StmtId fails { ParseError } {
+    match p.cur.kind {
+        .LBrace => {
+            let bid = parse_block(mut p, mut atoms, .None)?
+            let span = p.prog.block(bid).span
+            return p.prog.alloc_stmt(.Block(bid), span)
+        }
+        .Semi => {
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            return p.prog.alloc_stmt(.Empty, span)
+        }
+        .KwVar => return parse_var_decl_stmt(mut p, mut atoms, .Var)?
+        .KwIf => return parse_if_stmt(mut p, mut atoms)?
+        .KwSwitch => return parse_switch_stmt(mut p, mut atoms)?
+        .KwFor => return parse_for_stmt(mut p, mut atoms)?
+        .KwWhile => return parse_while_stmt(mut p, mut atoms)?
+        .KwDo => return parse_do_while_stmt(mut p, mut atoms)?
+        .KwReturn => return parse_return_stmt(mut p, mut atoms)?
+        .KwBreak => return parse_break_stmt(mut p, mut atoms)?
+        .KwContinue => return parse_continue_stmt(mut p, mut atoms)?
+        .KwThrow => return parse_throw_stmt(mut p, mut atoms)?
+        .KwTry => return parse_try_stmt(mut p, mut atoms)?
+        .KwWith => return parse_with_stmt(mut p, mut atoms)?
+        .KwDebugger => {
+            let start = p.cur.span.start
+            bump(mut p, mut atoms)?
+            expect_semi(mut p, mut atoms)?
+            return p.prog.alloc_stmt(.Debugger, vein_core.Span.new(start, p.prev_end))
+        }
+        .KwConst => fail err_cur(p, "Lexical declaration cannot appear in a single-statement context")
+        .KwClass => fail err_cur(p, "Class declaration cannot appear in a single-statement context")
+        .KwFunction => {
+            if !p.strict && allow_legacy_fn {
+                let pk = peek_next(mut p, mut atoms)
+                if pk.kind != .Star {
+                    return parse_fn_decl(mut p, mut atoms, false, false)?
+                }
+            }
+            fail err_cur(p, "Function declaration cannot appear in a single-statement context")
+        }
+        .KwAsync => {
+            if is_async_fn_start(mut p, mut atoms) {
+                fail err_cur(p, "Async function declaration cannot appear in a single-statement context")
+            }
+        }
+        .KwLet => {
+            let pk = peek_next(mut p, mut atoms)
+            if pk.kind == .LBracket {
+                fail err_cur(p, "Lexical declaration 'let [' cannot appear in a single-statement context")
+            }
+        }
+        _ => ()
+    }
+
+    // LabeledStatement check: Identifier ':' Statement
+    if is_valid_ident_ref_token(p, atoms) {
+        let pk = peek_next(mut p, mut atoms)
+        if pk.kind == .Colon {
+            return parse_labeled_stmt(mut p, mut atoms)?
+        }
+    }
+
+    // ExpressionStatement
+    let start = p.cur.span.start
+    let expr = parse_expr(mut p, mut atoms)?
+    expect_semi(mut p, mut atoms)?
+    p.prog.alloc_stmt(.ExprStmt(expr), vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_block(
+    mut p: Parser,
+    mut atoms: vein_core.AtomTable,
+    extra_bindings: Option<Vec<(vein_core.AtomId, vein_core.Span)>>,
+) -> BlockId fails { ParseError } {
+    let start = p.cur.span.start
+    expect(mut p, mut atoms, .LBrace, "Expected '{'")?
+    let res = parse_stmt_list(mut p, mut atoms, .RBrace, false, true, false, extra_bindings)?
+    let stmts = res.0
+    expect(mut p, mut atoms, .RBrace, "Expected '}'")?
+    p.prog.alloc_block(move stmts, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_var_decl_stmt(mut p: Parser, mut atoms: vein_core.AtomTable, kind: VarKind) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // consume var / let / const
+    let decls = parse_var_declarators(mut p, mut atoms, kind, false)?
+    expect_semi(mut p, mut atoms)?
+    p.prog.alloc_stmt(.VarDecl { kind, decls: move decls }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_var_declarators(
+    mut p: Parser,
+    mut atoms: vein_core.AtomTable,
+    kind: VarKind,
+    for_head: bool,
+) -> Vec<VarDeclarator> fails { ParseError } {
+    let decls: Vec<VarDeclarator> = Vec.new()
+    let all_names: Vec<(vein_core.AtomId, vein_core.Span)> = Vec.new()
+
+    loop {
+        let d_start = p.cur.span.start
+        let pat = parse_binding_pat(mut p, mut atoms)?
+        let init: Option<ExprId> = if eat(mut p, mut atoms, .Eq)? {
+            let e = parse_assign_expr(mut p, mut atoms)?
+            .Some(e)
+        } else {
+            .None
+        }
+        // `const` requires initializer unless this is a single-declarator for-in/for-of head.
+        if kind == .Const && init is .None && !for_head {
+            fail parse_err(p, vein_core.Span.new(d_start, p.prev_end), "Missing initializer in const declaration")
+        }
+        // Destructuring binding requires initializer unless in for-in/for-of head.
+        if init is .None && !for_head {
+            match p.prog.pat(pat).kind {
+                .Array { elems: _, rest: _ } | .Object { props: _, rest: _ } => {
+                    fail parse_err(p, vein_core.Span.new(d_start, p.prev_end), "Missing initializer in destructuring declaration")
+                }
+                _ => ()
+            }
+        }
+        if kind == .Let || kind == .Const {
+            collect_pat_bound_names(p.prog, pat, mut all_names)
+        }
+        decls.push(VarDeclarator { pat, init, span: vein_core.Span.new(d_start, p.prev_end) })
+        if !eat(mut p, mut atoms, .Comma)? {
+            break
+        }
+    }
+
+    if kind == .Let || kind == .Const {
+        validate_lexical_names(p, atoms, all_names, true)?
+    }
+    decls
+}
+
+priv fn parse_if_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'if'
+    expect(mut p, mut atoms, .LParen, "Expected '(' after 'if'")?
+    let cond = parse_expr(mut p, mut atoms)?
+    expect(mut p, mut atoms, .RParen, "Expected ')' after if condition")?
+    let consequent = parse_stmt(mut p, mut atoms, true)?
+    let alternate: Option<StmtId> = if eat(mut p, mut atoms, .KwElse)? {
+        let alt = parse_stmt(mut p, mut atoms, true)?
+        .Some(alt)
+    } else {
+        .None
+    }
+    p.prog.alloc_stmt(.If { cond, consequent, alternate }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_switch_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'switch'
+    expect(mut p, mut atoms, .LParen, "Expected '(' after 'switch'")?
+    let discriminant = parse_expr(mut p, mut atoms)?
+    expect(mut p, mut atoms, .RParen, "Expected ')' after switch expression")?
+    expect(mut p, mut atoms, .LBrace, "Expected '{' for switch body")?
+
+    p.switch_depth += 1
+    let cases: Vec<SwitchCase> = Vec.new()
+    let all_case_stmts: Vec<StmtId> = Vec.new()
+    let has_default = false
+
+    while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+        let c_start = p.cur.span.start
+        let cond: Option<ExprId> = if eat(mut p, mut atoms, .KwCase)? {
+            let e = parse_expr(mut p, mut atoms)?
+            expect(mut p, mut atoms, .Colon, "Expected ':' after case expression")?
+            .Some(e)
+        } else if eat(mut p, mut atoms, .KwDefault)? {
+            if has_default {
+                p.switch_depth -= 1
+                fail parse_err(p, vein_core.Span.new(c_start, p.prev_end), "More than one default clause in switch statement")
+            }
+            has_default = true
+            expect(mut p, mut atoms, .Colon, "Expected ':' after 'default'")?
+            .None
+        } else {
+            p.switch_depth -= 1
+            fail err_cur(p, "Expected 'case', 'default', or '}' in switch statement")
+        }
+
+        let consequent: Vec<StmtId> = Vec.new()
+        while p.cur.kind != .KwCase && p.cur.kind != .KwDefault
+            && p.cur.kind != .RBrace && p.cur.kind != .Eof {
+            let s = parse_stmt_list_item(mut p, mut atoms)?
+            consequent.push(s)
+            all_case_stmts.push(s)
+        }
+        cases.push(SwitchCase {
+            cond
+            consequent: move consequent
+            span: vein_core.Span.new(c_start, p.prev_end)
+        })
+    }
+
+    p.switch_depth -= 1
+    expect(mut p, mut atoms, .RBrace, "Expected '}' after switch body")?
+    validate_block_scope_decls(p, all_case_stmts, false, .None)?
+    p.prog.alloc_stmt(.Switch { discriminant, cases: move cases }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_while_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'while'
+    expect(mut p, mut atoms, .LParen, "Expected '(' after 'while'")?
+    let cond = parse_expr(mut p, mut atoms)?
+    expect(mut p, mut atoms, .RParen, "Expected ')' after while condition")?
+    p.loop_depth += 1
+    let body_res: Result<StmtId, ParseError> = try parse_stmt(mut p, mut atoms, false)
+    p.loop_depth -= 1
+    let body = match body_res {
+        .Ok(b) => b
+        .Err(e) => fail e
+    }
+    p.prog.alloc_stmt(.While { cond, body }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_do_while_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'do'
+    p.loop_depth += 1
+    let body_res: Result<StmtId, ParseError> = try parse_stmt(mut p, mut atoms, false)
+    p.loop_depth -= 1
+    let body = match body_res {
+        .Ok(b) => b
+        .Err(e) => fail e
+    }
+    expect(mut p, mut atoms, .KwWhile, "Expected 'while' after do-while body")?
+    expect(mut p, mut atoms, .LParen, "Expected '(' after 'while'")?
+    let cond = parse_expr(mut p, mut atoms)?
+    expect(mut p, mut atoms, .RParen, "Expected ')' after do-while condition")?
+    // ES6+: semicolon after do-while is always optional (automatic even without newline).
+    let _ = eat(mut p, mut atoms, .Semi)?
+    p.prog.alloc_stmt(.DoWhile { body, cond }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_for_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'for'
+
+    let is_await = false
+    if p.cur.kind == .KwAwait {
+        if !p.in_async && !p.is_module {
+            fail err_cur(p, "'for await' is only allowed in async functions or modules")
+        }
+        is_await = true
+        bump(mut p, mut atoms)?
+    }
+
+    expect(mut p, mut atoms, .LParen, "Expected '(' after 'for'")?
+
+    // Empty init: `for (; ...)`
+    if p.cur.kind == .Semi {
+        if is_await {
+            fail err_cur(p, "'for await' must be a for-of loop")
+        }
+        bump(mut p, mut atoms)?
+        return parse_for_classic_tail(mut p, mut atoms, start, .None)?
+    }
+
+    // Variable / lexical declaration init (sloppy `for (let of arr)` treats `let` as an identifier target!)
+    let is_let_for_decl = if p.cur.kind == .KwLet && !p.cur.has_escape {
+        let pk = peek_next(mut p, mut atoms)
+        if pk.kind == .KwOf {
+            // Only a `let` decl if `of` is followed by `in`, `of`, `=`, `,`, or `;` (e.g. `for (let of of arr)`).
+            let cp = p.lex.checkpoint()
+            let t1_res: Result<Token, ParseError> = try p.lex.next_token(mut atoms)
+            let is_decl = if t1_res is .Ok(_) {
+                let t2_res: Result<Token, ParseError> = try p.lex.next_token(mut atoms)
+                if t2_res is .Ok(t2) {
+                    t2.kind == .KwOf || t2.kind == .KwIn || t2.kind == .Eq || t2.kind == .Comma || t2.kind == .Semi
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            p.lex.restore(cp)
+            is_decl
+        } else {
+            is_let_decl_start(mut p, mut atoms)
+        }
+    } else {
+        false
+    }
+    let is_var_init = p.cur.kind == .KwVar || p.cur.kind == .KwConst || is_let_for_decl
+
+    if is_var_init {
+        let kind: VarKind = match p.cur.kind {
+            .KwVar => .Var
+            .KwLet => .Let
+            _ => .Const
+        }
+        let decl_start = p.cur.span.start
+        bump(mut p, mut atoms)?
+
+        let saved_in = p.allow_in
+        p.allow_in = false
+        let decls_res: Result<Vec<VarDeclarator>, ParseError> = try parse_var_declarators(mut p, mut atoms, kind, true)
+        p.allow_in = saved_in
+        let decls = match decls_res {
+            .Ok(d) => d
+            .Err(e) => fail e
+        }
+
+        if p.cur.kind == .KwIn || p.cur.kind == .KwOf {
+            let is_of = p.cur.kind == .KwOf
+            if is_await && !is_of {
+                fail err_cur(p, "'for await' requires 'of'")
+            }
+            if decls.len() != 1 {
+                fail parse_err(p, vein_core.Span.new(decl_start, p.prev_end), "For-in/of loop left-hand side may only have one declaration")
+            }
+            let d0 = decls[0]
+            if d0.init is .Some(_) {
+                if is_of || kind != .Var || p.strict {
+                    fail parse_err(p, d0.span, "For-in/of loop variable declaration may not have an initializer")
+                }
+                // Even in sloppy for-in, destructuring pattern cannot have initializer
+                match p.prog.pat(d0.pat).kind {
+                    .Ident(_) => ()
+                    _ => fail parse_err(p, d0.span, "Destructuring pattern in for-in may not have an initializer")
+                }
+            }
+            bump(mut p, mut atoms)? // consume 'in' or 'of'
+            let right = if is_of {
+                parse_assign_expr(mut p, mut atoms)?
+            } else {
+                parse_expr(mut p, mut atoms)?
+            }
+            expect(mut p, mut atoms, .RParen, "Expected ')' after for-in/of header")?
+            p.loop_depth += 1
+            let body_res: Result<StmtId, ParseError> = try parse_stmt(mut p, mut atoms, false)
+            p.loop_depth -= 1
+            let body = match body_res {
+                .Ok(b) => b
+                .Err(e) => fail e
+            }
+            let head = ForHead.VarDecl { kind, pat: d0.pat, init: d0.init }
+            if is_of {
+                return p.prog.alloc_stmt(.ForOf { is_await, left: head, right, body }, vein_core.Span.new(start, p.prev_end))
+            } else {
+                return p.prog.alloc_stmt(.ForIn { left: head, right, body }, vein_core.Span.new(start, p.prev_end))
+            }
+        }
+
+        if is_await {
+            fail err_cur(p, "'for await' must use 'of'")
+        }
+        // Classic `for (var/let/const ...; ...)` — now enforce missing initializers for const/destructuring!
+        for i in 0..decls.len() {
+            let d = decls[i]
+            if d.init is .None {
+                if kind == .Const {
+                    fail parse_err(p, d.span, "Missing initializer in const declaration")
+                }
+                match p.prog.pat(d.pat).kind {
+                    .Array { elems: _, rest: _ } | .Object { props: _, rest: _ } => {
+                        fail parse_err(p, d.span, "Missing initializer in destructuring declaration")
+                    }
+                    _ => ()
+                }
+            }
+        }
+        expect(mut p, mut atoms, .Semi, "Expected ';' in for statement")?
+        return parse_for_classic_tail(mut p, mut atoms, start, .Some(.VarDecl { kind, decls: move decls }))?
+    }
+
+    // Expression init or LHS of for-in / for-of
+    let starts_with_async = p.cur.kind == .KwAsync && !p.cur.has_escape
+    let saved_in = p.allow_in
+    p.allow_in = false
+    let expr_res: Result<ExprRes, ParseError> = try parse_expr_res(mut p, mut atoms)
+    p.allow_in = saved_in
+    let lhs = match expr_res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+
+    if p.cur.kind == .KwIn || p.cur.kind == .KwOf {
+        let is_of = p.cur.kind == .KwOf
+        if is_await && !is_of {
+            fail err_cur(p, "'for await' requires 'of'")
+        }
+        // ES2017: `for (async of x)` is a SyntaxError (unparenthesized `async` before `of`).
+        if is_of && starts_with_async && !lhs.parenthesized {
+            if p.prog.expr(lhs.id).kind is .Ident(a) {
+                if atoms.get(a) == "async" {
+                    fail parse_err(p, p.prog.expr(lhs.id).span, "Left-hand side of for-of may not be 'async'")
+                }
+            }
+        }
+        let target = convert_expr_to_assign_target(mut p, atoms, lhs)?
+        bump(mut p, mut atoms)? // consume 'in' or 'of'
+        let right = if is_of {
+            parse_assign_expr(mut p, mut atoms)?
+        } else {
+            parse_expr(mut p, mut atoms)?
+        }
+        expect(mut p, mut atoms, .RParen, "Expected ')' after for-in/of header")?
+        p.loop_depth += 1
+        let body_res: Result<StmtId, ParseError> = try parse_stmt(mut p, mut atoms, false)
+        p.loop_depth -= 1
+        let body = match body_res {
+            .Ok(b) => b
+            .Err(e) => fail e
+        }
+        let head = ForHead.Target(target)
+        if is_of {
+            return p.prog.alloc_stmt(.ForOf { is_await, left: head, right, body }, vein_core.Span.new(start, p.prev_end))
+        } else {
+            return p.prog.alloc_stmt(.ForIn { left: head, right, body }, vein_core.Span.new(start, p.prev_end))
+        }
+    }
+
+    if is_await {
+        fail err_cur(p, "'for await' must use 'of'")
+    }
+    if lhs.cover_init_span is .Some(sp) {
+        fail parse_err(p, sp, "Invalid shorthand property initializer")
+    }
+    expect(mut p, mut atoms, .Semi, "Expected ';' in for statement")?
+    parse_for_classic_tail(mut p, mut atoms, start, .Some(.Expr(lhs.id)))?
+}
+
+priv fn parse_for_classic_tail(
+    mut p: Parser,
+    mut atoms: vein_core.AtomTable,
+    start: u32,
+    move init: Option<ForInit>,
+) -> StmtId fails { ParseError } {
+    let cond: Option<ExprId> = if p.cur.kind == .Semi {
+        .None
+    } else {
+        let e = parse_expr(mut p, mut atoms)?
+        .Some(e)
+    }
+    expect(mut p, mut atoms, .Semi, "Expected second ';' in for statement")?
+
+    let update: Option<ExprId> = if p.cur.kind == .RParen {
+        .None
+    } else {
+        let e = parse_expr(mut p, mut atoms)?
+        .Some(e)
+    }
+    expect(mut p, mut atoms, .RParen, "Expected ')' after for header")?
+
+    p.loop_depth += 1
+    let body_res: Result<StmtId, ParseError> = try parse_stmt(mut p, mut atoms, false)
+    p.loop_depth -= 1
+    let body = match body_res {
+        .Ok(b) => b
+        .Err(e) => fail e
+    }
+    p.prog.alloc_stmt(.For { init: move init, cond, update, body }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_return_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    if !p.in_function {
+        fail err_cur(p, "Illegal return statement outside of a function")
+    }
+    bump(mut p, mut atoms)? // 'return'
+    let arg: Option<ExprId> = if p.cur.kind == .Semi || p.cur.kind == .RBrace
+        || p.cur.kind == .Eof || p.cur.line_terminator_before {
+        .None
+    } else {
+        let e = parse_expr(mut p, mut atoms)?
+        .Some(e)
+    }
+    expect_semi(mut p, mut atoms)?
+    p.prog.alloc_stmt(.Return(arg), vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn find_label(labels: Vec<LabelEntry>, name: vein_core.AtomId) -> Option<LabelEntry> {
+    let i = labels.len()
+    while i > 0 {
+        i -= 1
+        if labels[i].name == name {
+            return .Some(labels[i])
+        }
+    }
+    .None
+}
+
+priv fn parse_break_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    let kw_span = p.cur.span
+    bump(mut p, mut atoms)? // 'break'
+    let label: Option<vein_core.AtomId> = if p.cur.kind == .Semi || p.cur.kind == .RBrace
+        || p.cur.kind == .Eof || p.cur.line_terminator_before {
+        if p.loop_depth == 0 && p.switch_depth == 0 {
+            fail parse_err(p, kw_span, "Illegal break statement outside of loop or switch")
+        }
+        .None
+    } else {
+        let pair = parse_ident_ref(mut p, mut atoms)?
+        if find_label(p.labels, pair.0) is .None {
+            fail parse_err(p, pair.1, "Undefined label in break statement")
+        }
+        .Some(pair.0)
+    }
+    expect_semi(mut p, mut atoms)?
+    p.prog.alloc_stmt(.Break(label), vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_continue_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    let kw_span = p.cur.span
+    bump(mut p, mut atoms)? // 'continue'
+    let label: Option<vein_core.AtomId> = if p.cur.kind == .Semi || p.cur.kind == .RBrace
+        || p.cur.kind == .Eof || p.cur.line_terminator_before {
+        if p.loop_depth == 0 {
+            fail parse_err(p, kw_span, "Illegal continue statement outside of loop")
+        }
+        .None
+    } else {
+        let pair = parse_ident_ref(mut p, mut atoms)?
+        match find_label(p.labels, pair.0) {
+            .Some(entry) => {
+                if !entry.is_iteration {
+                    fail parse_err(p, pair.1, "Illegal continue target: label does not denote an iteration statement")
+                }
+            }
+            .None => fail parse_err(p, pair.1, "Undefined label in continue statement")
+        }
+        .Some(pair.0)
+    }
+    expect_semi(mut p, mut atoms)?
+    p.prog.alloc_stmt(.Continue(label), vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_throw_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'throw'
+    if p.cur.line_terminator_before || p.cur.kind == .Eof {
+        fail err_cur(p, "Illegal newline after throw")
+    }
+    let arg = parse_expr(mut p, mut atoms)?
+    expect_semi(mut p, mut atoms)?
+    p.prog.alloc_stmt(.Throw(arg), vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_try_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'try'
+    let block = parse_block(mut p, mut atoms, .None)?
+
+    let handler: Option<CatchClause> = if p.cur.kind == .KwCatch {
+        let c_start = p.cur.span.start
+        bump(mut p, mut atoms)?
+        let param: Option<PatId> = if eat(mut p, mut atoms, .LParen)? {
+            let pat = parse_binding_pat(mut p, mut atoms)?
+            expect(mut p, mut atoms, .RParen, "Expected ')' after catch parameter")?
+            .Some(pat)
+        } else {
+            .None
+        }
+        let catch_names: Option<Vec<(vein_core.AtomId, vein_core.Span)>> = if param is .Some(pid) {
+            let names: Vec<(vein_core.AtomId, vein_core.Span)> = Vec.new()
+            collect_pat_bound_names(p.prog, pid, mut names)
+            validate_lexical_names(p, atoms, names, false)?
+            .Some(move names)
+        } else {
+            .None
+        }
+        let c_body = parse_block(mut p, mut atoms, catch_names)?
+        .Some(CatchClause { param, body: c_body, span: vein_core.Span.new(c_start, p.prev_end) })
+    } else {
+        .None
+    }
+
+    let finalizer: Option<BlockId> = if eat(mut p, mut atoms, .KwFinally)? {
+        let fb = parse_block(mut p, mut atoms, .None)?
+        .Some(fb)
+    } else {
+        .None
+    }
+
+    if handler is .None && finalizer is .None {
+        fail err_cur(p, "Missing catch or finally after try")
+    }
+    p.prog.alloc_stmt(.Try { block, handler, finalizer }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_with_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    if p.strict {
+        fail err_cur(p, "Strict mode code may not include a with statement")
+    }
+    bump(mut p, mut atoms)? // 'with'
+    expect(mut p, mut atoms, .LParen, "Expected '(' after 'with'")?
+    let object = parse_expr(mut p, mut atoms)?
+    expect(mut p, mut atoms, .RParen, "Expected ')' after with expression")?
+    let body = parse_stmt(mut p, mut atoms, false)?
+    p.prog.alloc_stmt(.With { object, body }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn is_iteration_stmt_start(kind: TokenKind) -> bool {
+    kind == .KwFor || kind == .KwWhile || kind == .KwDo
+}
+
+priv fn parse_labeled_stmt(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    let pair = parse_ident_ref(mut p, mut atoms)?
+    let label = pair.0
+    if find_label(p.labels, label) is .Some(_) {
+        fail parse_err(p, pair.1, "Duplicate label declaration")
+    }
+    expect(mut p, mut atoms, .Colon, "Expected ':' after label")?
+    let is_iter = is_iteration_stmt_start(p.cur.kind)
+    p.labels.push(LabelEntry { name: label, is_iteration: is_iter })
+    let body_res: Result<StmtId, ParseError> = try parse_stmt(mut p, mut atoms, true)
+    if p.labels.len() > 0 {
+        p.labels.truncate(p.labels.len() - 1)
+    }
+    let body = match body_res {
+        .Ok(b) => b
+        .Err(e) => fail e
+    }
+    p.prog.alloc_stmt(.Labeled { label, body }, vein_core.Span.new(start, p.prev_end))
+}
+
+// ============================================================================
+// Functions & Classes
+// ============================================================================
+
+/// Parses a function parameter list `(a, b = 1, ...rest)` and returns `(params, has_simple_params, bound_names)`.
+priv fn parse_formal_params(
+    mut p: Parser,
+    mut atoms: vein_core.AtomTable,
+    is_unique_required: bool,
+) -> (Vec<ParamId>, bool, Vec<(vein_core.AtomId, vein_core.Span)>) fails { ParseError } {
+    expect(mut p, mut atoms, .LParen, "Expected '(' for parameter list")?
+    let params: Vec<ParamId> = Vec.new()
+    let has_simple = true
+    let bound_names: Vec<(vein_core.AtomId, vein_core.Span)> = Vec.new()
+
+    while p.cur.kind != .RParen && p.cur.kind != .Eof {
+        let p_start = p.cur.span.start
+        if eat(mut p, mut atoms, .Spread)? {
+            has_simple = false
+            let pat = parse_binding_pat(mut p, mut atoms)?
+            if p.cur.kind == .Eq {
+                fail err_cur(p, "Rest parameter may not have a default initializer")
+            }
+            if p.cur.kind == .Comma {
+                fail err_cur(p, "Rest parameter must be last formal parameter")
+            }
+            collect_pat_bound_names(p.prog, pat, mut bound_names)
+            let pid = p.prog.alloc_param(pat, true, vein_core.Span.new(p_start, p.prev_end))
+            params.push(pid)
+            break
+        }
+
+        let pat = parse_binding_pat(mut p, mut atoms)?
+        let final_pat = if eat(mut p, mut atoms, .Eq)? {
+            has_simple = false
+            let def_expr = parse_assign_expr(mut p, mut atoms)?
+            p.prog.alloc_pat(.Assign { left: pat, right: def_expr }, vein_core.Span.new(p_start, p.prev_end))
+        } else {
+            match p.prog.pat(pat).kind {
+                .Ident(_) => pat
+                _ => {
+                    has_simple = false
+                    pat
+                }
+            }
+        }
+        collect_pat_bound_names(p.prog, final_pat, mut bound_names)
+        let pid = p.prog.alloc_param(final_pat, false, vein_core.Span.new(p_start, p.prev_end))
+        params.push(pid)
+
+        if !eat(mut p, mut atoms, .Comma)? {
+            break
+        }
+    }
+
+    expect(mut p, mut atoms, .RParen, "Expected ')' after parameter list")?
+
+    // Enforce unique parameter names in strict mode, arrow functions, methods, or non-simple parameter lists.
+    if p.strict || is_unique_required || !has_simple {
+        let seen: Set<vein_core.AtomId> = Set.new()
+        for i in 0..bound_names.len() {
+            let pair = bound_names[i]
+            if seen.contains(pair.0) {
+                fail parse_err(p, pair.1, "Duplicate parameter name not allowed in this context")
+            }
+            seen.insert(pair.0)
+        }
+    }
+
+    (move params, has_simple, move bound_names)
+}
+
+/// Validates parameter names retroactively if a function body entered strict mode via `"use strict"`.
+priv fn validate_strict_params(
+    p: Parser,
+    atoms: vein_core.AtomTable,
+    bound_names: Vec<(vein_core.AtomId, vein_core.Span)>,
+    fn_name: Option<(vein_core.AtomId, vein_core.Span)>,
+) fails { ParseError } {
+    if fn_name is .Some(np) {
+        let s = atoms.get(np.0)
+        if is_eval_or_arguments(np.0) || is_strict_reserved_word(s) {
+            fail parse_err(p, np.1, "Invalid function name in strict mode")
+        }
+    }
+    let seen: Set<vein_core.AtomId> = Set.new()
+    for i in 0..bound_names.len() {
+        let pair = bound_names[i]
+        let s = atoms.get(pair.0)
+        if is_eval_or_arguments(pair.0) || is_strict_reserved_word(s) {
+            fail parse_err(p, pair.1, "Invalid parameter name in strict mode")
+        }
+        if seen.contains(pair.0) {
+            fail parse_err(p, pair.1, "Duplicate parameter name not allowed in strict mode")
+        }
+        seen.insert(pair.0)
+    }
+}
+
+priv fn parse_fn_decl(
+    mut p: Parser,
+    mut atoms: vein_core.AtomTable,
+    is_async: bool,
+    allow_anonymous: bool,
+) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    if is_async {
+        bump(mut p, mut atoms)? // 'async'
+    }
+    expect(mut p, mut atoms, .KwFunction, "Expected 'function'")?
+    let is_gen = eat(mut p, mut atoms, .Star)?
+
+    let name_pair: Option<(vein_core.AtomId, vein_core.Span)> = if p.cur.kind == .LParen {
+        if !allow_anonymous {
+            fail err_cur(p, "Function declaration requires a name")
+        }
+        .None
+    } else {
+        let np = parse_binding_ident(mut p, mut atoms)?
+        .Some(np)
+    }
+
+    let fid = parse_fn_params_and_body(
+        mut p,
+        mut atoms,
+        start,
+        name_pair,
+        is_async,
+        is_gen,
+        false,
+        false,
+        false,
+        false,
+    )?
+    let span = p.prog.func(fid).span
+    p.prog.alloc_stmt(.FnDecl(fid), span)
+}
+
+priv fn parse_fn_expr(mut p: Parser, mut atoms: vein_core.AtomTable, is_async: bool) -> ExprId fails { ParseError } {
+    let start = p.cur.span.start
+    if is_async {
+        bump(mut p, mut atoms)? // 'async'
+    }
+    expect(mut p, mut atoms, .KwFunction, "Expected 'function'")?
+    let is_gen = eat(mut p, mut atoms, .Star)?
+
+    // Inside generator/async function expression, its own name follows generator/async rules.
+    let saved_gen = p.in_generator
+    let saved_async = p.in_async
+    p.in_generator = is_gen
+    p.in_async = is_async
+    let name_res: Result<Option<(vein_core.AtomId, vein_core.Span)>, ParseError> = if p.cur.kind != .LParen {
+        let r: Result<(vein_core.AtomId, vein_core.Span), ParseError> = try parse_binding_ident(mut p, mut atoms)
+        match r {
+            .Ok(np) => .Ok(.Some(np))
+            .Err(e) => .Err(move e)
+        }
+    } else {
+        .Ok(.None)
+    }
+    p.in_generator = saved_gen
+    p.in_async = saved_async
+    let name_pair = match name_res {
+        .Ok(np) => np
+        .Err(e) => fail e
+    }
+
+    let fid = parse_fn_params_and_body(
+        mut p,
+        mut atoms,
+        start,
+        name_pair,
+        is_async,
+        is_gen,
+        false,
+        false,
+        false,
+        false,
+    )?
+    let span = p.prog.func(fid).span
+    p.prog.alloc_expr(.FnExpr(fid), span)
+}
+
+/// Shared function parameter + block-body parser for declarations, expressions, and methods.
+priv fn parse_fn_params_and_body(
+    mut p: Parser,
+    mut atoms: vein_core.AtomTable,
+    start: u32,
+    name_pair: Option<(vein_core.AtomId, vein_core.Span)>,
+    is_async: bool,
+    is_gen: bool,
+    is_method: bool,
+    allow_super_prop: bool,
+    allow_super_call: bool,
+    is_unique_params: bool,
+) -> FuncId fails { ParseError } {
+    let saved_strict = p.strict
+    let saved_in_fn = p.in_function
+    let saved_in_gen = p.in_generator
+    let saved_in_async = p.in_async
+    let saved_super_prop = p.allow_super_prop
+    let saved_super_call = p.allow_super_call
+    let saved_new_target = p.allow_new_target
+    let saved_loop = p.loop_depth
+    let saved_switch = p.switch_depth
+    let saved_static = p.in_class_static_block
+    let saved_labels_len = p.labels.len()
+
+    p.in_function = true
+    p.in_generator = is_gen
+    p.in_async = is_async
+    p.allow_super_prop = allow_super_prop
+    p.allow_super_call = allow_super_call
+    p.allow_new_target = true
+    p.loop_depth = 0
+    p.switch_depth = 0
+    p.in_class_static_block = false
+    // Function boundary isolates labels; stash active labels temporarily.
+    let stashed_labels: Vec<LabelEntry> = Vec.new()
+    while p.labels.len() > 0 {
+        let lbl_opt: Option<LabelEntry> = try p.labels.pop()
+        if lbl_opt is .Some(lbl) {
+            stashed_labels.push(lbl)
+        }
+    }
+
+    let res: Result<FuncId, ParseError> = try {
+        let pres = parse_formal_params(mut p, mut atoms, is_unique_params || is_method)?
+        let params = pres.0
+        let has_simple = pres.1
+        let bound_names = pres.2
+
+        let b_start = p.cur.span.start
+        expect(mut p, mut atoms, .LBrace, "Expected '{' for function body")?
+        let sres = parse_stmt_list(
+            mut p,
+            mut atoms,
+            .RBrace,
+            true,
+            has_simple,
+            true,
+            .Some(bound_names.clone()),
+        )?
+        let stmts = sres.0
+        let became_strict = sres.1
+        expect(mut p, mut atoms, .RBrace, "Expected '}' after function body")?
+
+        if became_strict && !saved_strict {
+            validate_strict_params(p, atoms, bound_names, name_pair)?
+        }
+
+        let bid = p.prog.alloc_block(move stmts, vein_core.Span.new(b_start, p.prev_end))
+        let fn_name: Option<vein_core.AtomId> = if name_pair is .Some(np) { .Some(np.0) } else { .None }
+        p.prog.alloc_func(FuncData {
+            name: fn_name
+            params: move params
+            body: .Block(bid)
+            is_async
+            is_generator: is_gen
+            is_arrow: false
+            is_strict: p.strict
+            has_simple_params: has_simple
+            span: vein_core.Span.new(start, p.prev_end)
+        })
+    }
+
+    // Restore parser state unconditionally
+    p.strict = saved_strict
+    p.in_function = saved_in_fn
+    p.in_generator = saved_in_gen
+    p.in_async = saved_in_async
+    p.allow_super_prop = saved_super_prop
+    p.allow_super_call = saved_super_call
+    p.allow_new_target = saved_new_target
+    p.loop_depth = saved_loop
+    p.switch_depth = saved_switch
+    p.in_class_static_block = saved_static
+    p.labels.clear()
+    while stashed_labels.len() > 0 {
+        let lbl_opt: Option<LabelEntry> = try stashed_labels.pop()
+        if lbl_opt is .Some(lbl) {
+            p.labels.push(lbl)
+        }
+    }
+    let _ = saved_labels_len
+
+    match res {
+        .Ok(fid) => fid
+        .Err(e) => fail e
+    }
+}
+
+priv fn parse_class_decl(mut p: Parser, mut atoms: vein_core.AtomTable, allow_anonymous: bool) -> StmtId fails { ParseError } {
+    let cid = parse_class_common(mut p, mut atoms, !allow_anonymous)?
+    let span = p.prog.class(cid).span
+    p.prog.alloc_stmt(.ClassDecl(cid), span)
+}
+
+priv fn parse_class_expr(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprId fails { ParseError } {
+    let cid = parse_class_common(mut p, mut atoms, false)?
+    let span = p.prog.class(cid).span
+    p.prog.alloc_expr(.ClassExpr(cid), span)
+}
+
+priv fn parse_class_common(mut p: Parser, mut atoms: vein_core.AtomTable, require_name: bool) -> ClassId fails { ParseError } {
+    let start = p.cur.span.start
+    expect(mut p, mut atoms, .KwClass, "Expected 'class'")?
+
+    let saved_strict = p.strict
+    let saved_in_class = p.in_class
+    p.strict = true // Class declarations & expressions are always strict mode!
+    p.in_class = true
+
+    let res: Result<ClassId, ParseError> = try {
+        let name: Option<vein_core.AtomId> = if p.cur.kind != .KwExtends && p.cur.kind != .LBrace {
+            let np = parse_binding_ident(mut p, mut atoms)?
+            .Some(np.0)
+        } else {
+            if require_name {
+                fail err_cur(p, "Class declaration requires a name")
+            }
+            .None
+        }
+
+        let super_class: Option<ExprId> = if eat(mut p, mut atoms, .KwExtends)? {
+            let sc = parse_lhs_expr(mut p, mut atoms)?
+            .Some(sc.id)
+        } else {
+            .None
+        }
+        let has_super = super_class is .Some(_)
+
+        expect(mut p, mut atoms, .LBrace, "Expected '{' for class body")?
+        let members: Vec<ClassMember> = Vec.new()
+        let has_constructor = false
+        // Track private names: bit 1 = normal/field/method, bit 2 = getter, bit 4 = setter
+        let priv_names: Map<vein_core.AtomId, u8> = Map.new()
+
+        while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+            if p.cur.kind == .Semi {
+                let sp = p.cur.span
+                bump(mut p, mut atoms)?
+                members.push(.Empty(sp))
+                continue
+            }
+
+            let m_start = p.cur.span.start
+
+            // Static block: `static { ... }`
+            if p.cur.kind == .KwStatic && !p.cur.has_escape {
+                let pk = peek_next(mut p, mut atoms)
+                if pk.kind == .LBrace {
+                    bump(mut p, mut atoms)? // 'static'
+                    let sb = parse_class_static_block(mut p, mut atoms)?
+                    members.push(.StaticBlock(sb))
+                    continue
+                }
+            }
+
+            // Optional `static` modifier (not when followed by `=`, `;`, `(`, `}`)
+            let is_static = false
+            if p.cur.kind == .KwStatic && !p.cur.has_escape {
+                let pk = peek_next(mut p, mut atoms)
+                if pk.kind != .LParen && pk.kind != .Eq && pk.kind != .Semi && pk.kind != .RBrace {
+                    is_static = true
+                    bump(mut p, mut atoms)?
+                }
+            }
+
+            // Optional `async`, `*`, `get`, `set`
+            let is_async = false
+            let is_gen = false
+            let kind: MethodKind = .Method
+
+            if p.cur.kind == .KwAsync && !p.cur.has_escape {
+                let pk = peek_next(mut p, mut atoms)
+                if !pk.lt_before && pk.kind != .LParen && pk.kind != .Eq && pk.kind != .Semi && pk.kind != .RBrace {
+                    is_async = true
+                    bump(mut p, mut atoms)?
+                }
+            }
+            if eat(mut p, mut atoms, .Star)? {
+                is_gen = true
+            }
+            if !is_async && !is_gen && (p.cur.kind == .KwGet || p.cur.kind == .KwSet) && !p.cur.has_escape {
+                let pk = peek_next(mut p, mut atoms)
+                if pk.kind != .LParen && pk.kind != .Eq && pk.kind != .Semi && pk.kind != .RBrace {
+                    kind = if p.cur.kind == .KwGet { .Get } else { .Set }
+                    bump(mut p, mut atoms)?
+                }
+            }
+
+            let key_span = p.cur.span
+            let key = parse_prop_key(mut p, mut atoms, true)?
+
+            // Private name validation (`#constructor` forbidden; duplicates forbidden except get+set)
+            let is_method = p.cur.kind == .LParen
+            if key is .Private(patom) {
+                if atoms.get(patom) == "constructor" {
+                    fail parse_err(p, key_span, "Class cannot have a private '#constructor'")
+                }
+                let prev_bits: u8 = priv_names.get(patom) ?? 0
+                let cur_bit: u8 = if is_method && kind == .Get {
+                    2
+                } else if is_method && kind == .Set {
+                    4
+                } else {
+                    1
+                }
+                if cur_bit == 1 && prev_bits != 0 {
+                    fail parse_err(p, key_span, "Duplicate private class member")
+                }
+                if cur_bit != 1 && ((prev_bits & 1) != 0 || (prev_bits & cur_bit) != 0) {
+                    fail parse_err(p, key_span, "Duplicate private accessor")
+                }
+                priv_names.insert(patom, prev_bits | cur_bit)
+            }
+
+            if is_method {
+                // Check `static prototype` early error
+                if is_static && prop_key_is_name(key, atoms, "prototype") {
+                    fail parse_err(p, key_span, "Classes may not have a static property named 'prototype'")
+                }
+                // Check `constructor` rules
+                let is_ctor = !is_static && prop_key_is_name(key, atoms, "constructor")
+                if is_ctor {
+                    if is_async || is_gen || kind == .Get || kind == .Set {
+                        fail parse_err(p, key_span, "Class constructor may not be async, generator, getter, or setter")
+                    }
+                    if has_constructor {
+                        fail parse_err(p, key_span, "A class may only have one constructor")
+                    }
+                    has_constructor = true
+                    kind = .Constructor
+                }
+
+                let fid = parse_fn_params_and_body(
+                    mut p,
+                    mut atoms,
+                    m_start,
+                    .None,
+                    is_async,
+                    is_gen,
+                    true,
+                    true,
+                    is_ctor && has_super,
+                    true,
+                )?
+                // Getter must have 0 params, setter must have 1 non-rest param
+                let fdata = p.prog.func(fid)
+                if kind == .Get && fdata.params.len() != 0 {
+                    fail parse_err(p, fdata.span, "Getter must not have any formal parameters")
+                }
+                if kind == .Set {
+                    if fdata.params.len() != 1 || p.prog.param(fdata.params[0]).is_rest {
+                        fail parse_err(p, fdata.span, "Setter must have exactly one formal parameter")
+                    }
+                }
+                members.push(.Method {
+                    key: move key
+                    kind
+                    func: fid
+                    is_static
+                    span: vein_core.Span.new(m_start, p.prev_end)
+                })
+            } else {
+                // Class field
+                if is_async || is_gen || kind != .Method {
+                    fail err_cur(p, "Unexpected modifier on class field")
+                }
+                if prop_key_is_name(key, atoms, "constructor") {
+                    fail parse_err(p, key_span, "Classes may not have a field named 'constructor'")
+                }
+                if is_static && prop_key_is_name(key, atoms, "prototype") {
+                    fail parse_err(p, key_span, "Classes may not have a static field named 'prototype'")
+                }
+                let init: Option<ExprId> = if eat(mut p, mut atoms, .Eq)? {
+                    let saved_super_p = p.allow_super_prop
+                    let saved_nt = p.allow_new_target
+                    p.allow_super_prop = true
+                    p.allow_new_target = true
+                    let e_res: Result<ExprId, ParseError> = try parse_assign_expr(mut p, mut atoms)
+                    p.allow_super_prop = saved_super_p
+                    p.allow_new_target = saved_nt
+                    match e_res {
+                        .Ok(e) => .Some(e)
+                        .Err(err) => fail err
+                    }
+                } else {
+                    .None
+                }
+                expect_semi(mut p, mut atoms)?
+                members.push(.Field {
+                    key: move key
+                    value: init
+                    is_static
+                    span: vein_core.Span.new(m_start, p.prev_end)
+                })
+            }
+        }
+
+        expect(mut p, mut atoms, .RBrace, "Expected '}' after class body")?
+        p.prog.alloc_class(ClassData {
+            name
+            super_class
+            members: move members
+            span: vein_core.Span.new(start, p.prev_end)
+        })
+    }
+
+    p.strict = saved_strict
+    p.in_class = saved_in_class
+    match res {
+        .Ok(cid) => cid
+        .Err(e) => fail e
+    }
+}
+
+priv fn parse_class_static_block(mut p: Parser, mut atoms: vein_core.AtomTable) -> BlockId fails { ParseError } {
+    let start = p.cur.span.start
+    expect(mut p, mut atoms, .LBrace, "Expected '{' for class static block")?
+    let saved_in_fn = p.in_function
+    let saved_in_gen = p.in_generator
+    let saved_in_async = p.in_async
+    let saved_static = p.in_class_static_block
+    let saved_super_p = p.allow_super_prop
+    let saved_nt = p.allow_new_target
+    let saved_loop = p.loop_depth
+    let saved_switch = p.switch_depth
+
+    p.in_function = false
+    p.in_generator = false
+    p.in_async = false
+    p.in_class_static_block = true
+    p.allow_super_prop = true
+    p.allow_new_target = true
+    p.loop_depth = 0
+    p.switch_depth = 0
+
+    let res: Result<BlockId, ParseError> = try {
+        let sres = parse_stmt_list(mut p, mut atoms, .RBrace, false, true, true, .None)?
+        expect(mut p, mut atoms, .RBrace, "Expected '}' after class static block")?
+        p.prog.alloc_block(move sres.0, vein_core.Span.new(start, p.prev_end))
+    }
+
+    p.in_function = saved_in_fn
+    p.in_generator = saved_in_gen
+    p.in_async = saved_in_async
+    p.in_class_static_block = saved_static
+    p.allow_super_prop = saved_super_p
+    p.allow_new_target = saved_nt
+    p.loop_depth = saved_loop
+    p.switch_depth = saved_switch
+
+    match res {
+        .Ok(bid) => bid
+        .Err(e) => fail e
+    }
+}
+
+priv fn prop_key_is_name(key: PropKey, atoms: vein_core.AtomTable, target: str) -> bool {
+    match key {
+        .Ident(a) => atoms.get(a) == target
+        .Str(s) => s == target
+        _ => false
+    }
+}
+
+// ============================================================================
+// ES Modules (`import` / `export`)
+// ============================================================================
+
+priv fn parse_module_export_name(mut p: Parser, mut atoms: vein_core.AtomTable) -> (ModuleExportName, vein_core.Span) fails { ParseError } {
+    let span = p.cur.span
+    if p.cur.kind == .StrLit {
+        let s = p.cur.str_val.clone()
+        bump(mut p, mut atoms)?
+        return (.Str(move s), span)
+    }
+    let pair = parse_ident_name(mut p, mut atoms)?
+    (.Ident(pair.0), pair.1)
+}
+
+priv fn parse_import_decl(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'import'
+    let specifiers: Vec<ImportSpecifier> = Vec.new()
+
+    // Side-effect import: `import "mod"`
+    if p.cur.kind == .StrLit {
+        let src = p.cur.str_val.clone()
+        bump(mut p, mut atoms)?
+        expect_semi(mut p, mut atoms)?
+        return p.prog.alloc_stmt(.ImportDecl { specifiers: move specifiers, source: move src }, vein_core.Span.new(start, p.prev_end))
+    }
+
+    // Optional default import: `import def ...`
+    if p.cur.kind != .Star && p.cur.kind != .LBrace {
+        let np = parse_binding_ident(mut p, mut atoms)?
+        specifiers.push(.Default { local: np.0, span: np.1 })
+        if eat(mut p, mut atoms, .Comma)? {
+            // Followed by `* as ns` or `{ ... }`
+            if p.cur.kind != .Star && p.cur.kind != .LBrace {
+                fail err_cur(p, "Expected '*' or '{' after comma in import declaration")
+            }
+        }
+    }
+
+    // Namespace import: `* as ns`
+    if eat(mut p, mut atoms, .Star)? {
+        let ns_start = p.prev_end - 1
+        expect(mut p, mut atoms, .KwAs, "Expected 'as' after '*' in import declaration")?
+        let np = parse_binding_ident(mut p, mut atoms)?
+        specifiers.push(.Namespace { local: np.0, span: vein_core.Span.new(ns_start, np.1.end) })
+    } else if eat(mut p, mut atoms, .LBrace)? {
+        // Named imports: `{ a, b as c, "str" as d }`
+        while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+            let sp_start = p.cur.span.start
+            if p.cur.kind == .StrLit {
+                let s = p.cur.str_val.clone()
+                bump(mut p, mut atoms)?
+                expect(mut p, mut atoms, .KwAs, "Expected 'as' after string module export name")?
+                let loc = parse_binding_ident(mut p, mut atoms)?
+                specifiers.push(.Named {
+                    imported: .Str(move s)
+                    local: loc.0
+                    span: vein_core.Span.new(sp_start, loc.1.end)
+                })
+            } else {
+                let imp_pair = parse_ident_name(mut p, mut atoms)?
+                if eat(mut p, mut atoms, .KwAs)? {
+                    let loc = parse_binding_ident(mut p, mut atoms)?
+                    specifiers.push(.Named {
+                        imported: .Ident(imp_pair.0)
+                        local: loc.0
+                        span: vein_core.Span.new(sp_start, loc.1.end)
+                    })
+                } else {
+                    // Shorthand `{ a }`: `a` must be a valid strict BindingIdentifier!
+                    let name_s = atoms.get(imp_pair.0)
+                    if is_reserved_word_str(name_s) || is_strict_reserved_word(name_s)
+                        || name_s == "await" || is_eval_or_arguments(imp_pair.0) {
+                        fail parse_err(p, imp_pair.1, "Invalid imported binding identifier")
+                    }
+                    specifiers.push(.Named {
+                        imported: .Ident(imp_pair.0)
+                        local: imp_pair.0
+                        span: imp_pair.1
+                    })
+                }
+            }
+            if !eat(mut p, mut atoms, .Comma)? {
+                break
+            }
+        }
+        expect(mut p, mut atoms, .RBrace, "Expected '}' after import specifiers")?
+    }
+
+    expect(mut p, mut atoms, .KwFrom, "Expected 'from' in import declaration")?
+    if p.cur.kind != .StrLit {
+        fail err_cur(p, "Expected module specifier string after 'from'")
+    }
+    let src = p.cur.str_val.clone()
+    bump(mut p, mut atoms)?
+    expect_semi(mut p, mut atoms)?
+    p.prog.alloc_stmt(.ImportDecl { specifiers: move specifiers, source: move src }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_export_decl(mut p: Parser, mut atoms: vein_core.AtomTable) -> StmtId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'export'
+
+    // `export * [as ns]? from "mod"`
+    if eat(mut p, mut atoms, .Star)? {
+        let exported: Option<ModuleExportName> = if eat(mut p, mut atoms, .KwAs)? {
+            let ex = parse_module_export_name(mut p, mut atoms)?
+            .Some(move ex.0)
+        } else {
+            .None
+        }
+        expect(mut p, mut atoms, .KwFrom, "Expected 'from' after 'export *'")?
+        if p.cur.kind != .StrLit {
+            fail err_cur(p, "Expected module specifier string")
+        }
+        let src = p.cur.str_val.clone()
+        bump(mut p, mut atoms)?
+        expect_semi(mut p, mut atoms)?
+        return p.prog.alloc_stmt(.ExportAll { exported: move exported, source: move src }, vein_core.Span.new(start, p.prev_end))
+    }
+
+    // `export default ...`
+    if eat(mut p, mut atoms, .KwDefault)? {
+        if p.cur.kind == .KwFunction {
+            let fstart = p.cur.span.start
+            bump(mut p, mut atoms)?
+            let is_gen = eat(mut p, mut atoms, .Star)?
+            let np: Option<(vein_core.AtomId, vein_core.Span)> = if p.cur.kind != .LParen {
+                let x = parse_binding_ident(mut p, mut atoms)?
+                .Some(x)
+            } else { .None }
+            let fid = parse_fn_params_and_body(mut p, mut atoms, fstart, np, false, is_gen, false, false, false, false)?
+            return p.prog.alloc_stmt(.ExportDefault(.FnDecl(fid)), vein_core.Span.new(start, p.prev_end))
+        }
+        if is_async_fn_start(mut p, mut atoms) {
+            let fstart = p.cur.span.start
+            bump(mut p, mut atoms)? // async
+            bump(mut p, mut atoms)? // function
+            let is_gen = eat(mut p, mut atoms, .Star)?
+            let np: Option<(vein_core.AtomId, vein_core.Span)> = if p.cur.kind != .LParen {
+                let x = parse_binding_ident(mut p, mut atoms)?
+                .Some(x)
+            } else { .None }
+            let fid = parse_fn_params_and_body(mut p, mut atoms, fstart, np, true, is_gen, false, false, false, false)?
+            return p.prog.alloc_stmt(.ExportDefault(.FnDecl(fid)), vein_core.Span.new(start, p.prev_end))
+        }
+        if p.cur.kind == .KwClass {
+            let cid = parse_class_common(mut p, mut atoms, false)?
+            return p.prog.alloc_stmt(.ExportDefault(.ClassDecl(cid)), vein_core.Span.new(start, p.prev_end))
+        }
+        let expr = parse_assign_expr(mut p, mut atoms)?
+        expect_semi(mut p, mut atoms)?
+        return p.prog.alloc_stmt(.ExportDefault(.Expr(expr)), vein_core.Span.new(start, p.prev_end))
+    }
+
+    // `export { ... } [from "mod"]?`
+    if eat(mut p, mut atoms, .LBrace)? {
+        let specifiers: Vec<ExportSpecifier> = Vec.new()
+        let has_str_local = false
+        while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+            let sp_start = p.cur.span.start
+            let loc = parse_module_export_name(mut p, mut atoms)?
+            if loc.0 is .Str(_) {
+                has_str_local = true
+            }
+            let exported = if eat(mut p, mut atoms, .KwAs)? {
+                let ex = parse_module_export_name(mut p, mut atoms)?
+                move ex.0
+            } else {
+                loc.0.clone()
+            }
+            specifiers.push(ExportSpecifier {
+                local: move loc.0
+                exported: move exported
+                span: vein_core.Span.new(sp_start, p.prev_end)
+            })
+            if !eat(mut p, mut atoms, .Comma)? {
+                break
+            }
+        }
+        expect(mut p, mut atoms, .RBrace, "Expected '}' after export specifiers")?
+        let source: Option<str> = if eat(mut p, mut atoms, .KwFrom)? {
+            if p.cur.kind != .StrLit {
+                fail err_cur(p, "Expected module specifier string after 'from'")
+            }
+            let s = p.cur.str_val.clone()
+            bump(mut p, mut atoms)?
+            .Some(move s)
+        } else {
+            if has_str_local {
+                fail parse_err(p, vein_core.Span.new(start, p.prev_end), "String literal export names require a 'from' clause")
+            }
+            .None
+        }
+        expect_semi(mut p, mut atoms)?
+        return p.prog.alloc_stmt(
+            .ExportNamed { decl: .None, specifiers: move specifiers, source: move source },
+            vein_core.Span.new(start, p.prev_end),
+        )
+    }
+
+    // `export var/let/const/function/async function/class ...`
+    let decl: StmtId = match p.cur.kind {
+        .KwVar => parse_var_decl_stmt(mut p, mut atoms, .Var)?
+        .KwLet => parse_var_decl_stmt(mut p, mut atoms, .Let)?
+        .KwConst => parse_var_decl_stmt(mut p, mut atoms, .Const)?
+        .KwFunction => parse_fn_decl(mut p, mut atoms, false, false)?
+        .KwClass => parse_class_decl(mut p, mut atoms, false)?
+        .KwAsync => {
+            if is_async_fn_start(mut p, mut atoms) {
+                parse_fn_decl(mut p, mut atoms, true, false)?
+            } else {
+                fail err_cur(p, "Expected declaration after 'export'")
+            }
+        }
+        _ => fail err_cur(p, "Expected declaration, '{', '*', or 'default' after 'export'")
+    }
+    p.prog.alloc_stmt(
+        .ExportNamed { decl: .Some(decl), specifiers: Vec.new(), source: .None },
+        vein_core.Span.new(start, p.prev_end),
+    )
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+priv fn parse_program_inner(
+    src: str,
+    mut atoms: vein_core.AtomTable,
+    is_module: bool,
+    strict_override: bool,
+) -> Program fails { ParseError } {
+    let initial_strict = is_module || strict_override
+    let p = parser_new(src, is_module, initial_strict, mut atoms)?
+    let res = parse_stmt_list(mut p, mut atoms, .Eof, true, true, true, .None)?
+    if p.cur.kind != .Eof {
+        fail err_cur(p, "Unexpected trailing token")
+    }
+    p.prog.body = move res.0
+    p.prog.strict = p.strict
+    p.prog.span = vein_core.Span.new(0, p.lex.len.to_u32())
+    move p.prog
+}
+
+/// Parses an ECMAScript Script (sloppy by default unless `"use strict"` directive is present).
+pub fn parse_script(src: str, mut atoms: vein_core.AtomTable) -> Result<Program, ParseError> {
+    try parse_program_inner(src, mut atoms, false, false)
+}
+
+/// Parses an ECMAScript Script with an optional `strict_override` (e.g. Test262 `onlyStrict` runs).
+pub fn parse_script_with_options(
+    src: str,
+    mut atoms: vein_core.AtomTable,
+    strict_override: bool,
+) -> Result<Program, ParseError> {
+    try parse_program_inner(src, mut atoms, false, strict_override)
+}
+
+/// Parses an ECMAScript Module (always strict mode, allows `import`/`export` and top-level `await`).
+pub fn parse_module(src: str, mut atoms: vein_core.AtomTable) -> Result<Program, ParseError> {
+    try parse_program_inner(src, mut atoms, true, true)
+}
+
+/// Parses a single JavaScript expression, returning a `Program` whose `body[0]` is `ExprStmt`.
+pub fn parse_expression(src: str, mut atoms: vein_core.AtomTable) -> Result<Program, ParseError> {
+    try {
+        let p = parser_new(src, false, false, mut atoms)?
+        let start = p.cur.span.start
+        let eid = parse_expr(mut p, mut atoms)?
+        if p.cur.kind != .Eof {
+            fail err_cur(p, "Unexpected token after expression")
+        }
+        let sid = p.prog.alloc_stmt(.ExprStmt(eid), vein_core.Span.new(start, p.prev_end))
+        p.prog.body.push(sid)
+        p.prog.span = vein_core.Span.new(0, p.lex.len.to_u32())
+        move p.prog
+    }
+}

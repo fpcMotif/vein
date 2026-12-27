@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>DOM Queries & Selectors L4</title>
+
+</head>
+<body>
+
+<div id="wrap" class="box main" data-role="container">
+  <ul class="list">
+    <li id="i1" class="item active" data-k="alpha">One</li>
+    <li id="i2" class="item" data-k="beta-1">Two</li>
+    <li id="i3" class="item" data-k="gamma">Three</li>
+  </ul>
+  <p class="note">Note</p>
+</div>
+
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+const wrap = document.getElementById("wrap");
+assertEq("identity", document.getElementById("wrap"), wrap);
+assertEq("getElementsByTagName", wrap.getElementsByTagName("li").length, 3);
+assertEq("getElementsByClassName", wrap.getElementsByClassName("item").length, 3);
+assertEq("descendant", document.querySelectorAll("#wrap li").length, 3);
+assertEq("child combinator", document.querySelectorAll("#wrap > p").length, 1);
+assertEq("adjacent sibling", document.querySelector("#i1 + li").id, "i2");
+assertEq("general sibling", document.querySelectorAll("#i1 ~ li").length, 2);
+assertEq("nth-child even", document.querySelector("li:nth-child(2n)").id, "i2");
+assertEq("nth-child odd count", document.querySelectorAll("li:nth-child(odd)").length, 2);
+assertEq("not pseudo", document.querySelectorAll("li:not(.active)").length, 2);
+assertEq("is pseudo", document.querySelectorAll(":is(#i1, #i3)").length, 2);
+assertEq("where pseudo", document.querySelectorAll(":where(ul > li)").length, 3);
+assertEq("has pseudo", document.querySelector("div:has(> p.note)").id, "wrap");
+assertEq("attr exact", document.querySelector('[data-k="alpha"]').id, "i1");
+assertEq("attr dash", document.querySelector('[data-k|="beta"]').id, "i2");
+assertEq("attr prefix", document.querySelector('[data-k^="gam"]').id, "i3");
+assertTrue("matches", document.getElementById("i1").matches("li.item.active"));
+assertEq("closest", document.getElementById("i2").closest(".main").id, "wrap");
+console.log("DONE");
+
+</script>
+</body>
+</html>

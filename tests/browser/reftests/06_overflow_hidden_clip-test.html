@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>overflow:hidden clips overflowing red region</title>
+<link rel="match" href="06_overflow_hidden_clip-ref.html">
+<style>
+html, body { margin: 0; padding: 0; background: #ffffff; }
+.clip { width: 100px; height: 100px; overflow: hidden; background: green; } .inner { width: 200px; height: 200px; margin-left: 100px; background: red; }
+</style>
+</head>
+<body>
+<div class="clip"><div class="inner"></div></div>
+</body>
+</html>

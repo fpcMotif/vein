@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Flex order property and row-reverse</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .f1 { display: flex; width: 300px; height: 40px; }
+        .o1 { order: 3; width: 60px; }
+        .o2 { order: 1; width: 80px; }
+        .o3 { order: 2; width: 100px; }
+        .f2 { display: flex; flex-direction: row-reverse; width: 300px; height: 40px; }
+        .r1 { width: 60px; }
+        .r2 { width: 90px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="f1"><div class="o1" data-t="o1"></div><div class="o2" data-t="o2"></div><div class="o3" data-t="o3"></div></div>
+        <div class="f2"><div class="r1" data-t="r1"></div><div class="r2" data-t="r2"></div></div>
+        
+</body>
+</html>

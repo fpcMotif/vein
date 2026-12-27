@@ -1,0 +1,477 @@
+{
+  "tlc_version": "2026.12.27.014309",
+  "wall_sec": 54.26,
+  "all_tla_pass": true,
+  "specs": [
+    {
+      "name": "GcMarkSweep",
+      "tla_file": "formal/tla/GcMarkSweep.tla",
+      "cfg_file": "formal/tla/GcMarkSweep.cfg",
+      "status": "PASS",
+      "states_generated": 23874,
+      "distinct_states": 16207,
+      "states_left": 0,
+      "diameter": 27,
+      "elapsed_sec": 11.01,
+      "invariants": [
+        "TypeOK",
+        "NoDanglingRef",
+        "NoFreeListCorruption",
+        "NoLeakedMarks",
+        "SweepSafety"
+      ],
+      "properties": [
+        "GcTerminates",
+        "CompleteReclamation"
+      ],
+      "constants": {
+        "MAX_SLOTS": "3",
+        "ROOT_KINDS": "{\"reg\", \"frame\", \"global\", \"upval\", \"microtask\", \"temp\"}",
+        "MAX_MUT_OPS": "4"
+      },
+      "fp_collision_prob": "6.7E-12",
+      "error_detail": ""
+    },
+    {
+      "name": "HiddenClassIC",
+      "tla_file": "formal/tla/HiddenClassIC.tla",
+      "cfg_file": "formal/tla/HiddenClassIC.cfg",
+      "status": "PASS",
+      "states_generated": 944162,
+      "distinct_states": 212260,
+      "states_left": 0,
+      "diameter": 11,
+      "elapsed_sec": 54.25,
+      "invariants": [
+        "TypeOK",
+        "DictFallbackPreservation",
+        "ICSoundness",
+        "EpochSafety",
+        "ICCapacityInvariant"
+      ],
+      "properties": [
+        "QuiescentTermination"
+      ],
+      "constants": {
+        "OBJS": "{1, 2, 3}",
+        "PROPS": "{\"a\", \"b\"}",
+        "VALS": "{1, 2}",
+        "IC_PROP": "\"a\"",
+        "MAX_SHAPE_PROPS": "2",
+        "IC_MAX_ENTRIES": "4",
+        "MAX_MUTATIONS": "3"
+      },
+      "fp_collision_prob": "8.4E-9",
+      "error_detail": ""
+    },
+    {
+      "name": "EventLoopOrder",
+      "tla_file": "formal/tla/EventLoopOrder.tla",
+      "cfg_file": "formal/tla/EventLoopOrder.cfg",
+      "status": "PASS",
+      "states_generated": 41251,
+      "distinct_states": 12683,
+      "states_left": 0,
+      "diameter": 14,
+      "elapsed_sec": 6.99,
+      "invariants": [
+        "TypeOK",
+        "NextTickBeforeMicrotasks",
+        "MicrotaskCheckpointDrain",
+        "PromiseSingleSettlement",
+        "RefCountConsistency",
+        "CheckBeforeTimerAfterIO"
+      ],
+      "properties": [
+        "PromiseMonotonicity",
+        "CleanTermination"
+      ],
+      "constants": {
+        "TIMERS": "{1, 2}",
+        "PROMISES": "{1, 2}",
+        "PVALS": "{1, 2}",
+        "MAX_TIME": "2",
+        "MAX_SPAWNS": "3"
+      },
+      "fp_collision_prob": "2.0E-11",
+      "error_detail": ""
+    },
+    {
+      "name": "DomTreeInvariants",
+      "tla_file": "formal/tla/DomTreeInvariants.tla",
+      "cfg_file": "formal/tla/DomTreeInvariants.cfg",
+      "status": "PASS",
+      "states_generated": 55631,
+      "distinct_states": 5799,
+      "states_left": 0,
+      "diameter": 7,
+      "elapsed_sec": 9.61,
+      "invariants": [
+        "TypeOK",
+        "TreeAcyclicity",
+        "DoublyLinkedConsistency",
+        "DirtyPropagationInvariant",
+        "NoDeadReachability",
+        "EventPathSoundness"
+      ],
+      "properties": [
+        "EventualDirtyFlush"
+      ],
+      "constants": {
+        "MAX_NODE": "3",
+        "MAX_OPS": "5"
+      },
+      "fp_collision_prob": "1.6E-11",
+      "error_detail": ""
+    },
+    {
+      "name": "Html5ParserSafety",
+      "tla_file": "formal/tla/Html5ParserSafety.tla",
+      "cfg_file": "formal/tla/Html5ParserSafety.cfg",
+      "status": "PASS",
+      "states_generated": 26617,
+      "distinct_states": 16545,
+      "states_left": 0,
+      "diameter": 21,
+      "elapsed_sec": 6.51,
+      "invariants": [
+        "TypeOK",
+        "StackHtmlRootInvariant",
+        "FormattingListIntegrity",
+        "AAABoundsInvariant",
+        "TokenizerStateConsistency"
+      ],
+      "properties": [
+        "BoundedTermination"
+      ],
+      "constants": {
+        "MAX_TOKENS": "5",
+        "AAA_OUTER_MAX": "8",
+        "AAA_INNER_MAX": "3"
+      },
+      "fp_collision_prob": "9.0E-12",
+      "error_detail": ""
+    },
+    {
+      "name": "VmTrampoline",
+      "tla_file": "formal/tla/VmTrampoline.tla",
+      "cfg_file": "formal/tla/VmTrampoline.cfg",
+      "status": "PASS",
+      "states_generated": 37703,
+      "distinct_states": 15095,
+      "states_left": 0,
+      "diameter": 7,
+      "elapsed_sec": 4.99,
+      "invariants": [
+        "TypeOK",
+        "StackFrameDiscipline",
+        "ReentrantBarrierIntegrity",
+        "UpvalueSoundness",
+        "ExceptionHandlerIntegrity",
+        "CleanExitState"
+      ],
+      "properties": [
+        "TrampolineTerminates"
+      ],
+      "constants": {
+        "MAX_DEPTH": "3",
+        "FRAME_REGS": "2",
+        "UPVAL_IDS": "{1, 2}",
+        "HANDLER_IDS": "{1, 2}",
+        "MAX_OPS": "5"
+      },
+      "fp_collision_prob": "1.9E-11",
+      "error_detail": ""
+    }
+  ],
+  "blood_verify": {
+    "ran": true,
+    "status": "PASS",
+    "tests_passed": 5,
+    "tests_failed": 0,
+    "elapsed_sec": 2.3,
+    "output_tail": "ok listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0"
+  },
+  "audit_findings": [
+    {
+      "check_id": "GC-WORKLIST-ITER",
+      "spec": "GcMarkSweep",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/js_vm/heap.blood",
+      "line": 1040,
+      "summary": "Iterative mark worklist drain (constant stack depth, cycle-safe)",
+      "recommendation": ""
+    },
+    {
+      "check_id": "GC-ROOTS-ALL-6",
+      "spec": "GcMarkSweep",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/js_vm/vm.blood",
+      "line": 340,
+      "summary": "All 6 VM root categories + intrinsic protos & const pools marked in Vm.gc_collect",
+      "recommendation": ""
+    },
+    {
+      "check_id": "GC-IC-PROTO-HOLDER-SAFE",
+      "spec": "GcMarkSweep",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/js_vm/heap.blood",
+      "line": 1273,
+      "summary": "IcSlot.proto_holder safely invalidated/rooted across GC sweep",
+      "recommendation": "Call `h.shapes.bump_proto_epoch()` inside `Heap.sweep()` whenever any object is reclaimed (or invalidate `ic_slots` during `Vm.gc_collect`)."
+    },
+    {
+      "check_id": "GC-FORIN-STRESS-ROOTING",
+      "spec": "GcMarkSweep",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/js_vm/vm.blood",
+      "line": 6096,
+      "summary": "Op.ForInInit properly roots/defers GC across string allocations",
+      "recommendation": "Call `vm.maybe_gc()` once before the loop and allocate via `vm.heap.alloc_str`/`vm.heap.alloc_string` directly, OR push each `StrId` to `vm.temp_roots`."
+    },
+    {
+      "check_id": "GC-COLLECT-KEYS-STRESS-ROOTING",
+      "spec": "GcMarkSweep",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/js_vm/builtins_object.blood",
+      "line": 105,
+      "summary": "`collect_own_keys_str` properly roots/defers GC across string allocations",
+      "recommendation": "Call `vm.maybe_gc()` once before the loops and allocate directly via `vm.heap.alloc_str`/`vm.heap.alloc_string`, or root in `vm.temp_roots`."
+    },
+    {
+      "check_id": "IC-CONSTANTS-SYNC",
+      "spec": "HiddenClassIC",
+      "status": "PASS",
+      "severity": "MEDIUM",
+      "file": "pkg/js_vm/shape.blood",
+      "line": 18,
+      "summary": "Shape/IC constants match formal spec (`MAX_SHAPE_PROPS=64`, `IC_MAX_ENTRIES=4`, `ROOT_SHAPE_ID=0`)",
+      "recommendation": ""
+    },
+    {
+      "check_id": "IC-RECEIVER-PROTO-GUARD",
+      "spec": "HiddenClassIC",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/js_vm/vm.blood",
+      "line": 3107,
+      "summary": "Prototype IC fast-path guards receiver `proto` identity (prevents cross-class collision)",
+      "recommendation": "Store `receiver_proto: u32` (or `Option<ObjId>`) in `IcEntry` and verify `e.receiver_proto == obj.proto` on prototype IC hits (or embed `proto` into `Shape`)."
+    },
+    {
+      "check_id": "IC-DICT-TRANSITION-EPOCH",
+      "spec": "HiddenClassIC",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/js_vm/heap.blood",
+      "line": 835,
+      "summary": "`Heap.transition_to_dict` bumps `proto_epoch` on prototype objects",
+      "recommendation": "Add `if h.objects[oidx].obj.is_proto { h.shapes.bump_proto_epoch() }` in `Heap.transition_to_dict`."
+    },
+    {
+      "check_id": "IC-FAST-PATH-EXOTIC-GUARDS",
+      "spec": "HiddenClassIC",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/js_vm/vm.blood",
+      "line": 3229,
+      "summary": "`get_prop_ic`/`set_prop_ic` fast-paths guard `extensible` and exotic `Array`/`Arguments` `.length`",
+      "recommendation": "Check `!(atom == vein_core.ATOM_LENGTH && (kind is .Array(_) || kind is .Arguments(_)))` before taking the IC fast-path in BOTH `get_prop_ic` and `set_prop_ic`."
+    },
+    {
+      "check_id": "IC-DEFINE-PROP-ATTRS",
+      "spec": "HiddenClassIC",
+      "status": "PASS",
+      "severity": "MEDIUM",
+      "file": "pkg/js_vm/heap.blood",
+      "line": 885,
+      "summary": "`Heap.define_own_prop` handles attribute transitions on existing shape properties",
+      "recommendation": "In `Heap.define_own_prop`, if `info.attrs != attrs`, call `h.transition_to_dict(obj_id)` before updating."
+    },
+    {
+      "check_id": "PROTO-SET-CYCLE-GUARD",
+      "spec": "HiddenClassIC",
+      "status": "PASS",
+      "severity": "MEDIUM",
+      "file": "pkg/js_vm/builtins_object.blood",
+      "line": 688,
+      "summary": "`Object.setPrototypeOf` rejects prototype cycles & non-extensible mutations (ECMA-262 \u00a710.1.2.1)",
+      "recommendation": "Walk prototype chain from `proto` checking for `target` and check `obj.extensible` before calling `vm.heap.set_proto`."
+    },
+    {
+      "check_id": "EL-NEXTTICK-BEFORE-MICROTASK",
+      "spec": "EventLoopOrder",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/node_rt/event_loop.blood",
+      "line": 331,
+      "summary": "`EventLoop.pop_microstep` strictly drains `next_ticks` before `microtasks`",
+      "recommendation": ""
+    },
+    {
+      "check_id": "EL-MICROTASK-CHECKPOINT",
+      "spec": "EventLoopOrder",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/node_rt/event_loop.blood",
+      "line": 437,
+      "summary": "`EventLoop.next_ready` enforces microtask checkpoint before Timers/Check/Close phases",
+      "recommendation": ""
+    },
+    {
+      "check_id": "EL-CLEAR-IMMEDIATE-REFCOUNT",
+      "spec": "EventLoopOrder",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/node_rt/event_loop.blood",
+      "line": 289,
+      "summary": "`EventLoop.clear_immediate` validates pending immediate membership before decrementing ref count",
+      "recommendation": "Check that `id.raw` exists in `el.immediates` (mirroring `clear_timer`'s `found` check) before inserting into `cancelled_immediates` and decrementing `active_ref_immediates`."
+    },
+    {
+      "check_id": "DOM-DIRTY-CONSTANTS",
+      "spec": "DomTreeInvariants",
+      "status": "PASS",
+      "severity": "MEDIUM",
+      "file": "pkg/dom/node.blood",
+      "line": 12,
+      "summary": "DOM dirty bitmask constants match formal spec (`STYLE=1, LAYOUT=2, PAINT=4, SUBTREE_STYLE=8, SUBTREE_LAYOUT=16`)",
+      "recommendation": ""
+    },
+    {
+      "check_id": "DOM-ACYCLICITY-GUARDS",
+      "spec": "DomTreeInvariants",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/dom/arena.blood",
+      "line": 669,
+      "summary": "`insert_before` and `reparent_children` enforce `TreeAcyclicity` via `dom.contains(...)`",
+      "recommendation": ""
+    },
+    {
+      "check_id": "DOM-ROOT-NOT-INSERTABLE",
+      "spec": "DomTreeInvariants",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/dom/arena.blood",
+      "line": 669,
+      "summary": "`DomArena.insert_before` rejects inserting Document / `dom.root` as a child (WHATWG DOM \u00a74.2.4)",
+      "recommendation": "Reject `new_child == dom.root || dom.nodes[new_child.raw.to_u64()].is_document()` at the top of `DomArena.insert_before` (per WHATWG DOM \u00a74.2.4)."
+    },
+    {
+      "check_id": "DOM-SPLICE-REPARENT-DIRTY-SUBTREE",
+      "spec": "DomTreeInvariants",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/dom/arena.blood",
+      "line": 669,
+      "summary": "`insert_before(fragment)` and `reparent_children` set `DIRTY_SUBTREE_*` on receiving parent",
+      "recommendation": "Pass `DIRTY_ALL` (including `DIRTY_SUBTREE_STYLE | DIRTY_SUBTREE_LAYOUT`) when marking `parent`/`new_parent` after moving dirty children into it."
+    },
+    {
+      "check_id": "DOM-CLONE-NODE-DIRTY-SUBTREE",
+      "spec": "DomTreeInvariants",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/dom/arena.blood",
+      "line": 874,
+      "summary": "`DomArena.clone_node` preserves `DirtyPropagationInvariant` on cloned subtrees",
+      "recommendation": "Call `dom.mark_dirty(ch_clone, DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT)` (or set `DIRTY_SUBTREE_STYLE | DIRTY_SUBTREE_LAYOUT` on `dp`) inside `clone_node`."
+    },
+    {
+      "check_id": "HTML-TOKENIZER-PRESENT",
+      "spec": "Html5ParserSafety",
+      "status": "PASS",
+      "severity": "INFO",
+      "file": "pkg/html/tokenizer.blood",
+      "line": 1,
+      "summary": "HTML5 80-state tokenizer present in `pkg/html/tokenizer.blood`",
+      "recommendation": ""
+    },
+    {
+      "check_id": "HTML-AAA-BOUNDS-8-3",
+      "spec": "Html5ParserSafety",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/html/tree_core.blood",
+      "line": 1328,
+      "summary": "HTML5 TreeBuilder enforces WHATWG \u00a713.2.6.4.7 AAA (`AAA_OUTER_MAX=8`, `AAA_INNER_MAX=3`), `NOAH_ARK_LIMIT=3`, and `fmt_soe_idx == 0` root guard",
+      "recommendation": ""
+    },
+    {
+      "check_id": "HTML-FOSTER-PARENTING-BOUNDED",
+      "spec": "Html5ParserSafety",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/html/tree_tables.blood",
+      "line": 60,
+      "summary": "HTML5 Table insertion modes preserve `foster_parenting` save/restore scoping & AFE marker clearing",
+      "recommendation": ""
+    },
+    {
+      "check_id": "VM-REENTRANT-HOST-STACK",
+      "spec": "VmTrampoline",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/js_vm/vm.blood",
+      "line": 100,
+      "summary": "Host-call trampoline resume state stored on a stack (re-entry safe)",
+      "recommendation": "Replace scalar `pending_host_*` fields with `priv host_stack: Vec<PendingHostFrame>`, pushing on `HostCall` yield and popping in `resume_host_return`/`resume_host_throw` without `call_js_function` mutating it."
+    },
+    {
+      "check_id": "VM-START-PROTO-STOP-DEPTH",
+      "spec": "VmTrampoline",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/js_vm/vm.blood",
+      "line": 2960,
+      "summary": "`Vm.start_proto` captures `stop_depth = vm.frames.len()` before pushing frame (safe for re-entrant `require()` / `$262.evalScript`)",
+      "recommendation": "Capture `let stop_depth = vm.frames.len()` before `vm.push_js_frame(...)` and call `vm.run_loop_until(stop_depth)` in `Vm.start_proto`."
+    },
+    {
+      "check_id": "VM-UNWIND-PC-BOUNDARY",
+      "spec": "VmTrampoline",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/js_vm/vm.blood",
+      "line": 2059,
+      "summary": "`unwind_exception` handles pre-incremented PC & innermost handler selection cleanly",
+      "recommendation": "Use `let throw_pc = if cur_pc > 0 { cur_pc - 1 } else { 0 }` and scan handlers in reverse (innermost-first) order."
+    },
+    {
+      "check_id": "VM-UPVALUE-CLOSE-ON-POP",
+      "spec": "VmTrampoline",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/js_vm/vm.blood",
+      "line": 1370,
+      "summary": "`vm.close_upvalues_from(base)` enforced on all 8 frame pop sites (implicit return, Op.Return, unwind_exception)",
+      "recommendation": ""
+    },
+    {
+      "check_id": "VM-AWAIT-UPVALUE-REOPEN",
+      "spec": "VmTrampoline",
+      "status": "PASS",
+      "severity": "CRITICAL",
+      "file": "pkg/js_vm/vm.blood",
+      "line": 1248,
+      "summary": "`GeneratorData.saved_upvals` GC-rooted in `drain_marks`, cleared on sweep, captured on `Yield`/`Await`, and reopened on generator/async resume",
+      "recommendation": "Ensure `GeneratorData.saved_upvals` is marked in `Heap.drain_marks`, cleared in `reclaim_obj_payload`, captured before closing on `Yield`/`Await`, and reopened via `reopen_suspended_upvals` on resume."
+    },
+    {
+      "check_id": "DOM-WRAPPER-ROOT-RECYCLE",
+      "spec": "GcMarkSweep",
+      "status": "PASS",
+      "severity": "HIGH",
+      "file": "pkg/browser/dom_js_bridge.blood",
+      "line": 225,
+      "summary": "`BrowserDomBridge.release_subtree` & `free_root_slots` recycle `vm.pinned_roots` slots and unlink replaced DOM subtrees (O(live) GC roots)",
+      "recommendation": "Recycle `vm.pinned_roots` entries via `free_root_slots` in `pin_wrapper_slot` and invoke `release_subtree` when replacing DOM children (`textContent`/`innerHTML`)."
+    }
+  ]
+}

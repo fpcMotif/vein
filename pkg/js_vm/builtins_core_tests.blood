@@ -1,0 +1,212 @@
+namespace vein_js_vm
+
+test "global parseInt parseFloat isNaN isFinite and URI codecs" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    let r_pi = vm.call_sync(vm.get_global("parseInt"), JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("  0xff"))])
+    assert r_pi is .Ok(v) && v == JsValue.from_i32(255)
+    let r_pi2 = vm.call_sync(vm.get_global("parseInt"), JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("1010")), JsValue.from_i32(2)])
+    assert r_pi2 is .Ok(v) && v == JsValue.from_i32(10)
+
+    let r_pf = vm.call_sync(vm.get_global("parseFloat"), JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("3.14px"))])
+    assert r_pf is .Ok(v) && v.as_number() == 3.14
+
+    let r_nan = vm.call_sync(vm.get_global("isNaN"), JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("abc"))])
+    assert r_nan is .Ok(v) && v == JS_TRUE
+    let r_fin = vm.call_sync(vm.get_global("isFinite"), JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("42"))])
+    assert r_fin is .Ok(v) && v == JS_TRUE
+
+    let enc = vm.call_sync(vm.get_global("encodeURIComponent"), JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("a b&c=1"))])
+    assert enc is .Ok(ev) && vm.to_utf8(ev) == "a%20b%26c%3D1"
+    let dec = vm.call_sync(vm.get_global("decodeURIComponent"), JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("a%20b%26c%3D1"))])
+    assert dec is .Ok(dv) && vm.to_utf8(dv) == "a b&c=1"
+    let bad = vm.call_sync(vm.get_global("decodeURIComponent"), JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("%ZZ"))])
+    assert bad is .Err(_)
+}
+
+test "Object static methods descriptors freeze toString tags and Function call/apply/bind" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    let obj_ctor = vm.get_global("Object").as_obj()
+    let o = vm.alloc_object()
+    let ax = vm.atoms.intern("x")
+    let ay = vm.atoms.intern("y")
+    let _ = vm.set_prop(o, ax, JsValue.from_i32(1))
+    let _ = vm.set_prop(o, ay, JsValue.from_i32(2))
+
+    // Object.keys / values / entries / hasOwn / is
+    let keys_fn = vm.get_prop(obj_ctor, vm.atoms.intern("keys"))
+    let kr = vm.call_sync(keys_fn, JS_UNDEFINED, [JsValue.from_obj(o)])
+    assert kr is .Ok(kv) && vm.to_utf8(kv) == "x,y"
+
+    let is_fn = vm.get_prop(obj_ctor, vm.atoms.intern("is"))
+    assert vm.call_sync(is_fn, JS_UNDEFINED, [JS_NAN, JS_NAN]) is .Ok(v) && v == JS_TRUE
+    assert vm.call_sync(is_fn, JS_UNDEFINED, [JsValue.from_i32(0), JsValue.from_number(-0.0)]) is .Ok(v) && v == JS_FALSE
+
+    // Object.prototype.toString.call(...) tags (critical for Test262 assert.js!)
+    let to_str = vm.get_prop(vm.object_proto, vein_core.ATOM_TO_STRING)
+    let call_fn = vm.get_prop(vm.function_proto, vm.atoms.intern("call"))
+    let arr = vm.alloc_array([])
+    let tag_arr = vm.call_sync(call_fn, to_str, [JsValue.from_obj(arr)])
+    assert tag_arr is .Ok(tv) && vm.to_utf8(tv) == "[object Array]"
+    let tag_null = vm.call_sync(call_fn, to_str, [JS_NULL])
+    assert tag_null is .Ok(tv) && vm.to_utf8(tv) == "[object Null]"
+    let tag_err = vm.call_sync(call_fn, to_str, [JsValue.from_obj(vm.alloc_error("TypeError", "boom"))])
+    assert tag_err is .Ok(tv) && vm.to_utf8(tv) == "[object Error]"
+
+    // Object.freeze / isFrozen prevents writes
+    let freeze_fn = vm.get_prop(obj_ctor, vm.atoms.intern("freeze"))
+    let is_frozen_fn = vm.get_prop(obj_ctor, vm.atoms.intern("isFrozen"))
+    let _ = vm.call_sync(freeze_fn, JS_UNDEFINED, [JsValue.from_obj(o)])
+    assert vm.call_sync(is_frozen_fn, JS_UNDEFINED, [JsValue.from_obj(o)]) is .Ok(fv) && fv == JS_TRUE
+    assert !vm.set_prop(o, ax, JsValue.from_i32(999))
+    assert vm.get_prop(o, ax) == JsValue.from_i32(1)
+
+    // Function.prototype.bind + apply
+    // JS fn(a, b) => a + b
+    let adder = FunctionProto.new(vein_core.ATOM_EMPTY, 2, 3)
+    let _ = adder.chunk.emit(.Add { dst: 2, lhs: 0, rhs: 1 }, 1)
+    let _ = adder.chunk.emit(.Return { src: 2 }, 1)
+    let adder_cls = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move adder), []))
+    let bind_fn = vm.get_prop(vm.function_proto, vm.atoms.intern("bind"))
+    let bound_res = vm.call_sync(bind_fn, adder_cls, [JS_UNDEFINED, JsValue.from_i32(10)])
+    assert bound_res is .Ok(bv) && (vm.call_sync(bv, JS_UNDEFINED, [JsValue.from_i32(32)]) is .Ok(s) && s == JsValue.from_i32(42))
+    let apply_fn = vm.get_prop(vm.function_proto, vm.atoms.intern("apply"))
+    let pair = JsValue.from_obj(vm.alloc_array([JsValue.from_i32(20), JsValue.from_i32(22)]))
+    assert vm.call_sync(apply_fn, adder_cls, [JS_UNDEFINED, pair]) is .Ok(s2) && s2 == JsValue.from_i32(42)
+}
+
+test "Array.prototype higher-order methods stable sort and generic array-like map.call" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    // JS double(x) => x * 2
+    let dbl = FunctionProto.new(vein_core.ATOM_EMPTY, 1, 3)
+    let _ = dbl.chunk.emit(.LoadInt { dst: 1, val: 2 }, 1)
+    let _ = dbl.chunk.emit(.Mul { dst: 2, lhs: 0, rhs: 1 }, 1)
+    let _ = dbl.chunk.emit(.Return { src: 2 }, 1)
+    let dbl_cls = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move dbl), []))
+
+    // JS cmpDesc(a, b) => b - a
+    let cmp = FunctionProto.new(vein_core.ATOM_EMPTY, 2, 3)
+    let _ = cmp.chunk.emit(.Sub { dst: 2, lhs: 1, rhs: 0 }, 1)
+    let _ = cmp.chunk.emit(.Return { src: 2 }, 1)
+    let cmp_cls = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move cmp), []))
+
+    // JS sum(acc, x) => acc + x
+    let sum_p = FunctionProto.new(vein_core.ATOM_EMPTY, 2, 3)
+    let _ = sum_p.chunk.emit(.Add { dst: 2, lhs: 0, rhs: 1 }, 1)
+    let _ = sum_p.chunk.emit(.Return { src: 2 }, 1)
+    let sum_cls = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move sum_p), []))
+
+    let arr = JsValue.from_obj(vm.alloc_array([JsValue.from_i32(3), JsValue.from_i32(1), JsValue.from_i32(4), JsValue.from_i32(2)]))
+    let map_fn = vm.get_prop(vm.array_proto, vm.atoms.intern("map"))
+    let mapped = vm.call_sync(map_fn, arr, [dbl_cls])
+    assert mapped is .Ok(mv) && vm.to_utf8(mv) == "6,2,8,4"
+
+    let sort_fn = vm.get_prop(vm.array_proto, vm.atoms.intern("sort"))
+    let sorted = vm.call_sync(sort_fn, arr, [cmp_cls])
+    assert sorted is .Ok(sv) && vm.to_utf8(sv) == "4,3,2,1"
+
+    let red_fn = vm.get_prop(vm.array_proto, vm.atoms.intern("reduce"))
+    let total = vm.call_sync(red_fn, arr, [sum_cls, JsValue.from_i32(0)])
+    assert total is .Ok(tv) && tv == JsValue.from_i32(10)
+
+    let at_fn = vm.get_prop(vm.array_proto, vm.atoms.intern("at"))
+    assert vm.call_sync(at_fn, arr, [JsValue.from_i32(-1)]) is .Ok(last) && last == JsValue.from_i32(1)
+
+    let inc_fn = vm.get_prop(vm.array_proto, vm.atoms.intern("includes"))
+    let with_nan = JsValue.from_obj(vm.alloc_array([JS_NAN]))
+    assert vm.call_sync(inc_fn, with_nan, [JS_NAN]) is .Ok(iv) && iv == JS_TRUE
+
+    // Generic Array.prototype.map.call on array-like object `{0: 5, 1: 7, length: 2}`
+    let al = vm.alloc_object()
+    let _ = vm.set_elem(JsValue.from_obj(al), JsValue.from_i32(0), JsValue.from_i32(5))
+    let _ = vm.set_elem(JsValue.from_obj(al), JsValue.from_i32(1), JsValue.from_i32(7))
+    let _ = vm.set_prop(al, vein_core.ATOM_LENGTH, JsValue.from_i32(2))
+    let call_fn = vm.get_prop(vm.function_proto, vm.atoms.intern("call"))
+    let gen_res = vm.call_sync(call_fn, map_fn, [JsValue.from_obj(al), dbl_cls])
+    assert gen_res is .Ok(gv) && vm.to_utf8(gv) == "10,14"
+}
+
+test "String boxing CallMethod and prototype methods" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    // Bytecode invoking primitive string method directly: "  Hello World  ".trim().toUpperCase().slice(0, 5)
+    let p = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 5)
+    let c0 = p.chunk.add_const(JsValue.from_str(vm.alloc_string("  Hello World  ")))
+    let ic0 = p.chunk.alloc_ic()
+    let ic1 = p.chunk.alloc_ic()
+    let ic2 = p.chunk.alloc_ic()
+    let _ = p.chunk.emit(.LoadConst { dst: 0, idx: c0 }, 1)
+    let _ = p.chunk.emit(.CallMethod { dst: 1, obj: 0, atom: vm.atoms.intern("trim"), arg_base: 0, argc: 0, ic: ic0 }, 1)
+    let _ = p.chunk.emit(.CallMethod { dst: 2, obj: 1, atom: vm.atoms.intern("toUpperCase"), arg_base: 0, argc: 0, ic: ic1 }, 1)
+    let _ = p.chunk.emit(.LoadInt { dst: 3, val: 0 }, 1)
+    let _ = p.chunk.emit(.LoadInt { dst: 4, val: 5 }, 1)
+    let _ = p.chunk.emit(.CallMethod { dst: 0, obj: 2, atom: vm.atoms.intern("slice"), arg_base: 3, argc: 2, ic: ic2 }, 1)
+    let _ = p.chunk.emit(.Return { src: 0 }, 1)
+    let res = vm.start_proto(vm.add_proto(move p))
+    assert res is .Done(v) && vm.to_utf8(v) == "HELLO"
+
+    // split, replaceAll, padStart, repeat, fromCodePoint
+    let s = JsValue.from_str(vm.alloc_string("a,b,c"))
+    let split_fn = vm.get_prop(vm.string_proto, vm.atoms.intern("split"))
+    let sp = vm.call_sync(split_fn, s, [JsValue.from_str(vm.alloc_string(","))])
+    assert sp is .Ok(spv) && vm.to_utf8(spv) == "a,b,c" && array_like_len(vm, spv) == 3
+
+    let repl_fn = vm.get_prop(vm.string_proto, vm.atoms.intern("replaceAll"))
+    let rp = vm.call_sync(repl_fn, s, [JsValue.from_str(vm.alloc_string(",")), JsValue.from_str(vm.alloc_string("-"))])
+    assert rp is .Ok(rpv) && vm.to_utf8(rpv) == "a-b-c"
+
+    let pad_fn = vm.get_prop(vm.string_proto, vm.atoms.intern("padStart"))
+    let pd = vm.call_sync(pad_fn, JsValue.from_str(vm.alloc_string("7")), [JsValue.from_i32(4), JsValue.from_str(vm.alloc_string("0"))])
+    assert pd is .Ok(pdv) && vm.to_utf8(pdv) == "0007"
+
+    let str_ctor = vm.get_global("String").as_obj()
+    let fcp = vm.get_prop(str_ctor, vm.atoms.intern("fromCodePoint"))
+    let em = vm.call_sync(fcp, JS_UNDEFINED, [JsValue.from_i32(0x1f600)])
+    assert em is .Ok(emv) && vm.to_utf8(emv) == "😀"
+}
+
+test "Number Math Boolean and Error constructors" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    // Number.prototype.toString(16) and toFixed(2)
+    let n_to_str = vm.get_prop(vm.number_proto, vein_core.ATOM_TO_STRING)
+    let hex = vm.call_sync(n_to_str, JsValue.from_i32(255), [JsValue.from_i32(16)])
+    assert hex is .Ok(hv) && vm.to_utf8(hv) == "ff"
+    let n_fixed = vm.get_prop(vm.number_proto, vm.atoms.intern("toFixed"))
+    let fx = vm.call_sync(n_fixed, JsValue.from_f64(3.14159), [JsValue.from_i32(2)])
+    assert fx is .Ok(fv) && vm.to_utf8(fv) == "3.14"
+
+    // Math.imul, clz32, hypot, trunc, round(-0.5) == -0, random in [0,1)
+    let math_obj = vm.get_global("Math").as_obj()
+    let imul = vm.get_prop(math_obj, vm.atoms.intern("imul"))
+    assert vm.call_sync(imul, JS_UNDEFINED, [JsValue.from_i32(0x7fff_ffff), JsValue.from_i32(2)]) is .Ok(v) && v == JsValue.from_i32(-2)
+    let clz = vm.get_prop(math_obj, vm.atoms.intern("clz32"))
+    assert vm.call_sync(clz, JS_UNDEFINED, [JsValue.from_i32(1)]) is .Ok(v) && v == JsValue.from_i32(31)
+    let hyp = vm.get_prop(math_obj, vm.atoms.intern("hypot"))
+    assert vm.call_sync(hyp, JS_UNDEFINED, [JsValue.from_i32(3), JsValue.from_i32(4)]) is .Ok(v) && v == JsValue.from_i32(5)
+    let rnd = vm.get_prop(math_obj, vm.atoms.intern("round"))
+    assert vm.call_sync(rnd, JS_UNDEFINED, [JsValue.from_f64(-0.5)]) is .Ok(v) && v.bits == NEG_ZERO_BITS
+    let rand_fn = vm.get_prop(math_obj, vm.atoms.intern("random"))
+    assert vm.call_sync(rand_fn, JS_UNDEFINED, []) is .Ok(rv) && rv.as_number() >= 0.0 && rv.as_number() < 1.0
+
+    // TypeError constructor + Error.prototype.toString + cause
+    let te_ctor = vm.get_global("TypeError")
+    let opts = vm.alloc_object()
+    let _ = vm.set_prop(opts, vm.atoms.intern("cause"), JsValue.from_i32(99))
+    let err_res = vm.call_sync(te_ctor, JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("bad arg")), JsValue.from_obj(opts)])
+    let ev = match err_res {
+        .Ok(v) => v
+        .Err(_) => JS_UNDEFINED
+    }
+    assert ev.is_obj()
+    let err_to_str = vm.get_prop(vm.error_proto, vein_core.ATOM_TO_STRING)
+    assert vm.call_sync(err_to_str, ev, []) is .Ok(sv) && vm.to_utf8(sv) == "TypeError: bad arg"
+    assert vm.get_prop(ev.as_obj(), vm.atoms.intern("cause")) == JsValue.from_i32(99)
+}

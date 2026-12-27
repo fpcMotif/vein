@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>white-space normal vs pre vs nowrap vs pre-wrap</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .w { width: 120px; font: 16px/1 Ahem; }
+        .norm { white-space: normal; }
+        .nowr { white-space: nowrap; display: inline-block; }
+        .pre { white-space: pre; display: inline-block; }
+        .prew { white-space: pre-wrap; }
+        
+</style>
+</head>
+<body>
+
+        <div class="w norm" data-t="norm">XX    XX   XX</div>
+        <div class="nowr" data-t="nowr">XXXX XXXX XXXX</div>
+        <div class="pre" data-t="pre">XX   XX
+XXX</div>
+        <div class="w prew" data-t="prew">XXXX   XXXX   XXXX</div>
+        
+</body>
+</html>

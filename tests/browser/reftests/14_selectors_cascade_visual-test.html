@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Selectors L4 (:nth-child, :not, :is, :where) + var() resolve identically to explicit classes</title>
+<link rel="match" href="14_selectors_cascade_visual-ref.html">
+<style>
+html, body { margin: 0; padding: 0; background: #ffffff; }
+:root { --g: #008000; --b: #0000ff; } .row div { width: 60px; height: 60px; background: red; } :where(.row div) { background: orange; } .row div:nth-child(odd) { background: var(--g); } .row div:not(:nth-child(odd)) { background: var(--b); }
+</style>
+</head>
+<body>
+<div class="row"><div></div><div></div><div></div></div>
+</body>
+</html>

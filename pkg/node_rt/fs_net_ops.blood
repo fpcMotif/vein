@@ -1,0 +1,601 @@
+/// Host OS operations backing Node.js built-ins (`fs`, `process`, `os`, `zlib`, `child_process`,
+/// `net`, `http`) plus shared Host Function ID constants in `0x10000..0x1FFFF`.
+namespace vein_node_rt
+
+// ============================================================================
+// Shared Host Function ID Table (`0x10000..0x1FFFF` owned by `pkg/node_rt`)
+// ============================================================================
+
+pub const NODE_HOST_FN_BASE: u32 = 0x10000u32
+
+// Stdio & Console (0x10000..0x1000F)
+pub const HOST_STDOUT_WRITE: u32 = 0x10000u32
+pub const HOST_STDERR_WRITE: u32 = 0x10001u32
+pub const HOST_PRINT: u32 = 0x10002u32
+
+// Process, Env, Clock (0x10010..0x1002F)
+pub const HOST_PROCESS_CWD: u32 = 0x10010u32
+pub const HOST_PROCESS_CHDIR: u32 = 0x10011u32
+pub const HOST_PROCESS_EXIT: u32 = 0x10012u32
+pub const HOST_PROCESS_ENV_KEYS: u32 = 0x10013u32
+pub const HOST_PROCESS_ENV_GET: u32 = 0x10014u32
+pub const HOST_PROCESS_ENV_SET: u32 = 0x10015u32
+pub const HOST_PROCESS_ENV_DEL: u32 = 0x10016u32
+pub const HOST_PROCESS_HRTIME_NS: u32 = 0x10017u32
+pub const HOST_CLOCK_NOW_MS: u32 = 0x10018u32
+pub const HOST_CLOCK_WALL_MS: u32 = 0x10019u32
+pub const HOST_PROCESS_NEXT_TICK: u32 = 0x1001Au32
+pub const HOST_PROCESS_ARGV: u32 = 0x1001Bu32
+
+// Filesystem (0x10030..0x1005F)
+pub const HOST_FS_READ_FILE: u32 = 0x10030u32
+pub const HOST_FS_READ_TEXT: u32 = 0x10031u32
+pub const HOST_FS_WRITE_FILE: u32 = 0x10032u32
+pub const HOST_FS_APPEND_FILE: u32 = 0x10033u32
+pub const HOST_FS_EXISTS: u32 = 0x10034u32
+pub const HOST_FS_STAT: u32 = 0x10035u32
+pub const HOST_FS_LSTAT: u32 = 0x10036u32
+pub const HOST_FS_READDIR: u32 = 0x10037u32
+pub const HOST_FS_MKDIR: u32 = 0x10038u32
+pub const HOST_FS_RM: u32 = 0x10039u32
+pub const HOST_FS_UNLINK: u32 = 0x1003Au32
+pub const HOST_FS_RENAME: u32 = 0x1003Bu32
+pub const HOST_FS_COPY_FILE: u32 = 0x1003Cu32
+pub const HOST_FS_REALPATH: u32 = 0x1003Du32
+pub const HOST_FS_MKDTEMP: u32 = 0x1003Eu32
+pub const HOST_FS_WRITE_TEXT: u32 = 0x1003Fu32
+pub const HOST_FS_APPEND_TEXT: u32 = 0x10040u32
+
+// Path (0x10060..0x1007F)
+pub const HOST_PATH_POSIX_JOIN: u32 = 0x10060u32
+pub const HOST_PATH_POSIX_RESOLVE: u32 = 0x10061u32
+pub const HOST_PATH_POSIX_NORMALIZE: u32 = 0x10062u32
+pub const HOST_PATH_POSIX_DIRNAME: u32 = 0x10063u32
+pub const HOST_PATH_POSIX_BASENAME: u32 = 0x10064u32
+pub const HOST_PATH_POSIX_EXTNAME: u32 = 0x10065u32
+pub const HOST_PATH_POSIX_RELATIVE: u32 = 0x10066u32
+pub const HOST_PATH_POSIX_IS_ABS: u32 = 0x10067u32
+pub const HOST_PATH_WIN32_JOIN: u32 = 0x10068u32
+pub const HOST_PATH_WIN32_NORMALIZE: u32 = 0x10069u32
+pub const HOST_PATH_WIN32_DIRNAME: u32 = 0x1006Au32
+pub const HOST_PATH_WIN32_BASENAME: u32 = 0x1006Bu32
+pub const HOST_PATH_WIN32_EXTNAME: u32 = 0x1006Cu32
+pub const HOST_PATH_WIN32_IS_ABS: u32 = 0x1006Du32
+
+// Buffer & Encoding (0x10080..0x1009F)
+pub const HOST_BUF_FROM_STR: u32 = 0x10080u32
+pub const HOST_BUF_TO_STR: u32 = 0x10081u32
+pub const HOST_BUF_BYTE_LEN: u32 = 0x10082u32
+pub const HOST_B64_ENCODE: u32 = 0x10083u32
+pub const HOST_B64_DECODE: u32 = 0x10084u32
+
+// Timers & Event Loop (0x100A0..0x100AF)
+pub const HOST_SET_TIMEOUT: u32 = 0x100A0u32
+pub const HOST_SET_INTERVAL: u32 = 0x100A1u32
+pub const HOST_CLEAR_TIMER: u32 = 0x100A2u32
+pub const HOST_REF_TIMER: u32 = 0x100A3u32
+pub const HOST_UNREF_TIMER: u32 = 0x100A4u32
+pub const HOST_SET_IMMEDIATE: u32 = 0x100A5u32
+pub const HOST_CLEAR_IMMEDIATE: u32 = 0x100A6u32
+pub const HOST_QUEUE_MICROTASK: u32 = 0x100A7u32
+pub const HOST_SCHEDULE_IO_CB: u32 = 0x100A8u32
+
+// Crypto (0x100B0..0x100BF)
+pub const HOST_CRYPTO_HASH: u32 = 0x100B0u32
+pub const HOST_CRYPTO_HMAC: u32 = 0x100B1u32
+pub const HOST_CRYPTO_RANDOM_BYTES: u32 = 0x100B2u32
+pub const HOST_CRYPTO_RANDOM_UUID: u32 = 0x100B3u32
+pub const HOST_CRYPTO_TIMING_SAFE_EQ: u32 = 0x100B4u32
+
+// Zlib (0x100C0..0x100CF)
+pub const HOST_ZLIB_GZIP: u32 = 0x100C0u32
+pub const HOST_ZLIB_GUNZIP: u32 = 0x100C1u32
+pub const HOST_ZLIB_DEFLATE: u32 = 0x100C2u32
+pub const HOST_ZLIB_INFLATE: u32 = 0x100C3u32
+pub const HOST_ZLIB_DEFLATE_RAW: u32 = 0x100C4u32
+pub const HOST_ZLIB_INFLATE_RAW: u32 = 0x100C5u32
+
+// OS (0x100D0..0x100DF)
+pub const HOST_OS_HOMEDIR: u32 = 0x100D0u32
+pub const HOST_OS_TMPDIR: u32 = 0x100D1u32
+pub const HOST_OS_HOSTNAME: u32 = 0x100D2u32
+
+// Child Process (0x100E0..0x100EF)
+pub const HOST_CHILD_SPAWN_SYNC: u32 = 0x100E0u32
+
+// Net & HTTP (0x100F0..0x1011F)
+pub const HOST_NET_LISTEN: u32 = 0x100F0u32
+pub const HOST_NET_LOCAL_PORT: u32 = 0x100F1u32
+pub const HOST_NET_ACCEPT_NB: u32 = 0x100F2u32
+pub const HOST_NET_CONNECT: u32 = 0x100F3u32
+pub const HOST_NET_SEND: u32 = 0x100F4u32
+pub const HOST_NET_RECV: u32 = 0x100F5u32
+pub const HOST_NET_SHUTDOWN_WRITE: u32 = 0x100F6u32
+pub const HOST_NET_CLOSE: u32 = 0x100F7u32
+pub const HOST_HTTP_FETCH_SYNC: u32 = 0x10100u32
+
+// Modules & URL (0x10120..0x1013F)
+pub const HOST_MOD_RESOLVE: u32 = 0x10120u32
+pub const HOST_URL_FILE_TO_PATH: u32 = 0x10121u32
+pub const HOST_URL_PATH_TO_FILE: u32 = 0x10122u32
+pub const HOST_EVAL_MODULE_SRC: u32 = 0x10123u32
+pub const HOST_ESM_IMPORT: u32 = 0x10124u32
+pub const HOST_ESM_DYNAMIC_IMPORT: u32 = 0x10125u32
+
+// Test262 Host (0x10140..0x1014F)
+pub const HOST_T262_GC: u32 = 0x10140u32
+pub const HOST_T262_DETACH_AB: u32 = 0x10141u32
+pub const HOST_T262_EVAL_SCRIPT: u32 = 0x10142u32
+pub const HOST_T262_CREATE_REALM: u32 = 0x10143u32
+
+// ============================================================================
+// POSIX Error Code Mapping
+// ============================================================================
+
+/// Maps a Blood `std.sys.IoError` kind to the standard Node.js `err.code` string.
+pub fn io_error_code(err: std.sys.IoError) -> str {
+    match err.kind {
+        .NotFound => "ENOENT"
+        .Denied => "EACCES"
+        .Exists => "EEXIST"
+        .NotDir => "ENOTDIR"
+        .IsDir => "EISDIR"
+        .NotEmpty => "ENOTEMPTY"
+        .TimedOut => "ETIMEDOUT"
+        .Invalid => "EINVAL"
+        .Other { .. } => "EIO"
+        _ => "EIO"
+    }
+}
+
+// ============================================================================
+// Zlib / Gzip / Raw Deflate (RFC 1950 / RFC 1951 / RFC 1952)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ZlibError {
+    DecompressFailed
+}
+
+/// Compresses `data` into RFC 1952 gzip format (10B header + raw deflate + CRC32 + ISIZE).
+pub fn zlib_gzip(data: [u8]) -> Vec<u8> {
+    let body = std.compress.deflate.deflate(data)
+    let crc = vein_core.crc32(data)
+    let isize = (data.len() & 0xFFFF_FFFF).to_u32()
+
+    let out: Vec<u8> = Vec.with_capacity(10 + body.len() + 8)
+    // RFC 1952 header: ID1=0x1f, ID2=0x8b, CM=8(deflate), FLG=0, MTIME=0, XFL=0, OS=255
+    out.push(0x1f)
+    out.push(0x8b)
+    out.push(0x08)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0x00)
+    out.push(0xff)
+    for i in 0..body.len() {
+        out.push(body[i])
+    }
+    out.push((crc & 0xFF).to_u8())
+    out.push(((crc >> 8) & 0xFF).to_u8())
+    out.push(((crc >> 16) & 0xFF).to_u8())
+    out.push(((crc >> 24) & 0xFF).to_u8())
+    out.push((isize & 0xFF).to_u8())
+    out.push(((isize >> 8) & 0xFF).to_u8())
+    out.push(((isize >> 16) & 0xFF).to_u8())
+    out.push(((isize >> 24) & 0xFF).to_u8())
+    out
+}
+
+/// Decompresses an RFC 1952 gzip payload (default 64 MiB safety cap).
+pub fn zlib_gunzip(data: [u8]) -> Vec<u8> fails { ZlibError } {
+    let res: Option<Vec<u8>> = try std.compress.gzip.decompress(data, 64 * 1024 * 1024)
+    let .Some(out) = res else {
+        fail .DecompressFailed
+    }
+    out
+}
+
+/// Compresses `data` into RFC 1950 zlib stream.
+pub fn zlib_deflate(data: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib(data)
+}
+
+/// Decompresses an RFC 1950 zlib stream.
+pub fn zlib_inflate(data: [u8]) -> Vec<u8> fails { ZlibError } {
+    let opts = std.compress.deflate.Options { max_out: 64 * 1024 * 1024 }
+    let res: Option<Vec<u8>> = try std.compress.deflate.inflate_zlib(data, opts)
+    let .Some(out) = res else {
+        fail .DecompressFailed
+    }
+    out
+}
+
+/// Compresses `data` into raw RFC 1951 deflate stream.
+pub fn zlib_deflate_raw(data: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate(data)
+}
+
+/// Decompresses a raw RFC 1951 deflate stream.
+pub fn zlib_inflate_raw(data: [u8]) -> Vec<u8> fails { ZlibError } {
+    let res: Option<Vec<u8>> = try std.compress.deflate.inflate_raw(data, 64 * 1024 * 1024)
+    let .Some(out) = res else {
+        fail .DecompressFailed
+    }
+    out
+}
+
+// ============================================================================
+// Filesystem Helpers (`std.sys.Fs`)
+// ============================================================================
+
+/// Creates a unique temporary directory with `prefix` + random hex suffix (matching `fs.mkdtempSync`).
+pub fn fs_mkdtemp(prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let rnd_opt: Option<Vec<u8>> = try std.sys.Random.bytes(6)
+    let suffix = match rnd_opt {
+        .Some(b) => vein_core.hex_encode(b.view_of())
+        .None => "000000"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(prefix)
+    out.push_str(suffix)
+    let dir_path = std.bytes.Bytes.into_str(move out) ?? prefix.clone()
+    std.sys.Fs.create_dir(dir_path)?
+    dir_path
+}
+
+/// Writes bytes directly via `open(O_RDWR|O_CREAT|O_TRUNC)` + `write_all` + `close`,
+/// without `fsync` or atomic temp-file rename — matches `fs.writeFileSync` semantics.
+pub fn fs_write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+    std.sys.Fs.write_all(fd, data)?
+}
+
+/// Appends bytes to a file (creating it if absent) without fsync overhead.
+pub fn fs_append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    defer { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+    std.sys.Fs.write_all(fd, data)?
+}
+
+// ============================================================================
+// Child Process Helper (`std.sys.Process`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SpawnSyncResult {
+    pub status: i32
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+}
+
+/// Executes a child program synchronously with optional custom `env_pairs` (`KEY=VAL`) and `cwd`.
+pub fn child_spawn_sync(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    move env_pairs: Option<Vec<str>>,
+) -> SpawnSyncResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let cb: [u8] = cwd
+    if cb.len() > 0 {
+        cmd.cwd = cwd.clone()
+    }
+    match move env_pairs {
+        .Some(pairs) => { cmd.env = .Some(move pairs) }
+        .None => ()
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1
+    }
+    SpawnSyncResult {
+        status: code
+        stdout: out.stdout
+        stderr: out.stderr
+        timed_out: out.timed_out
+    }
+}
+
+// ============================================================================
+// OS Helpers (`std.sys.Env`)
+// ============================================================================
+
+pub fn os_homedir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        return h
+    }
+    "/tmp"
+}
+
+pub fn os_tmpdir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(t) {
+        return t
+    }
+    "/tmp"
+}
+
+pub fn os_hostname() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOSTNAME") is .Some(h) {
+        return h
+    }
+    "localhost"
+}
+
+// ============================================================================
+// Synchronous HTTP/1.1 Fetch over TCP (`std.sys.Net` + `http_proto.blood`)
+// ============================================================================
+
+/// Performs a complete HTTP/1.1 request over TCP (`http://host:port/path`) and returns the parsed response.
+pub fn http_fetch_tcp(
+    host: str,
+    port: u16,
+    method: str,
+    target: str,
+    headers: Vec<HttpHeader>,
+    move body: Vec<u8>,
+) -> HttpResponse needs { std.sys.Net } fails { std.sys.IoError, HttpParseError } {
+    let addr_str_b = std.bytes.Bytes.new()
+    if host == "localhost" {
+        addr_str_b.push_str("127.0.0.1")
+    } else {
+        addr_str_b.push_str(host)
+    }
+    addr_str_b.push_byte(58) // ':'
+    addr_str_b.push_str(u64_to_dec_pub(port.to_u64()))
+    let addr_str = std.bytes.Bytes.into_str(move addr_str_b) ?? "127.0.0.1:80"
+    let ab: [u8] = addr_str
+    let parsed_addr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes(ab)
+    let .Some(sock_addr) = parsed_addr else {
+        fail .Malformed("invalid socket address")
+    }
+
+    let fd: std.os.Fd = std.sys.Net.connect(sock_addr, .None)?
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let req_headers: Vec<HttpHeader> = Vec.new()
+    let has_host = false
+    let has_conn = false
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if vein_core.ascii_eq_ignore_case(h.name, "host") { has_host = true }
+        if vein_core.ascii_eq_ignore_case(h.name, "connection") { has_conn = true }
+        req_headers.push(HttpHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    if !has_host {
+        let hb = std.bytes.Bytes.new()
+        hb.push_str(host)
+        if port != 80 {
+            hb.push_byte(58)
+            hb.push_str(u64_to_dec_pub(port.to_u64()))
+        }
+        let hval = std.bytes.Bytes.into_str(move hb) ?? host.clone()
+        req_headers.push(HttpHeader { name: "Host", value: move hval })
+    }
+    if !has_conn {
+        req_headers.push(HttpHeader { name: "Connection", value: "close" })
+    }
+
+    let req = HttpRequest {
+        method: method.clone()
+        target: target.clone()
+        version: "HTTP/1.1"
+        headers: move req_headers
+        body: move body
+    }
+    let wire = serialize_http_request(req)
+    std.sys.Net.send(fd, wire.view_of())?
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096)
+    for _iter in 0..1024 {
+        let n = std.sys.Net.recv_upto(fd, mut resp_buf, 65536)?
+        if n == 0 {
+            break
+        }
+    }
+    parse_http_response(resp_buf.view_of())?
+}
+
+priv fn u64_to_dec_pub(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    let cur = v
+    while cur > 0 {
+        digits[n] = (48 + (cur % 10)).to_u8()
+        n += 1
+        cur = cur / 10
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0"
+}
+
+// ============================================================================
+// Linear Socket Table for Live TCP / HTTP Servers (`net.createServer`)
+// ============================================================================
+
+/// Linear socket registry guaranteeing every opened `std.os.Fd` is closed cleanly via `close_all`.
+pub linear struct NodeNetTable {
+    fds: Vec<Option<std.os.Fd>>
+}
+
+pub fn NodeNetTable.new() -> NodeNetTable {
+    NodeNetTable { fds: Vec.new_linear<Option<std.os.Fd>>() }
+}
+
+/// Closes all open file descriptors and consumes the table.
+pub fn NodeNetTable.close_all(move tbl: NodeNetTable) needs { std.sys.Net } {
+    let NodeNetTable { fds } = move tbl
+    for slot in move fds {
+        match move slot {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => ()
+        }
+    }
+}
+
+/// Opens a non-blocking TCP listener on `host:port` and returns its slot handle ID.
+pub fn NodeNetTable.listen(mut tbl: NodeNetTable, host: str, port: u16) -> u32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = if host == "127.0.0.1" || host == "localhost" || host == "" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        let ab = std.bytes.Bytes.new()
+        ab.push_str(host)
+        ab.push_byte(58)
+        ab.push_str(u64_to_dec_pub(port.to_u64()))
+        let s = std.bytes.Bytes.into_str(move ab) ?? "127.0.0.1:0"
+        let sb: [u8] = s
+        let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes(sb)
+        match parsed {
+            .Some(a) => a
+            .None => std.sys.SocketAddr.localhost(port)
+        }
+    }
+    let fd: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })?
+    errdefer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let handle = tbl.fds.len().to_u32()
+    tbl.fds.push_linear(.Some(move fd))
+    handle
+}
+
+/// Non-blocking TCP receive outcome distinguishing data, peer EOF, EAGAIN/WouldBlock, and errors.
+pub enum RecvResult {
+    Data(Vec<u8>)
+    Eof
+    WouldBlock
+    Err(std.sys.IoError)
+}
+
+/// Connects to a TCP endpoint (configured non-blocking after handshake) and returns its slot handle ID.
+pub fn NodeNetTable.connect(mut tbl: NodeNetTable, host: str, port: u16) -> u32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = if host == "127.0.0.1" || host == "localhost" || host == "" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        let ab = std.bytes.Bytes.new()
+        ab.push_str(host)
+        ab.push_byte(58)
+        ab.push_str(u64_to_dec_pub(port.to_u64()))
+        let s = std.bytes.Bytes.into_str(move ab) ?? "127.0.0.1:80"
+        let sb: [u8] = s
+        let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_bytes(sb)
+        match parsed {
+            .Some(a) => a
+            .None => std.sys.SocketAddr.localhost(port)
+        }
+    }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .None)?
+    errdefer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let handle = tbl.fds.len().to_u32()
+    tbl.fds.push_linear(.Some(move fd))
+    handle
+}
+
+pub fn NodeNetTable.local_port(tbl: NodeNetTable, handle: u32) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let idx = handle.to_u64()
+    if idx >= tbl.fds.len() {
+        fail std.sys.io_of(std.os.EBADF, "socket")
+    }
+    match tbl.fds[idx] {
+        .Some(fd) => std.sys.Net.local_port(fd)?
+        .None => fail std.sys.io_of(std.os.EBADF, "socket")
+    }
+}
+
+pub fn NodeNetTable.accept_nonblocking(mut tbl: NodeNetTable, handle: u32) -> Option<u32> needs { std.sys.Net } {
+    let idx = handle.to_u64()
+    if idx >= tbl.fds.len() {
+        return .None
+    }
+    let accepted: Option<std.os.Fd> = match tbl.fds[idx] {
+        .Some(fd) => try std.sys.Net.accept_nonblocking(fd)
+        .None => .None
+    }
+    match move accepted {
+        .Some(client_fd) => {
+            let _ = try { std.sys.Net.set_nonblocking(client_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            let client_id = tbl.fds.len().to_u32()
+            tbl.fds.push_linear(.Some(move client_fd))
+            .Some(client_id)
+        }
+        .None => .None
+    }
+}
+
+pub fn NodeNetTable.send(tbl: NodeNetTable, handle: u32, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let idx = handle.to_u64()
+    if idx >= tbl.fds.len() {
+        fail std.sys.io_of(std.os.EBADF, "socket")
+    }
+    match tbl.fds[idx] {
+        .Some(fd) => std.sys.Net.send(fd, data)?
+        .None => fail std.sys.io_of(std.os.EBADF, "socket")
+    }
+}
+
+pub fn NodeNetTable.recv_nonblocking(tbl: NodeNetTable, handle: u32, max_bytes: u64) -> RecvResult needs { std.sys.Net } {
+    let idx = handle.to_u64()
+    if idx >= tbl.fds.len() {
+        return .Err(std.sys.io_of(std.os.EBADF, "socket"))
+    }
+    let cap = if max_bytes > 8192 { 8192 } else if max_bytes == 0 { 4096 } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    match tbl.fds[idx] {
+        .Some(fd) => {
+            try {
+                let n = std.sys.Net.recv_upto(fd, mut buf, cap)?
+                if n == 0 {
+                    return .Eof
+                }
+                .Data(std.bytes.Bytes.into_vec(move buf))
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    if kind == .WouldBlock {
+                        return .WouldBlock
+                    }
+                    .Err(std.sys.IoError { kind, path })
+                }
+            }
+        }
+        .None => .Eof
+    }
+}
+
+pub fn NodeNetTable.shutdown_write(tbl: NodeNetTable, handle: u32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let idx = handle.to_u64()
+    if idx >= tbl.fds.len() {
+        fail std.sys.io_of(std.os.EBADF, "socket")
+    }
+    match tbl.fds[idx] {
+        .Some(fd) => std.sys.Net.shutdown_write(fd)?
+        .None => fail std.sys.io_of(std.os.EBADF, "socket")
+    }
+}
+
+/// Closes a single socket handle immediately and clears its slot.
+pub fn NodeNetTable.close(mut tbl: NodeNetTable, handle: u32) needs { std.sys.Net } {
+    let idx = handle.to_u64()
+    if idx >= tbl.fds.len() {
+        return
+    }
+    let old: Option<std.os.Fd> = std.mem.replace(mut tbl.fds[idx], .None)
+    match move old {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => ()
+    }
+}

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Flex shrink weighted by flex-basis</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .f { display: flex; width: 300px; height: 60px; }
+        .a { flex: 0 1 200px; }
+        .b { flex: 0 2 200px; }
+        .c { flex: 0 0 60px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="f" data-t="f">
+          <div class="a" data-t="a"></div>
+          <div class="b" data-t="b"></div>
+          <div class="c" data-t="c"></div>
+        </div>
+        
+</body>
+</html>

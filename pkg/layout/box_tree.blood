@@ -1,0 +1,312 @@
+/// Box Tree construction from `vein_dom.DomArena` + `vein_css.StyleTree`:
+/// handles `display: none`, `display: contents`, anonymous block boxes around mixed
+/// block/inline siblings, `::before`/`::after` generated content, and full layout execution.
+namespace vein_layout
+
+/// Maps a CSS `Display` value to a `BoxKind` (returns `.None` for `Display.None` / `Contents`).
+priv fn display_to_box_kind(d: vein_css.Display) -> Option<BoxKind> {
+    match d {
+        .None => .None
+        .Contents => .None
+        .Block | .ListItem | .TableCaption => .Some(.Block)
+        .Inline => .Some(.Inline)
+        .InlineBlock => .Some(.InlineBlock)
+        .Flex | .InlineFlex => .Some(.Flex)
+        .Grid | .InlineGrid => .Some(.Grid)
+        .Table => .Some(.Table)
+        .TableRow => .Some(.TableRow)
+        .TableCell => .Some(.TableCell)
+        .TableRowGroup | .TableHeaderGroup | .TableFooterGroup => .Some(.Block)
+    }
+}
+
+@inline
+priv fn is_inline_level_kind(kind: BoxKind) -> bool {
+    kind is .Inline | .InlineBlock | .TextRun
+}
+
+/// Builds a `LayoutTree` from `(dom, styles, viewport, ahem)` and runs full CSS layout.
+pub fn build_layout_tree(
+    dom: vein_dom.DomArena,
+    styles: vein_css.StyleTree,
+    viewport: vein_core.Size,
+    ahem: bool,
+) -> LayoutTree {
+    let tree = LayoutTree.new(viewport, ahem)
+    tree.boxes[tree.root.raw.to_u64()].node_id = .Some(dom.doc())
+
+    // Populate top-level document children under Viewport.
+    let doc_children = dom.children(dom.doc())
+    for i in 0..doc_children.len() {
+        let cid = doc_children[i]
+        if dom.is_element(cid) {
+            build_dom_node(dom, styles, cid, tree.root, true, mut tree)
+        }
+    }
+
+    // Wrap mixed inline/block children in anonymous block boxes across the entire tree.
+    normalize_anonymous_blocks(mut tree)
+
+    // Execute full CSS layout pass.
+    layout_root(mut tree)
+    tree
+}
+
+/// Runs full CSS layout on an already-constructed `LayoutTree` (useful for synthetic unit tests).
+pub fn layout_existing_tree(mut tree: LayoutTree) {
+    normalize_anonymous_blocks(mut tree)
+    layout_root(mut tree)
+}
+
+priv fn build_dom_node(
+    dom: vein_dom.DomArena,
+    styles: vein_css.StyleTree,
+    nid: vein_dom.NodeId,
+    parent_box: BoxId,
+    is_root_element: bool,
+    mut tree: LayoutTree,
+) {
+    if !dom.is_valid(nid) {
+        return
+    }
+    if dom.is_comment(nid) || dom.is_doctype(nid) {
+        return
+    }
+
+    if dom.is_text(nid) {
+        let .Some(txt_v) = dom.text_data(nid) else { return }
+        let bytes: [u8] = txt_v
+        let text = if bytes.len() == 0 { "" } else { std.text.from_utf8_slice(bytes) ?? "" }
+        if text == "" {
+            return
+        }
+        let css = styles.get(nid)
+        let preserve = css.white_space is .Pre | .PreWrap | .BreakSpaces
+        // Skip whitespace-only text directly inside Flex/Grid/Table/TableRow containers.
+        let pk = tree.boxes[parent_box.raw.to_u64()].kind
+        if !preserve && is_all_ascii_whitespace(text) && (pk is .Viewport | .Flex | .Grid | .Table | .TableRow) {
+            return
+        }
+        let lstyle = LayoutStyle.from_computed(move css)
+        let bid = tree.alloc_box(.Some(nid), .TextRun, move lstyle, text)
+        tree.add_child(parent_box, bid)
+        return
+    }
+
+    if !dom.is_element(nid) {
+        return
+    }
+
+    let css = styles.get(nid)
+    if css.display is .None {
+        return
+    }
+
+    // `display: contents` unwraps the element and attaches its children directly to `parent_box`.
+    if css.display is .Contents {
+        let ch = dom.children(nid)
+        for i in 0..ch.len() {
+            build_dom_node(dom, styles, ch[i], parent_box, false, mut tree)
+        }
+        return
+    }
+
+    let .Some(kind) = display_to_box_kind(css.display) else { return }
+    let lstyle = LayoutStyle.from_computed(move css)
+    let bid = tree.alloc_box(.Some(nid), kind, move lstyle, "")
+
+    // Root `<html>` element always establishes a BFC (per CSS 2.2 §9.4.1).
+    if is_root_element {
+        if tree.boxes[bid.raw.to_u64()].fc is .None {
+            tree.boxes[bid.raw.to_u64()].fc = .Bfc
+        }
+    }
+
+    // Flex & Grid items with non-auto `z-index` create stacking contexts even when `position: static`.
+    let pk = tree.boxes[parent_box.raw.to_u64()].kind
+    if (pk is .Flex | .Grid) && !(tree.boxes[bid.raw.to_u64()].z_index is .Auto) {
+        tree.boxes[bid.raw.to_u64()].is_stacking_context = true
+    }
+
+    tree.add_child(parent_box, bid)
+
+    // Generated `::before` pseudo-element.
+    if styles.before(nid) is .Some(bv) {
+        let bcss = bv.to_owned()
+        if !(bcss.display is .None) {
+            let ctext_opt: Option<str> = if bcss.content is .Some(c) {
+                let bytes: [u8] = c
+                .Some(std.text.from_utf8_slice(bytes) ?? "")
+            } else {
+                .None
+            }
+            if ctext_opt is .Some(ctext) {
+                let bkind = display_to_box_kind(bcss.display) ?? .Inline
+                let blstyle = LayoutStyle.from_computed(bcss.clone())
+                let pbid = tree.alloc_box(.Some(nid), bkind, move blstyle, "")
+                tree.boxes[pbid.raw.to_u64()].pseudo = 1
+                tree.add_child(bid, pbid)
+                if ctext != "" {
+                    let tlstyle = LayoutStyle.from_computed(move bcss)
+                    let tbid = tree.alloc_box(.None, .TextRun, move tlstyle, ctext)
+                    tree.add_child(pbid, tbid)
+                }
+            }
+        }
+    }
+
+    // Regular DOM children.
+    let ch = dom.children(nid)
+    for i in 0..ch.len() {
+        build_dom_node(dom, styles, ch[i], bid, false, mut tree)
+    }
+
+    // Generated `::after` pseudo-element.
+    if styles.after(nid) is .Some(av) {
+        let acss = av.to_owned()
+        if !(acss.display is .None) {
+            let ctext_opt: Option<str> = if acss.content is .Some(c) {
+                let bytes: [u8] = c
+                .Some(std.text.from_utf8_slice(bytes) ?? "")
+            } else {
+                .None
+            }
+            if ctext_opt is .Some(ctext) {
+                let akind = display_to_box_kind(acss.display) ?? .Inline
+                let alstyle = LayoutStyle.from_computed(acss.clone())
+                let pbid = tree.alloc_box(.Some(nid), akind, move alstyle, "")
+                tree.boxes[pbid.raw.to_u64()].pseudo = 2
+                tree.add_child(bid, pbid)
+                if ctext != "" {
+                    let tlstyle = LayoutStyle.from_computed(move acss)
+                    let tbid = tree.alloc_box(.None, .TextRun, move tlstyle, ctext)
+                    tree.add_child(pbid, tbid)
+                }
+            }
+        }
+    }
+}
+
+/// Wraps runs of inline-level siblings in `AnonymousBlock` boxes whenever a block container
+/// contains BOTH block-level and inline-level children (CSS 2.2 §9.2.1.1).
+/// Drops pure collapsible whitespace `TextRun` nodes between block siblings.
+priv fn normalize_anonymous_blocks(mut tree: LayoutTree) {
+    let initial_len = tree.boxes.len()
+    for i in 0..initial_len {
+        let k = tree.boxes[i].kind
+        if !(k is .Block | .InlineBlock | .TableCell | .AnonymousBlock) {
+            continue
+        }
+        let children = tree.boxes[i].children.clone()
+        if children.len() == 0 {
+            continue
+        }
+
+        let has_block = false
+        let has_inline = false
+        let has_real_inline = false
+        let has_ws_text = false
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            let c_idx = cid.raw.to_u64()
+            if tree.boxes[c_idx].is_out_of_flow() || tree.boxes[c_idx].is_float() {
+                continue
+            }
+            if is_inline_level_kind(tree.boxes[c_idx].kind) {
+                has_inline = true
+                let is_ignorable_ws = (tree.boxes[c_idx].kind is .TextRun)
+                    && !(tree.boxes[c_idx].style.css.white_space is .Pre | .PreWrap | .BreakSpaces)
+                    && is_all_ascii_whitespace(tree.boxes[c_idx].text)
+                if is_ignorable_ws {
+                    has_ws_text = true
+                } else {
+                    has_real_inline = true
+                }
+            } else {
+                has_block = true
+            }
+        }
+
+        // If a block container holds only floats/abspos/blocks + pure collapsible whitespace text,
+        // strip the ignorable whitespace runs so it stays a clean BFC without spurious IFC lines.
+        if !has_real_inline && has_ws_text {
+            let filtered: Vec<BoxId> = []
+            for ci in 0..children.len() {
+                let cid = children[ci]
+                let c_idx = cid.raw.to_u64()
+                let is_ignorable_ws = (tree.boxes[c_idx].kind is .TextRun)
+                    && !(tree.boxes[c_idx].style.css.white_space is .Pre | .PreWrap | .BreakSpaces)
+                    && is_all_ascii_whitespace(tree.boxes[c_idx].text)
+                if !is_ignorable_ws {
+                    filtered.push(cid)
+                }
+            }
+            tree.boxes[i].children = move filtered
+            continue
+        }
+
+        if !has_block || !has_inline {
+            continue
+        }
+
+        let parent_id = BoxId { raw: i.to_u32() }
+        let parent_css = tree.boxes[i].style.css.clone()
+        let new_children: Vec<BoxId> = []
+        let pending_inlines: Vec<BoxId> = []
+
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            let c_idx = cid.raw.to_u64()
+            let is_inl = !tree.boxes[c_idx].is_out_of_flow()
+                && !tree.boxes[c_idx].is_float()
+                && is_inline_level_kind(tree.boxes[c_idx].kind)
+            if is_inl {
+                pending_inlines.push(cid)
+            } else {
+                flush_anonymous_inline_run(mut tree, parent_id, parent_css, mut pending_inlines, mut new_children)
+                new_children.push(cid)
+            }
+        }
+        flush_anonymous_inline_run(mut tree, parent_id, parent_css, mut pending_inlines, mut new_children)
+        tree.boxes[i].children = move new_children
+    }
+}
+
+priv fn flush_anonymous_inline_run(
+    mut tree: LayoutTree,
+    parent_id: BoxId,
+    parent_css: vein_css.ComputedStyle,
+    mut run: Vec<BoxId>,
+    mut out_children: Vec<BoxId>,
+) {
+    if run.len() == 0 {
+        return
+    }
+    // Check if the entire run is just collapsible whitespace text.
+    let all_ignorable_ws = for ri in 0..run.len() {
+        let rid = run[ri]
+        let r_idx = rid.raw.to_u64()
+        let is_ws_run = (tree.boxes[r_idx].kind is .TextRun)
+            && !(tree.boxes[r_idx].style.css.white_space is .Pre | .PreWrap | .BreakSpaces)
+            && is_all_ascii_whitespace(tree.boxes[r_idx].text)
+        if !is_ws_run {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_ignorable_ws {
+        run.clear()
+        return
+    }
+
+    let anon_css = vein_css.ComputedStyle.inherit_from(parent_css)
+    anon_css.display = .Block
+    let anon_id = tree.alloc_box(.None, .AnonymousBlock, LayoutStyle.from_computed(move anon_css), "")
+    tree.boxes[anon_id.raw.to_u64()].parent = .Some(parent_id)
+    for ri in 0..run.len() {
+        tree.add_child(anon_id, run[ri])
+    }
+    out_children.push(anon_id)
+    run.clear()
+}

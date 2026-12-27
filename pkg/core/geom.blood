@@ -1,0 +1,237 @@
+/// Core 2D geometry (`Size`, `Edges`, `Rect`) and RGBA `Color` primitives.
+namespace vein_core
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+@inline
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+@inline
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255 }
+}
+
+@inline
+pub fn Color.transparent() -> Color {
+    Color { r: 0, g: 0, b: 0, a: 0 }
+}
+
+@inline
+pub fn Color.black() -> Color {
+    Color { r: 0, g: 0, b: 0, a: 255 }
+}
+
+@inline
+pub fn Color.white() -> Color {
+    Color { r: 255, g: 255, b: 255, a: 255 }
+}
+
+@inline
+pub fn Color.is_transparent(c: Color) -> bool {
+    c.a == 0
+}
+
+@inline
+pub fn Color.is_opaque(c: Color) -> bool {
+    c.a == 255
+}
+
+/// Packs as `0xAABBGGRR` (little-endian RGBA8 pixel word).
+@inline
+pub fn Color.to_u32_abgr(c: Color) -> u32 {
+    (c.a.to_u32() << 24) | (c.b.to_u32() << 16) | (c.g.to_u32() << 8) | c.r.to_u32()
+}
+
+/// Packs as `0xAARRGGBB` (standard framebuffer / ARGB word).
+@inline
+pub fn Color.to_u32_argb(c: Color) -> u32 {
+    (c.a.to_u32() << 24) | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+}
+
+/// Unpacks `0xRRGGBBAA` big-endian RGBA integer.
+@inline
+pub fn Color.from_u32_rgba(v: u32) -> Color {
+    Color {
+        r: ((v >> 24) & 0xff).to_u8()
+        g: ((v >> 16) & 0xff).to_u8()
+        b: ((v >> 8) & 0xff).to_u8()
+        a: (v & 0xff).to_u8()
+    }
+}
+
+/// Porter-Duff straight-alpha `src` over `dst` composite.
+@inline
+pub fn Color.blend_over(src: Color, dst: Color) -> Color {
+    if src.a == 255 {
+        return src
+    }
+    if src.a == 0 {
+        return dst
+    }
+    let sa = src.a.to_u32()
+    let da = dst.a.to_u32()
+    let inv_sa = 255u32 - sa
+    let out_a = sa + (da * inv_sa + 127u32) / 255u32
+    if out_a == 0 {
+        return Color.transparent()
+    }
+    let da_scaled = (da * inv_sa + 127u32) / 255u32
+    let r = (src.r.to_u32() * sa + dst.r.to_u32() * da_scaled + out_a / 2u32) / out_a
+    let g = (src.g.to_u32() * sa + dst.g.to_u32() * da_scaled + out_a / 2u32) / out_a
+    let b = (src.b.to_u32() * sa + dst.b.to_u32() * da_scaled + out_a / 2u32) / out_a
+    Color {
+        r: std.num.min(r, 255u32).to_u8()
+        g: std.num.min(g, 255u32).to_u8()
+        b: std.num.min(b, 255u32).to_u8()
+        a: std.num.min(out_a, 255u32).to_u8()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub w: f32
+    pub h: f32
+}
+
+@inline
+pub fn Size.new(w: f32, h: f32) -> Size {
+    Size { w, h }
+}
+
+@inline
+pub fn Size.zero() -> Size {
+    Size { w: 0.0, h: 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Edges {
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+    pub left: f32
+}
+
+@inline
+pub fn Edges.new(top: f32, right: f32, bottom: f32, left: f32) -> Edges {
+    Edges { top, right, bottom, left }
+}
+
+@inline
+pub fn Edges.all(v: f32) -> Edges {
+    Edges { top: v, right: v, bottom: v, left: v }
+}
+
+@inline
+pub fn Edges.zero() -> Edges {
+    Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+}
+
+@inline
+pub fn Edges.horizontal(e: Edges) -> f32 {
+    e.left + e.right
+}
+
+@inline
+pub fn Edges.vertical(e: Edges) -> f32 {
+    e.top + e.bottom
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@inline
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+@inline
+pub fn Rect.zero() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+@inline
+pub fn Rect.right(r: Rect) -> f32 {
+    r.x + r.w
+}
+
+@inline
+pub fn Rect.bottom(r: Rect) -> f32 {
+    r.y + r.h
+}
+
+@inline
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.w <= 0.0 || r.h <= 0.0
+}
+
+@inline
+pub fn Rect.contains(r: Rect, px: f32, py: f32) -> bool {
+    px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+@inline
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let ar = a.x + a.w
+    let br = b.x + b.w
+    let x1 = if ar < br { ar } else { br }
+    let ab = a.y + a.h
+    let bb = b.y + b.h
+    let y1 = if ab < bb { ab } else { bb }
+    if x1 <= x0 || y1 <= y0 {
+        Rect.zero()
+    } else {
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+}
+
+@inline
+pub fn Rect.union_rect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = if a.x < b.x { a.x } else { b.x }
+    let y0 = if a.y < b.y { a.y } else { b.y }
+    let ar = a.x + a.w
+    let br = b.x + b.w
+    let x1 = if ar > br { ar } else { br }
+    let ab = a.y + a.h
+    let bb = b.y + b.h
+    let y1 = if ab > bb { ab } else { bb }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+@inline
+pub fn Rect.inset(r: Rect, e: Edges) -> Rect {
+    let nw = r.w - e.left - e.right
+    let nh = r.h - e.top - e.bottom
+    Rect {
+        x: r.x + e.left
+        y: r.y + e.top
+        w: if nw > 0.0 { nw } else { 0.0 }
+        h: if nh > 0.0 { nh } else { 0.0 }
+    }
+}
+
+@inline
+pub fn Rect.outset(r: Rect, e: Edges) -> Rect {
+    Rect {
+        x: r.x - e.left
+        y: r.y - e.top
+        w: r.w + e.left + e.right
+        h: r.h + e.top + e.bottom
+    }
+}

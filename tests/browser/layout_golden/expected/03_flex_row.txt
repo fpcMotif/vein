@@ -1,0 +1,8 @@
+Viewport <#document> at [0,0] [0+0+0 800 0+0+0] [0+0+0 600 0+0+0] [BFC]
+  BlockContainer <html> at [0,0] [0+0+0 800 0+0+0] [0+0+0 60 0+0+0] [BFC]
+    BlockContainer <body> at [0,0] [0+0+0 800 0+0+0] [0+0+0 60 0+0+0]
+      FlexContainer <div#f> at [0,0] [0+0+0 300 0+0+0] [0+0+0 60 0+0+0] [FFC]
+        BlockContainer <div.i> at [0,0] [0+0+0 140 0+0+0] [0+0+0 60 0+0+0] [BFC]
+        BlockContainer <div.i> at [160,0] [0+0+0 140 0+0+0] [0+0+0 60 0+0+0] [BFC]
+
+StackingContext Viewport<#document> [0,0 800x600] z:auto

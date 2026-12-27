@@ -1,0 +1,62 @@
+/// HTML5 User-Agent Default Stylesheet (light and dark modes).
+namespace vein_css
+
+/// Returns the HTML5 User-Agent stylesheet CSS source string.
+pub fn ua_stylesheet_css(dark_mode: bool) -> str {
+    let s = ""
+    s.push("head, script, style, meta, link, title, template, base, param, source, track, datalist, area, [hidden] { display: none; }\n")
+    s.push("html, body, div, p, section, article, header, footer, main, nav, aside, hgroup, address, ul, ol, dl, dt, dd, h1, h2, h3, h4, h5, h6, blockquote, pre, form, fieldset, legend, figure, figcaption, details, summary, hr, center { display: block; }\n")
+    s.push("html { background-color: #ffffff; color: #000000; }\n")
+    s.push("body { margin: 8px; }\n")
+    s.push("p { margin-top: 1em; margin-bottom: 1em; }\n")
+    s.push("h1 { font-size: 2em; font-weight: bold; margin-top: 0.67em; margin-bottom: 0.67em; }\n")
+    s.push("h2 { font-size: 1.5em; font-weight: bold; margin-top: 0.83em; margin-bottom: 0.83em; }\n")
+    s.push("h3 { font-size: 1.17em; font-weight: bold; margin-top: 1em; margin-bottom: 1em; }\n")
+    s.push("h4 { font-size: 1em; font-weight: bold; margin-top: 1.33em; margin-bottom: 1.33em; }\n")
+    s.push("h5 { font-size: 0.83em; font-weight: bold; margin-top: 1.67em; margin-bottom: 1.67em; }\n")
+    s.push("h6 { font-size: 0.67em; font-weight: bold; margin-top: 2.33em; margin-bottom: 2.33em; }\n")
+    s.push("blockquote, figure { margin-top: 1em; margin-bottom: 1em; margin-left: 40px; margin-right: 40px; }\n")
+    s.push("ul, ol { margin-top: 1em; margin-bottom: 1em; padding-left: 40px; }\n")
+    s.push("ul { list-style-type: disc; }\n")
+    s.push("ol { list-style-type: decimal; }\n")
+    s.push("li { display: list-item; }\n")
+    s.push("dd { margin-left: 40px; }\n")
+    s.push("table { display: table; box-sizing: border-box; }\n")
+    s.push("thead { display: table-header-group; }\n")
+    s.push("tbody { display: table-row-group; }\n")
+    s.push("tfoot { display: table-footer-group; }\n")
+    s.push("tr { display: table-row; }\n")
+    s.push("td, th { display: table-cell; padding: 1px; vertical-align: middle; }\n")
+    s.push("th { font-weight: bold; text-align: center; }\n")
+    s.push("caption { display: table-caption; text-align: center; }\n")
+    s.push("b, strong { font-weight: bold; }\n")
+    s.push("i, em, cite, dfn, var, address { font-style: italic; }\n")
+    s.push("u, ins { text-decoration: underline; }\n")
+    s.push("s, strike, del { text-decoration: line-through; }\n")
+    s.push("small { font-size: smaller; }\n")
+    s.push("sub { vertical-align: sub; font-size: smaller; }\n")
+    s.push("sup { vertical-align: super; font-size: smaller; }\n")
+    s.push("mark { background-color: yellow; color: black; }\n")
+    s.push("a { color: #0000ee; text-decoration: underline; }\n")
+    s.push("pre { white-space: pre; font-family: monospace; margin-top: 1em; margin-bottom: 1em; }\n")
+    s.push("code, kbd, samp, tt { font-family: monospace; }\n")
+    s.push("hr { border-style: inset; border-width: 1px; margin-top: 0.5em; margin-bottom: 0.5em; }\n")
+    s.push("img { display: inline-block; }\n")
+    s.push("input, button, textarea, select { display: inline-block; box-sizing: border-box; }\n")
+    s.push("button { padding: 2px 6px; border: 1px solid #767676; background-color: #efefef; color: #000000; text-align: center; }\n")
+    s.push("input, textarea, select { padding: 1px 2px; border: 1px solid #767676; background-color: #ffffff; color: #000000; }\n")
+    s.push("center { text-align: center; }\n")
+    if dark_mode {
+        s.push("html, body { background-color: #121212; color: #e8eaed; }\n")
+        s.push("a { color: #8ab4f8; }\n")
+        s.push("button { background-color: #303134; color: #e8eaed; border-color: #5f6368; }\n")
+        s.push("input, textarea, select { background-color: #202124; color: #e8eaed; border-color: #5f6368; }\n")
+        s.push("hr { border-color: #5f6368; }\n")
+    }
+    s
+}
+
+/// Parses and returns the HTML5 User-Agent `Stylesheet`.
+pub fn parse_ua_stylesheet(dark_mode: bool) -> Stylesheet {
+    parse_stylesheet(ua_stylesheet_css(dark_mode))
+}

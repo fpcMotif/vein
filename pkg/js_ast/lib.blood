@@ -1,0 +1,6 @@
+/// Vein JavaScript ES2024+ Lexer, Arena AST, and Recursive-Descent + Pratt Parser.
+namespace vein_js_ast
+
+pub fn version() -> str {
+    "0.1.0"
+}

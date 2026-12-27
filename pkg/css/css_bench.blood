@@ -1,0 +1,138 @@
+/// Performance benchmarks for `vein_css` (CSS Syntax L3 tokenization,
+/// stylesheet parsing, Selectors L4 matching, and full CSS Cascade on a
+/// 1,000-node DOM + 200-rule stylesheet).
+namespace vein_css
+
+/// Builds a realistic 200-rule CSS stylesheet mixing IDs, classes, tags,
+/// combinators, pseudo-classes, shorthands, colors, `calc()`, and `var()`.
+priv fn build_bench_css_200_rules() -> str {
+    let css = ":root { --gap: 12px; --accent: #2563eb; --text: #1f2937; }\n"
+    css.push("body { margin: 0; font-family: sans-serif; color: var(--text); }\n")
+    css.push(".grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--gap); }\n")
+    css.push(".card { display: flex; flex-direction: column; padding: 12px 16px; border: 1px solid #e5e7eb; border-radius: 8px; background: #ffffff; }\n")
+    css.push(".card > .title { font-size: 18px; font-weight: bold; color: var(--accent); margin: 0 0 8px 0; }\n")
+    css.push(".card .meta { font-size: 13px; color: rgb(107 114 128); }\n")
+    css.push(".card:nth-child(odd) { background-color: #f9fafb; }\n")
+    css.push(".card.featured { border-color: var(--accent); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1); }\n")
+    css.push("section#main > div.grid > article.card { width: calc(100% - 16px); }\n")
+    css.push(".badge[data-kind=\"hot\"] { background-color: hsl(0 85% 55%); color: white; padding: 2px 6px; }\n")
+
+    // Add 190 additional class/tag/combinator rules to reach 200 rules total.
+    for i in 0..190u64 {
+        css.push(".item-")
+        std.text.push_u64(mut css, i)
+        css.push(" { padding: 8px 12px; margin-bottom: 4px; color: #374151; opacity: 0.98; }\n")
+    }
+    css
+}
+
+/// Builds a 1,000-node DOM tree (html -> body -> section#main -> div.grid -> ~248 cards × 4 nodes).
+priv fn build_bench_dom_1000_nodes() -> vein_dom.DomArena {
+    let dom = vein_dom.DomArena.new()
+    let doc = dom.doc()
+    let html = dom.create_element("html")
+    let body = dom.create_element("body")
+    let main = dom.create_element("section")
+    dom.set_attr(main, "id", "main")
+    let grid = dom.create_element("div")
+    dom.set_attr(grid, "class", "grid")
+
+    let _ = dom.append_child(doc, html)
+    let _ = dom.append_child(html, body)
+    let _ = dom.append_child(body, main)
+    let _ = dom.append_child(main, grid)
+
+    // 248 cards * 4 nodes (article, h3, span.badge, p.meta) + 5 root nodes = 997 nodes
+    // + 3 extra nodes = 1,000 nodes total.
+    for i in 0..248u64 {
+        let card = dom.create_element("article")
+        let cls = "card item-"
+        std.text.push_u64(mut cls, i % 190)
+        if i % 5 == 0 {
+            cls.push(" featured")
+        }
+        dom.set_attr(card, "class", cls)
+        if i % 10 == 0 {
+            dom.set_attr(card, "style", "margin-top: 6px;")
+        }
+
+        let title = dom.create_element("h3")
+        dom.set_attr(title, "class", "title")
+
+        let badge = dom.create_element("span")
+        dom.set_attr(badge, "class", "badge")
+        if i % 3 == 0 {
+            dom.set_attr(badge, "data-kind", "hot")
+        }
+
+        let meta = dom.create_element("p")
+        dom.set_attr(meta, "class", "meta")
+
+        let _ = dom.append_child(grid, card)
+        let _ = dom.append_child(card, title)
+        let _ = dom.append_child(card, badge)
+        let _ = dom.append_child(card, meta)
+    }
+
+    let footer = dom.create_element("footer")
+    let ftext = dom.create_text("Vein CSS Engine")
+    let p_end = dom.create_element("p")
+    let _ = dom.append_child(body, footer)
+    let _ = dom.append_child(footer, p_end)
+    let _ = dom.append_child(p_end, ftext)
+    dom
+}
+
+/// Benchmarks CSS Syntax L3 tokenization of a 200-rule stylesheet.
+pub fn bench_css_tokenize_200_rules(mut b: std.perf.Bencher) -> u64 {
+    let css = build_bench_css_200_rules()
+    let acc: u64 = 0
+    while b.step() {
+        let toks = tokenize(css)
+        acc = acc.wrapping_add(toks.len())
+    }
+    acc
+}
+
+/// Benchmarks CSS Syntax L3 stylesheet parsing of a 200-rule stylesheet.
+pub fn bench_css_parse_200_rules(mut b: std.perf.Bencher) -> u64 {
+    let css = build_bench_css_200_rules()
+    let acc: u64 = 0
+    while b.step() {
+        let sheet = parse_stylesheet(css)
+        acc = acc.wrapping_add(sheet.rules.len())
+    }
+    acc
+}
+
+/// Benchmarks Selectors L4 `query_selector_all` across a 1,000-node DOM.
+pub fn bench_css_selector_match_1000_nodes(mut b: std.perf.Bencher) -> u64 {
+    let dom = build_bench_dom_1000_nodes()
+    let root = dom.doc()
+    let .Some(sel_list) = parse_selector_list("section#main > div.grid > article.card.featured:nth-child(odd) .badge[data-kind=\"hot\"]") else {
+        return 0
+    }
+    let state = ElementState.empty()
+    let acc: u64 = 0
+    while b.step() {
+        let matched = query_selector_all_parsed(dom, root, sel_list, state)
+        acc = acc.wrapping_add(matched.len())
+    }
+    acc
+}
+
+/// Benchmarks full CSS Cascade (UA + 200 author rules + inline styles + var() + calc())
+/// on a 1,000-node DOM tree.
+pub fn bench_css_cascade_1000_nodes_200_rules(mut b: std.perf.Bencher) -> u64 {
+    let dom = build_bench_dom_1000_nodes()
+    let sheets: Vec<Stylesheet> = Vec.with_capacity(1)
+    sheets.push(parse_stylesheet(build_bench_css_200_rules()))
+    let media = MediaQueryEnv.default()
+    let state = ElementState.empty()
+    let acc: u64 = 0
+    while b.step() {
+        let tree = compute_styles(dom, sheets.view_of(), media, state)
+        acc = acc.wrapping_add(tree.len())
+    }
+    acc
+}

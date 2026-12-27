@@ -1,0 +1,339 @@
+/// Deterministic layout-tree & Chrome-oracle JSON serializers:
+/// - `dump_layout_tree`: Ladybird-style format matching `tests/browser/layout_golden/README.md`
+/// - `dump_rects_json`: `vein dump-rects` JSON matching `tools/chrome_layout_oracle.py`
+namespace vein_layout
+
+/// Formats a pixel coordinate/dimension cleanly: integers without decimals (`800`),
+/// fractional values rounded to at most 3 decimals with trailing zeros stripped (`27.125`),
+/// normalizing `-0` to `0`.
+pub fn fmt_px(v: f32) -> str {
+    let scaled_f = v * 1000.0
+    let rounded: i64 = if scaled_f >= 0.0 {
+        (scaled_f + 0.5).to_i64()
+    } else {
+        (scaled_f - 0.5).to_i64()
+    }
+    if rounded == 0 {
+        return "0"
+    }
+    let neg = rounded < 0
+    let abs_milli: u64 = if neg { (-rounded).to_u64() } else { rounded.to_u64() }
+    let whole = abs_milli / 1000u64
+    let frac = abs_milli % 1000u64
+
+    let out = std.bytes.Bytes.new()
+    if neg {
+        out.push_byte(45u8) // '-'
+    }
+    out.push_u64(whole)
+    if frac > 0 {
+        out.push_byte(46u8) // '.'
+        let d1 = frac / 100u64
+        let d2 = (frac / 10u64) % 10u64
+        let d3 = frac % 10u64
+        out.push_byte((48u64 + d1).to_u8())
+        if d2 > 0 || d3 > 0 {
+            out.push_byte((48u64 + d2).to_u8())
+            if d3 > 0 {
+                out.push_byte((48u64 + d3).to_u8())
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0"
+}
+
+/// Formats a box's tag descriptor (`#document`, `div#a`, `div.i`, `anonymous`, `#text`).
+priv fn format_box_tag(b: LayoutBox, dom: vein_dom.DomArena) -> str {
+    if b.kind is .Viewport {
+        return "#document"
+    }
+    if b.kind is .AnonymousBlock {
+        return "anonymous"
+    }
+    if b.kind is .TextRun {
+        return "#text"
+    }
+    let .Some(nid) = b.node_id else {
+        return "box"
+    }
+    if !dom.is_valid(nid) {
+        return "box"
+    }
+    if dom.is_document(nid) {
+        return "#document"
+    }
+    let out = std.bytes.Bytes.new()
+    if dom.tag_name(nid) is .Some(tag) {
+        out.push_str(tag)
+    } else {
+        out.push_str("node")
+    }
+    if dom.get_id(nid) is .Some(id_s) && id_s != "" {
+        out.push_byte(35u8) // '#'
+        out.push_str(id_s)
+    } else if dom.class_at(nid, 0) is .Some(cls_s) && cls_s != "" {
+        out.push_byte(46u8) // '.'
+        out.push_str(cls_s)
+    }
+    if b.pseudo == 1 {
+        out.push_str("::before")
+    } else if b.pseudo == 2 {
+        out.push_str("::after")
+    }
+    std.bytes.Bytes.into_str(move out) ?? "box"
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth {
+        out.push_str("  ")
+    }
+}
+
+priv fn dump_box_recursive(tree: LayoutTree, dom: vein_dom.DomArena, bid: BoxId, depth: u64, mut out: std.bytes.Bytes) {
+    let b = tree.boxes[bid.raw.to_u64()]
+    // Pure TextRun nodes are represented as `LineBox` / `TextFrag` under their containing block.
+    if b.kind is .TextRun {
+        return
+    }
+    if !out.is_empty() {
+        out.push_byte(10u8)
+    }
+    push_indent(mut out, depth)
+    out.push_str(b.kind.dump_name())
+    out.push_str(" <")
+    out.push_str(format_box_tag(b, dom))
+    out.push_str("> at [")
+    let bb = b.border_box()
+    out.push_str(fmt_px(bb.x))
+    out.push_byte(44u8)
+    out.push_str(fmt_px(bb.y))
+    out.push_str("] [")
+    out.push_str(fmt_px(b.margin.left))
+    out.push_byte(43u8)
+    out.push_str(fmt_px(b.border.left))
+    out.push_byte(43u8)
+    out.push_str(fmt_px(b.padding.left))
+    out.push_byte(32u8)
+    out.push_str(fmt_px(b.content_rect.w))
+    out.push_byte(32u8)
+    out.push_str(fmt_px(b.padding.right))
+    out.push_byte(43u8)
+    out.push_str(fmt_px(b.border.right))
+    out.push_byte(43u8)
+    out.push_str(fmt_px(b.margin.right))
+    out.push_str("] [")
+    out.push_str(fmt_px(b.margin.top))
+    out.push_byte(43u8)
+    out.push_str(fmt_px(b.border.top))
+    out.push_byte(43u8)
+    out.push_str(fmt_px(b.padding.top))
+    out.push_byte(32u8)
+    out.push_str(fmt_px(b.content_rect.h))
+    out.push_byte(32u8)
+    out.push_str(fmt_px(b.padding.bottom))
+    out.push_byte(43u8)
+    out.push_str(fmt_px(b.border.bottom))
+    out.push_byte(43u8)
+    out.push_str(fmt_px(b.margin.bottom))
+    out.push_byte(93u8)
+
+    match b.fc {
+        .Bfc => out.push_str(" [BFC]")
+        .Ffc => out.push_str(" [FFC]")
+        .Gfc => out.push_str(" [GFC]")
+        .Tfc => out.push_str(" [TFC]")
+        .None => {}
+    }
+
+    // Emit laid-out LineBoxes & TextFragments under this container.
+    for li in 0..b.text_lines.len() {
+        let line = b.text_lines[li]
+        out.push_byte(10u8)
+        push_indent(mut out, depth + 1)
+        out.push_str("LineBox [")
+        out.push_str(fmt_px(line.rect.x))
+        out.push_byte(44u8)
+        out.push_str(fmt_px(line.rect.y))
+        out.push_byte(32u8)
+        out.push_str(fmt_px(line.rect.w))
+        out.push_byte(120u8)
+        out.push_str(fmt_px(line.rect.h))
+        out.push_str("] baseline: ")
+        out.push_str(fmt_px(line.baseline))
+
+        for fi in 0..line.fragments.len() {
+            let frag = line.fragments[fi]
+            out.push_byte(10u8)
+            push_indent(mut out, depth + 2)
+            out.push_str("TextFrag \"")
+            out.push_str(frag.text)
+            out.push_str("\" [")
+            out.push_str(fmt_px(frag.rect.x))
+            out.push_byte(44u8)
+            out.push_str(fmt_px(frag.rect.y))
+            out.push_byte(32u8)
+            out.push_str(fmt_px(frag.rect.w))
+            out.push_byte(120u8)
+            out.push_str(fmt_px(frag.rect.h))
+            out.push_byte(93u8)
+        }
+    }
+
+    for ci in 0..b.children.len() {
+        dump_box_recursive(tree, dom, b.children[ci], depth + 1, mut out)
+    }
+}
+
+priv fn dump_stacking_contexts(tree: LayoutTree, dom: vein_dom.DomArena, bid: BoxId, sc_depth: u64, mut out: std.bytes.Bytes) {
+    let b = tree.boxes[bid.raw.to_u64()]
+    let next_depth = sc_depth
+    if b.is_stacking_context {
+        out.push_byte(10u8)
+        push_indent(mut out, sc_depth)
+        out.push_str("StackingContext ")
+        out.push_str(b.kind.dump_name())
+        out.push_byte(60u8)
+        out.push_str(format_box_tag(b, dom))
+        out.push_str("> [")
+        let bb = b.border_box()
+        out.push_str(fmt_px(bb.x))
+        out.push_byte(44u8)
+        out.push_str(fmt_px(bb.y))
+        out.push_byte(32u8)
+        out.push_str(fmt_px(bb.w))
+        out.push_byte(120u8)
+        out.push_str(fmt_px(bb.h))
+        out.push_str("] z:")
+        match b.z_index {
+            .Auto => out.push_str("auto")
+            .Int(z) => out.push_i64(z.to_i64())
+        }
+        next_depth = sc_depth + 1
+    }
+    for ci in 0..b.children.len() {
+        dump_stacking_contexts(tree, dom, b.children[ci], next_depth, mut out)
+    }
+}
+
+/// Dumps `tree` in the exact Ladybird-style golden layout + stacking-context format
+/// specified in `tests/browser/layout_golden/README.md`.
+pub fn dump_layout_tree(tree: LayoutTree, dom: vein_dom.DomArena) -> str {
+    let out = std.bytes.Bytes.new()
+    dump_box_recursive(tree, dom, tree.root, 0, mut out)
+    out.push_byte(10u8) // blank line before stacking contexts
+    dump_stacking_contexts(tree, dom, tree.root, 0, mut out)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// ============================================================================
+// Chrome Layout Oracle JSON Serializer (`vein dump-rects`)
+// ============================================================================
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn collect_tracked_dom_nodes(
+    tree: LayoutTree,
+    dom: vein_dom.DomArena,
+    use_data_t: bool,
+    mut out: Vec<(str, str, vein_core.Rect)>,
+) {
+    let stack: Vec<vein_dom.NodeId> = [dom.doc()]
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? dom.doc()
+        if !dom.is_valid(cur) {
+            continue
+        }
+        if dom.is_element(cur) {
+            let key_opt: Option<str> = if use_data_t {
+                if dom.get_attr(cur, "data-t") is .Some(v) {
+                    let bytes: [u8] = v
+                    .Some(std.text.from_utf8_slice(bytes) ?? "")
+                } else {
+                    .None
+                }
+            } else if dom.get_id(cur) is .Some(v) && v != "" {
+                let bytes: [u8] = v
+                .Some(std.text.from_utf8_slice(bytes) ?? "")
+            } else {
+                .None
+            }
+            if key_opt is .Some(key) {
+                let tag = if dom.tag_name(cur) is .Some(tv) {
+                    let tb: [u8] = tv
+                    std.text.from_utf8_slice(tb) ?? "div"
+                } else {
+                    "div"
+                }
+                let rect = if tree.box_for_node(cur) is .Some(bid) {
+                    tree.box_view(bid).border_box()
+                } else {
+                    vein_core.Rect.zero()
+                }
+                out.push((move key, move tag, rect))
+            }
+        }
+        let ch = dom.last_child(cur)
+        while ch is .Some(cid) {
+            stack.push(cid)
+            ch = dom.prev_sibling(cid)
+        }
+    }
+}
+
+/// Serializes element border-box bounding rects to JSON matching `tools/chrome_layout_oracle.py`:
+/// `{"viewport":{"width":...,"height":...},"elements":[{"id":...,"tag":...,"rect":{"x":...,"y":...,"width":...,"height":...}}]}`.
+/// Tracks elements with `[data-t]` if any exist, otherwise falls back to `[id]`.
+/// Elements with `display: none` emit `{x:0, y:0, width:0, height:0}` matching `getBoundingClientRect()`.
+pub fn dump_rects_json(tree: LayoutTree, dom: vein_dom.DomArena) -> str {
+    let entries: Vec<(str, str, vein_core.Rect)> = []
+    collect_tracked_dom_nodes(tree, dom, true, mut entries)
+    if entries.len() == 0 {
+        collect_tracked_dom_nodes(tree, dom, false, mut entries)
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"viewport\":{\"width\":")
+    out.push_str(fmt_px(tree.viewport.w))
+    out.push_str(",\"height\":")
+    out.push_str(fmt_px(tree.viewport.h))
+    out.push_str("},\"elements\":[")
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        let e = entries[i]
+        out.push_str("{\"id\":\"")
+        push_json_escaped(mut out, e.0)
+        out.push_str("\",\"tag\":\"")
+        push_json_escaped(mut out, e.1)
+        out.push_str("\",\"rect\":{\"x\":")
+        out.push_str(fmt_px(e.2.x))
+        out.push_str(",\"y\":")
+        out.push_str(fmt_px(e.2.y))
+        out.push_str(",\"width\":")
+        out.push_str(fmt_px(e.2.w))
+        out.push_str(",\"height\":")
+        out.push_str(fmt_px(e.2.h))
+        out.push_str("}}")
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}

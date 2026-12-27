@@ -1,0 +1,634 @@
+/// HTTP/1.1 request/response parser & serializer (Content-Length, Transfer-Encoding: chunked,
+/// keep-alive) plus `node:querystring` parser & stringifier.
+namespace vein_node_rt
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub version: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub reason: str
+    pub version: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum HttpParseError {
+    Incomplete
+    Malformed(str)
+}
+
+@derive(Eq, Show)
+pub struct QsEntry {
+    pub key: str
+    pub value: str
+}
+
+priv fn http_slice_str(b: [u8], start: u64, end: u64) -> str from {} {
+    if start >= end || start >= b.len() {
+        return ""
+    }
+    let e = if end > b.len() { b.len() } else { end }
+    std.text.from_utf8_slice(b[start..e]) ?? ""
+}
+
+priv fn trim_ows(b: [u8], start: u64, end: u64) -> str from {} {
+    let s = start
+    let e = end
+    while s < e && (b[s] == 32 || b[s] == 9) { s += 1 }
+    while e > s && (b[e - 1] == 32 || b[e - 1] == 9) { e -= 1 }
+    http_slice_str(b, s, e)
+}
+
+priv fn find_crlf(b: [u8], from: u64) -> Option<u64> {
+    if from + 1 >= b.len() {
+        return .None
+    }
+    let i = from
+    while i + 1 < b.len() {
+        if b[i] == 13 && b[i + 1] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_header_end(b: [u8]) -> Option<u64> {
+    if b.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < b.len() {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_u64_dec(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 48 || c > 57 {
+            return .None
+        }
+        let d = (c - 48).to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_u64_hex(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    let seen = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 59 { // ';' chunk extension
+            break
+        }
+        if c == 32 || c == 9 {
+            continue
+        }
+        let d = vein_core.hex_digit_value(c)
+        if d > 15 {
+            return .None
+        }
+        seen = true
+        if acc > (std.u64.MAX - d.to_u64()) / 16 {
+            return .None
+        }
+        acc = acc * 16 + d.to_u64()
+    }
+    if !seen { return .None }
+    .Some(acc)
+}
+
+priv fn parse_headers_block(raw: [u8], start: u64, end: u64) -> Vec<HttpHeader> fails { HttpParseError } {
+    let headers: Vec<HttpHeader> = Vec.new()
+    let pos = start
+    while pos < end {
+        let line_end = match find_crlf(raw, pos) {
+            .Some(idx) => if idx <= end { idx } else { end }
+            .None => end
+        }
+        if line_end == pos {
+            break
+        }
+        let colon: i64 = -1
+        for i in pos..line_end {
+            if raw[i] == 58 {
+                colon = i.to_i64()
+                break
+            }
+        }
+        if colon <= pos.to_i64() {
+            fail .Malformed("invalid header line")
+        }
+        let raw_name = http_slice_str(raw, pos, colon.to_u64())
+        let name = vein_core.ascii_lower(raw_name)
+        let val = trim_ows(raw, colon.to_u64() + 1, line_end)
+        headers.push(HttpHeader { name: move name, value: move val })
+        pos = line_end + 2
+    }
+    headers
+}
+
+/// Finds the first header value matching `name` (ASCII case-insensitive).
+pub fn http_get_header(headers: Vec<HttpHeader>, name: str) -> Option<str> from {} {
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if vein_core.ascii_eq_ignore_case(h.name, name) {
+            let vb: [u8] = h.value
+            return .Some(http_slice_str(vb, 0, vb.len()))
+        }
+    }
+    .None
+}
+
+priv fn headers_is_chunked(headers: Vec<HttpHeader>) -> bool {
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if vein_core.ascii_eq_ignore_case(h.name, "transfer-encoding") {
+            let low = vein_core.ascii_lower(h.value)
+            let lb: [u8] = low
+            let needle: [u8] = "chunked"
+            if buffer_index_of(lb, needle, 0) >= 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn headers_content_length(headers: Vec<HttpHeader>) -> Option<u64> fails { HttpParseError } {
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if vein_core.ascii_eq_ignore_case(h.name, "content-length") {
+            let .Some(n) = parse_u64_dec(h.value) else {
+                fail .Malformed("invalid content-length")
+            }
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body.
+pub fn decode_chunked_body(raw: [u8]) -> Vec<u8> fails { HttpParseError } {
+    let out: Vec<u8> = Vec.new()
+    let pos: u64 = 0
+    loop () {
+        let .Some(line_end) = find_crlf(raw, pos) else {
+            fail .Incomplete
+        }
+        let size_str = http_slice_str(raw, pos, line_end)
+        let .Some(chunk_len) = parse_u64_hex(size_str) else {
+            fail .Malformed("invalid chunk size")
+        }
+        pos = line_end + 2
+        if chunk_len == 0 {
+            // Expect terminating CRLF (or trailer headers ending in CRLF)
+            if pos + 2 > raw.len() {
+                fail .Incomplete
+            }
+            break
+        }
+        if pos + chunk_len + 2 > raw.len() {
+            fail .Incomplete
+        }
+        for i in pos..pos + chunk_len {
+            out.push(raw[i])
+        }
+        if raw[pos + chunk_len] != 13 || raw[pos + chunk_len + 1] != 10 {
+            fail .Malformed("missing CRLF after chunk data")
+        }
+        pos = pos + chunk_len + 2
+    }
+    out
+}
+
+/// Encodes `data` into HTTP/1.1 chunked transfer format using chunks of size `chunk_size`.
+pub fn encode_chunked_body(data: [u8], chunk_size: u64) -> Vec<u8> {
+    let cs = if chunk_size == 0 { 4096 } else { chunk_size }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 32)
+    let pos: u64 = 0
+    while pos < data.len() {
+        let end = if pos + cs > data.len() { data.len() } else { pos + cs }
+        let len = end - pos
+        out.push_str(u64_to_hex(len))
+        out.push_str("\r\n")
+        out.push_bytes(data[pos..end])
+        out.push_str("\r\n")
+        pos = end
+    }
+    out.push_str("0\r\n\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn u64_to_hex(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits: [u8; 16] = [0; 16]
+    let n: u64 = 0
+    let cur = v
+    while cur > 0 {
+        let rem = (cur & 0xF).to_u8()
+        digits[n] = if rem < 10 { 48 + rem } else { 97 + (rem - 10) }
+        n += 1
+        cur = cur >> 4
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0"
+}
+
+priv fn u64_to_dec(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    let cur = v
+    while cur > 0 {
+        digits[n] = (48 + (cur % 10)).to_u8()
+        n += 1
+        cur = cur / 10
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0"
+}
+
+priv fn parse_body_for_headers(raw_body: [u8], headers: Vec<HttpHeader>, eof_delimited: bool) -> Vec<u8> fails { HttpParseError } {
+    if headers_is_chunked(headers) {
+        return decode_chunked_body(raw_body)?
+    }
+    let cl_opt = headers_content_length(headers)?
+    if cl_opt is .Some(cl) {
+        if raw_body.len() < cl {
+            fail .Incomplete
+        }
+        let body: Vec<u8> = Vec.with_capacity(cl)
+        for i in 0..cl {
+            body.push(raw_body[i])
+        }
+        return body
+    }
+    if eof_delimited {
+        let body: Vec<u8> = Vec.with_capacity(raw_body.len())
+        for i in 0..raw_body.len() {
+            body.push(raw_body[i])
+        }
+        return body
+    }
+    Vec.new()
+}
+
+/// Parses an HTTP/1.1 request message (request line + headers + body).
+pub fn parse_http_request(raw: [u8]) -> HttpRequest fails { HttpParseError } {
+    let .Some(hdr_end) = find_header_end(raw) else {
+        fail .Incomplete
+    }
+    let .Some(line1_end) = find_crlf(raw, 0) else {
+        fail .Malformed("missing request line CRLF")
+    }
+    // Parse `METHOD SP TARGET SP VERSION`
+    let sp1: i64 = -1
+    let sp2: i64 = -1
+    for i in 0..line1_end {
+        if raw[i] == 32 {
+            if sp1 == -1 {
+                sp1 = i.to_i64()
+            } else {
+                sp2 = i.to_i64()
+                break
+            }
+        }
+    }
+    if sp1 <= 0 || sp2 <= sp1 + 1 || sp2.to_u64() + 1 >= line1_end {
+        fail .Malformed("malformed request line")
+    }
+    let method = http_slice_str(raw, 0, sp1.to_u64())
+    let target = http_slice_str(raw, sp1.to_u64() + 1, sp2.to_u64())
+    let version = http_slice_str(raw, sp2.to_u64() + 1, line1_end)
+
+    let headers_start = line1_end + 2
+    let headers = if headers_start < hdr_end {
+        parse_headers_block(raw, headers_start, hdr_end)?
+    } else {
+        Vec.new()
+    }
+    let body_start = hdr_end + 4
+    let body = parse_body_for_headers(raw[body_start..raw.len()], headers, false)?
+
+    HttpRequest {
+        method: move method
+        target: move target
+        version: move version
+        headers: move headers
+        body: move body
+    }
+}
+
+/// Parses an HTTP/1.1 response message (status line + headers + body).
+pub fn parse_http_response(raw: [u8]) -> HttpResponse fails { HttpParseError } {
+    let .Some(hdr_end) = find_header_end(raw) else {
+        fail .Incomplete
+    }
+    let .Some(line1_end) = find_crlf(raw, 0) else {
+        fail .Malformed("missing status line CRLF")
+    }
+    let sp1: i64 = -1
+    let sp2: i64 = -1
+    for i in 0..line1_end {
+        if raw[i] == 32 {
+            if sp1 == -1 {
+                sp1 = i.to_i64()
+            } else {
+                sp2 = i.to_i64()
+                break
+            }
+        }
+    }
+    if sp1 <= 0 {
+        fail .Malformed("malformed status line")
+    }
+    let version = http_slice_str(raw, 0, sp1.to_u64())
+    let code_end = if sp2 > sp1 { sp2.to_u64() } else { line1_end }
+    let code_str = http_slice_str(raw, sp1.to_u64() + 1, code_end)
+    let .Some(code_u64) = parse_u64_dec(code_str) else {
+        fail .Malformed("invalid status code")
+    }
+    if code_u64 < 100 || code_u64 > 999 {
+        fail .Malformed("status code out of range")
+    }
+    let reason = if sp2 > sp1 && sp2.to_u64() + 1 <= line1_end {
+        http_slice_str(raw, sp2.to_u64() + 1, line1_end)
+    } else {
+        ""
+    }
+
+    let headers_start = line1_end + 2
+    let headers = if headers_start < hdr_end {
+        parse_headers_block(raw, headers_start, hdr_end)?
+    } else {
+        Vec.new()
+    }
+    let body_start = hdr_end + 4
+    let body = parse_body_for_headers(raw[body_start..raw.len()], headers, true)?
+
+    HttpResponse {
+        status: code_u64.to_u16()
+        reason: move reason
+        version: move version
+        headers: move headers
+        body: move body
+    }
+}
+
+/// Serializes an `HttpRequest` into HTTP/1.1 wire bytes (auto-adding Content-Length if body non-empty and absent).
+pub fn serialize_http_request(req: HttpRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128 + req.body.len())
+    out.push_str(req.method)
+    out.push_byte(32)
+    out.push_str(req.target)
+    out.push_byte(32)
+    let vb: [u8] = req.version
+    out.push_str(if vb.len() > 0 { req.version } else { "HTTP/1.1" })
+    out.push_str("\r\n")
+
+    let has_cl = false
+    let has_te = false
+    for i in 0..req.headers.len() {
+        let h = req.headers[i]
+        if vein_core.ascii_eq_ignore_case(h.name, "content-length") { has_cl = true }
+        if vein_core.ascii_eq_ignore_case(h.name, "transfer-encoding") { has_te = true }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if req.body.len() > 0 && !has_cl && !has_te {
+        out.push_str("content-length: ")
+        out.push_str(u64_to_dec(req.body.len()))
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(req.body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns standard HTTP reason phrase for common status codes.
+pub fn http_status_reason(code: u16) -> str {
+    match code {
+        200 => "OK"
+        201 => "Created"
+        204 => "No Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        304 => "Not Modified"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        500 => "Internal Server Error"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        _ => "Unknown"
+    }
+}
+
+/// Serializes an `HttpResponse` into HTTP/1.1 wire bytes.
+pub fn serialize_http_response(resp: HttpResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128 + resp.body.len())
+    let vb: [u8] = resp.version
+    out.push_str(if vb.len() > 0 { resp.version } else { "HTTP/1.1" })
+    out.push_byte(32)
+    out.push_str(u64_to_dec(resp.status.to_u64()))
+    out.push_byte(32)
+    let rb: [u8] = resp.reason
+    out.push_str(if rb.len() > 0 { resp.reason } else { http_status_reason(resp.status) })
+    out.push_str("\r\n")
+
+    let has_cl = false
+    let has_te = false
+    for i in 0..resp.headers.len() {
+        let h = resp.headers[i]
+        if vein_core.ascii_eq_ignore_case(h.name, "content-length") { has_cl = true }
+        if vein_core.ascii_eq_ignore_case(h.name, "transfer-encoding") { has_te = true }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if !has_cl && !has_te {
+        out.push_str("content-length: ")
+        out.push_str(u64_to_dec(resp.body.len()))
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(resp.body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Determines HTTP/1.1 persistent connection (keep-alive) semantics.
+pub fn http_should_keep_alive(version: str, headers: Vec<HttpHeader>) -> bool {
+    let conn = http_get_header(headers, "connection")
+    if conn is .Some(v) {
+        let low = vein_core.ascii_lower(v)
+        let lb: [u8] = low
+        let close_n: [u8] = "close"
+        if buffer_index_of(lb, close_n, 0) >= 0 {
+            return false
+        }
+        let ka_n: [u8] = "keep-alive"
+        if buffer_index_of(lb, ka_n, 0) >= 0 {
+            return true
+        }
+    }
+    version == "HTTP/1.1"
+}
+
+// ============================================================================
+// `node:querystring` parse & stringify
+// ============================================================================
+
+priv fn qs_decode_component(s: str) -> str from {} {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 43 { // '+' -> ' '
+            out.push_byte(32)
+            i += 1
+        } else if c == 37 && i + 2 < b.len() {
+            let hi = vein_core.hex_digit_value(b[i + 1])
+            let lo = vein_core.hex_digit_value(b[i + 2])
+            if hi <= 15 && lo <= 15 {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+            } else {
+                out.push_byte(c)
+                i += 1
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn qs_is_unreserved(c: u8) -> bool {
+    (c >= 65 && c <= 90)
+        || (c >= 97 && c <= 122)
+        || (c >= 48 && c <= 57)
+        || c == 45 || c == 95 || c == 46 || c == 33 || c == 126
+        || c == 42 || c == 39 || c == 40 || c == 41
+}
+
+/// Percent-encodes a query component matching `querystring.escape` (`encodeURIComponent`).
+pub fn querystring_escape(s: str) -> str from {} {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for i in 0..b.len() {
+        let c = b[i]
+        if qs_is_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37)
+            let hi = (c >> 4) & 0xF
+            let lo = c & 0xF
+            out.push_byte(if hi < 10 { 48 + hi } else { 65 + (hi - 10) })
+            out.push_byte(if lo < 10 { 48 + lo } else { 65 + (lo - 10) })
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Parses a URL query string (default `sep = "&"`, `eq = "="`) preserving order and duplicate keys.
+pub fn querystring_parse(input: str, sep: str, eq: str) -> Vec<QsEntry> {
+    let entries: Vec<QsEntry> = Vec.new()
+    let b: [u8] = input
+    if b.len() == 0 {
+        return entries
+    }
+    let sep_b: [u8] = if sep == "" { "&" } else { sep }
+    let eq_b: [u8] = if eq == "" { "=" } else { eq }
+
+    let pos: u64 = 0
+    while pos <= b.len() {
+        let next_sep = buffer_index_of(b, sep_b, pos)
+        let end = if next_sep < 0 { b.len() } else { next_sep.to_u64() }
+        if end > pos {
+            let pair = b[pos..end]
+            let eq_idx = buffer_index_of(pair, eq_b, 0)
+            if eq_idx < 0 {
+                let k = qs_decode_component(http_slice_str(pair, 0, pair.len()))
+                entries.push(QsEntry { key: move k, value: "" })
+            } else {
+                let eq_u = eq_idx.to_u64()
+                let k = qs_decode_component(http_slice_str(pair, 0, eq_u))
+                let v = qs_decode_component(http_slice_str(pair, eq_u + eq_b.len(), pair.len()))
+                entries.push(QsEntry { key: move k, value: move v })
+            }
+        }
+        if next_sep < 0 {
+            break
+        }
+        pos = next_sep.to_u64() + sep_b.len()
+    }
+    entries
+}
+
+/// Stringifies query entries with `sep` (default `"&"`) and `eq` (default `"="`).
+pub fn querystring_stringify(entries: Vec<QsEntry>, sep: str, eq: str) -> str from {} {
+    let eff_sep = if sep == "" { "&" } else { sep }
+    let eff_eq = if eq == "" { "=" } else { eq }
+    let out = std.bytes.Bytes.new()
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push_str(eff_sep)
+        }
+        let e = entries[i]
+        out.push_str(querystring_escape(e.key))
+        out.push_str(eff_eq)
+        out.push_str(querystring_escape(e.value))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>classList / DOMTokenList</title>
+
+</head>
+<body>
+<div id="el" class="a b"></div>
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+const el = document.getElementById("el");
+const cl = el.classList;
+assertEq("initial length", cl.length, 2);
+assertEq("contains a", cl.contains("a"), true);
+assertEq("contains z", cl.contains("z"), false);
+cl.add("c", "a");
+assertEq("dedup add", cl.length, 3);
+assertEq("className sync", el.className, "a b c");
+cl.remove("b");
+assertEq("after remove", el.className, "a c");
+assertEq("toggle off", cl.toggle("a"), false);
+assertEq("toggle on", cl.toggle("a"), true);
+assertEq("toggle force true", cl.toggle("a", true), true);
+assertEq("toggle force false", cl.toggle("a", false), false);
+assertEq("replace true", cl.replace("c", "d"), true);
+assertEq("replace missing", cl.replace("missing", "x"), false);
+assertEq("final class", el.getAttribute("class"), "d");
+console.log("DONE");
+
+</script>
+</body>
+</html>

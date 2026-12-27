@@ -1,0 +1,13 @@
+PASS: window === self
+PASS: window === globalThis
+PASS: innerWidth
+PASS: innerHeight
+PASS: navigator.userAgent non-empty
+PASS: location.href non-empty
+PASS: history.state step
+PASS: location.pathname
+PASS: location.search
+PASS: location.hash
+PASS: history.replaceState
+PASS: location.pathname after replace
+DONE

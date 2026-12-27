@@ -1,0 +1,2241 @@
+/// Pure-Blood ES2024 RegExp Compiler, Backtracking Bytecode VM, and Builtin Methods.
+///
+/// Supports flags `g`, `i`, `m`, `s`, `u`, `y`, `d`; literals, `.`, anchors `^`/`$`/`\b`/`\B`,
+/// greedy & lazy quantifiers `*`/`+`/`?`/`{n,m}`, character classes `[a-z]`/`[^...]`/`\d\D\w\W\s\S`,
+/// alternation `|`, capturing/non-capturing/named groups, numeric & named backreferences,
+/// positive/negative lookahead & lookbehind, and `String.prototype` helpers.
+namespace vein_js_vm
+
+// ============================================================================
+// RegExp Flags & Allocation Helpers
+// ============================================================================
+
+pub const RE_FLAG_G: u8 = 1
+pub const RE_FLAG_I: u8 = 2
+pub const RE_FLAG_M: u8 = 4
+pub const RE_FLAG_S: u8 = 8
+pub const RE_FLAG_U: u8 = 16
+pub const RE_FLAG_Y: u8 = 32
+pub const RE_FLAG_D: u8 = 64
+
+priv fn parse_regex_flags(flags_str: str) -> Result<(u8, str), str> {
+    let bytes: [u8] = flags_str
+    let mask: u8 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let bit: u8 = if b == 103 { RE_FLAG_G }
+            else if b == 105 { RE_FLAG_I }
+            else if b == 109 { RE_FLAG_M }
+            else if b == 115 { RE_FLAG_S }
+            else if b == 117 { RE_FLAG_U }
+            else if b == 121 { RE_FLAG_Y }
+            else if b == 100 { RE_FLAG_D }
+            else { return .Err("Invalid regular expression flag") }
+        if (mask & bit) != 0 {
+            return .Err("Duplicate regular expression flag")
+        }
+        mask = mask | bit
+    }
+    // Canonical alphabetical order: d, g, i, m, s, u, y
+    let canon = std.bytes.Bytes.with_capacity(7)
+    if (mask & RE_FLAG_D) != 0 { canon.push_byte(100) }
+    if (mask & RE_FLAG_G) != 0 { canon.push_byte(103) }
+    if (mask & RE_FLAG_I) != 0 { canon.push_byte(105) }
+    if (mask & RE_FLAG_M) != 0 { canon.push_byte(109) }
+    if (mask & RE_FLAG_S) != 0 { canon.push_byte(115) }
+    if (mask & RE_FLAG_U) != 0 { canon.push_byte(117) }
+    if (mask & RE_FLAG_Y) != 0 { canon.push_byte(121) }
+    .Ok((mask, std.bytes.Bytes.into_str(move canon) ?? ""))
+}
+
+priv fn alloc_regexp_obj(mut vm: Vm, pattern: str, flags: str) -> Result<ObjId, JsValue> {
+    let (fmask, canon_flags) = match parse_regex_flags(flags) {
+        .Ok(v) => v
+        .Err(msg) => {
+            let err = vm.alloc_error("SyntaxError", msg)
+            return .Err(JsValue.from_obj(err))
+        }
+    }
+    let pat_str = if pattern.len() == 0 { "(?:)" } else { pattern }
+    // Validate compilation eagerly (throws SyntaxError on invalid pattern)
+    let _compiled = match compile_regex(pat_str, fmask) {
+        .Ok(c) => c
+        .Err(msg) => {
+            let err = vm.alloc_error("SyntaxError", msg)
+            return .Err(JsValue.from_obj(err))
+        }
+    }
+    let pat_sid = vm.alloc_string(pat_str)
+    vm.push_temp_root(JsValue.from_str(pat_sid))
+    let flg_sid = vm.alloc_string(canon_flags)
+    vm.push_temp_root(JsValue.from_str(flg_sid))
+    let data = RegExpData { pattern: pat_sid, flags: flg_sid, last_index: 0 }
+    let ridx = if vm.heap.free_regexps.len() > 0 {
+        let last = vm.heap.free_regexps.len() - 1
+        let i = vm.heap.free_regexps[last]
+        vm.heap.free_regexps.truncate(last)
+        vm.heap.regexps[i.to_u64()] = data
+        i
+    } else {
+        let i = vm.heap.regexps.len().to_u32()
+        vm.heap.regexps.push(data)
+        i
+    }
+    let obj = vm.heap.alloc_obj(.RegExp(ridx), .Some(vm.regexp_proto))
+    let a_last_idx = vm.atoms.intern("lastIndex")
+    vm.define_prop(obj, a_last_idx, JsValue.from_i32(0), ATTR_WRITABLE)
+    vm.pop_temp_root()
+    vm.pop_temp_root()
+    .Ok(obj)
+}
+
+// ============================================================================
+// Character Predicates & Case Folding
+// ============================================================================
+
+priv fn re_is_line_term(c: u32) -> bool {
+    c == 0x0au32 || c == 0x0du32 || c == 0x2028u32 || c == 0x2029u32
+}
+
+priv fn re_is_digit(c: u32) -> bool {
+    c >= 48u32 && c <= 57u32
+}
+
+priv fn re_is_word(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 95u32
+}
+
+priv fn re_is_space(c: u32) -> bool {
+    c == 0x20u32 || c == 0x09u32 || c == 0x0au32 || c == 0x0bu32 || c == 0x0cu32 || c == 0x0du32
+        || c == 0x00a0u32 || c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x200au32)
+        || c == 0x2028u32 || c == 0x2029u32 || c == 0x202fu32 || c == 0x205fu32 || c == 0x3000u32 || c == 0xfeffu32
+}
+
+priv fn re_fold_char(c: u32, ignore_case: bool) -> u32 {
+    if !ignore_case { return c }
+    if c >= 65u32 && c <= 90u32 { return c + 32u32 }
+    if c >= 0xc0u32 && c <= 0xd6u32 { return c + 32u32 }
+    if c >= 0xd8u32 && c <= 0xdeu32 { return c + 32u32 }
+    c
+}
+
+// ============================================================================
+// RegExp AST & Character Class Representation
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ReClassItem {
+    Range(u32, u32)
+    Digit
+    NonDigit
+    Word
+    NonWord
+    Space
+    NonSpace
+    UnicodeProp { prop_id: u16, negated: bool }
+}
+
+priv fn re_parse_unicode_prop_id(raw: str) -> Option<u16> {
+    // Binary properties & general categories & scripts
+    if raw == "ASCII" { return .Some(1u16) }
+    if raw == "ASCII_Hex_Digit" || raw == "AHex" || raw == "Hex_Digit" || raw == "Hex" { return .Some(2u16) }
+    if raw == "White_Space" || raw == "WSpace" || raw == "Z" || raw == "Separator" || raw == "Zs" || raw == "Space_Separator" { return .Some(3u16) }
+    if raw == "L" || raw == "Letter" || raw == "General_Category=Letter" || raw == "General_Category=L" || raw == "gc=L" || raw == "gc=Letter" || raw == "Alphabetic" || raw == "Alpha" { return .Some(4u16) }
+    if raw == "Lu" || raw == "Uppercase_Letter" || raw == "Uppercase" || raw == "Upper" || raw == "gc=Lu" || raw == "General_Category=Uppercase_Letter" { return .Some(5u16) }
+    if raw == "Ll" || raw == "Lowercase_Letter" || raw == "Lowercase" || raw == "Lower" || raw == "gc=Ll" || raw == "General_Category=Lowercase_Letter" { return .Some(6u16) }
+    if raw == "N" || raw == "Number" || raw == "Nd" || raw == "Decimal_Number" || raw == "gc=N" || raw == "gc=Nd" || raw == "General_Category=Number" || raw == "General_Category=Decimal_Number" { return .Some(7u16) }
+    if raw == "P" || raw == "Punctuation" || raw == "gc=P" || raw == "General_Category=Punctuation" { return .Some(8u16) }
+    if raw == "S" || raw == "Symbol" || raw == "gc=S" || raw == "General_Category=Symbol" { return .Some(9u16) }
+    if raw == "Sc" || raw == "Currency_Symbol" || raw == "gc=Sc" { return .Some(10u16) }
+    if raw == "Cc" || raw == "Control" || raw == "C" || raw == "Other" || raw == "gc=Cc" { return .Some(11u16) }
+    if raw == "Any" || raw == "Assigned" { return .Some(12u16) }
+    if raw == "Emoji" || raw == "Emoji_Presentation" || raw == "Extended_Pictographic" { return .Some(13u16) }
+    if raw == "ID_Start" || raw == "IDS" { return .Some(14u16) }
+    if raw == "ID_Continue" || raw == "IDC" { return .Some(15u16) }
+    // Scripts (`Script=...` / `sc=...` / `Script_Extensions=...` / `scx=...`)
+    if raw == "Script=Latin" || raw == "sc=Latin" || raw == "Script=Latn" || raw == "sc=Latn" || raw == "Script_Extensions=Latin" || raw == "scx=Latn" { return .Some(20u16) }
+    if raw == "Script=Greek" || raw == "sc=Greek" || raw == "Script=Grek" || raw == "sc=Grek" || raw == "Script_Extensions=Greek" || raw == "scx=Grek" { return .Some(21u16) }
+    if raw == "Script=Cyrillic" || raw == "sc=Cyrillic" || raw == "Script=Cyrl" || raw == "sc=Cyrl" { return .Some(22u16) }
+    if raw == "Script=Hebrew" || raw == "sc=Hebrew" || raw == "Script=Hebr" || raw == "sc=Hebr" { return .Some(23u16) }
+    if raw == "Script=Arabic" || raw == "sc=Arabic" || raw == "Script=Arab" || raw == "sc=Arab" { return .Some(24u16) }
+    if raw == "Script=Devanagari" || raw == "sc=Devanagari" || raw == "Script=Deva" || raw == "sc=Deva" { return .Some(25u16) }
+    if raw == "Script=Han" || raw == "sc=Han" || raw == "Script=Hani" || raw == "sc=Hani" { return .Some(26u16) }
+    if raw == "Script=Hiragana" || raw == "sc=Hiragana" || raw == "Script=Hira" || raw == "sc=Hira" { return .Some(27u16) }
+    if raw == "Script=Katakana" || raw == "sc=Katakana" || raw == "Script=Kana" || raw == "sc=Kana" { return .Some(28u16) }
+    if raw == "Script=Hangul" || raw == "sc=Hangul" || raw == "Script=Hang" || raw == "sc=Hang" { return .Some(29u16) }
+    if raw == "Script=Common" || raw == "sc=Common" || raw == "Script=Zyyy" || raw == "sc=Zyyy" { return .Some(30u16) }
+    if raw == "Script=Thai" || raw == "sc=Thai" { return .Some(31u16) }
+    .None
+}
+
+priv fn re_match_unicode_prop(prop_id: u16, c: u32) -> bool {
+    match prop_id {
+        1u16 => c <= 0x7fu32 // ASCII
+        2u16 => (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 70u32) || (c >= 97u32 && c <= 102u32)
+        3u16 => re_is_space(c)
+        4u16 => { // Letter / Alphabetic
+            (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+                || (c >= 0xc0u32 && c <= 0xd6u32) || (c >= 0xd8u32 && c <= 0xf6u32) || (c >= 0xf8u32 && c <= 0x024fu32)
+                || (c >= 0x0370u32 && c <= 0x03ffu32) || (c >= 0x0400u32 && c <= 0x04ffu32)
+                || (c >= 0x0590u32 && c <= 0x05ffu32) || (c >= 0x0600u32 && c <= 0x06ffu32)
+                || (c >= 0x0900u32 && c <= 0x097fu32) || (c >= 0x3040u32 && c <= 0x30ffu32)
+                || (c >= 0x4e00u32 && c <= 0x9fffu32) || (c >= 0xac00u32 && c <= 0xd7afu32)
+        }
+        5u16 => (c >= 65u32 && c <= 90u32) || (c >= 0xc0u32 && c <= 0xd6u32) || (c >= 0xd8u32 && c <= 0xdeu32) || (c >= 0x0391u32 && c <= 0x03a9u32) || (c >= 0x0410u32 && c <= 0x042fu32)
+        6u16 => (c >= 97u32 && c <= 122u32) || (c >= 0xdfu32 && c <= 0xf6u32) || (c >= 0xf8u32 && c <= 0xffu32) || (c >= 0x03b1u32 && c <= 0x03c9u32) || (c >= 0x0430u32 && c <= 0x044fu32)
+        7u16 => re_is_digit(c) || (c >= 0x0660u32 && c <= 0x0669u32) || (c >= 0x0966u32 && c <= 0x096fu32) || (c >= 0xff10u32 && c <= 0xff19u32)
+        8u16 => (c >= 0x21u32 && c <= 0x23u32) || (c >= 0x25u32 && c <= 0x2au32) || (c >= 0x2cu32 && c <= 0x2fu32) || c == 0x3au32 || c == 0x3bu32 || c == 0x3fu32 || c == 0x40u32 || (c >= 0x5bu32 && c <= 0x5du32) || c == 0x5fu32 || c == 0x7bu32 || c == 0x7du32 || (c >= 0x2010u32 && c <= 0x2027u32)
+        9u16 => c == 0x24u32 || c == 0x2bu32 || (c >= 0x3cu32 && c <= 0x3eu32) || c == 0x5eu32 || c == 0x60u32 || c == 0x7cu32 || c == 0x7eu32 || (c >= 0x20a0u32 && c <= 0x20cfu32) || (c >= 0x2190u32 && c <= 0x2bffu32) || (c >= 0x1f300u32 && c <= 0x1faffu32)
+        10u16 => c == 0x24u32 || c == 0xa2u32 || c == 0xa3u32 || c == 0xa4u32 || c == 0xa5u32 || (c >= 0x20a0u32 && c <= 0x20cfu32)
+        11u16 => c <= 0x1fu32 || (c >= 0x7fu32 && c <= 0x9fu32)
+        12u16 => c <= 0x10ffffu32
+        13u16 => (c >= 0x1f300u32 && c <= 0x1faffu32) || (c >= 0x2600u32 && c <= 0x27bfu32) || (c >= 0x1f000u32 && c <= 0x1f02fu32) || (c >= 0x231au32 && c <= 0x23fau32)
+        14u16 => re_match_unicode_prop(4u16, c) || c == 95u32 || c == 36u32
+        15u16 => re_match_unicode_prop(4u16, c) || re_is_digit(c) || c == 95u32 || c == 36u32
+        20u16 => (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 0xc0u32 && c <= 0xd6u32) || (c >= 0xd8u32 && c <= 0xf6u32) || (c >= 0xf8u32 && c <= 0x024fu32) || (c >= 0x1e00u32 && c <= 0x1effu32) // Latin
+        21u16 => (c >= 0x0370u32 && c <= 0x03ffu32) || (c >= 0x1f00u32 && c <= 0x1fffu32) // Greek
+        22u16 => (c >= 0x0400u32 && c <= 0x052fu32) // Cyrillic
+        23u16 => (c >= 0x0590u32 && c <= 0x05ffu32) // Hebrew
+        24u16 => (c >= 0x0600u32 && c <= 0x06ffu32) || (c >= 0x0750u32 && c <= 0x077fu32) // Arabic
+        25u16 => (c >= 0x0900u32 && c <= 0x097fu32) // Devanagari
+        26u16 => (c >= 0x4e00u32 && c <= 0x9fffu32) || (c >= 0x3400u32 && c <= 0x4dbfu32) || (c >= 0x20000u32 && c <= 0x2a6dfu32) // Han
+        27u16 => (c >= 0x3040u32 && c <= 0x309fu32) // Hiragana
+        28u16 => (c >= 0x30a0u32 && c <= 0x30ffu32) // Katakana
+        29u16 => (c >= 0xac00u32 && c <= 0xd7afu32) || (c >= 0x1100u32 && c <= 0x11ffu32) // Hangul
+        30u16 => (c <= 0x40u32) || (c >= 0x5bu32 && c <= 0x60u32) || (c >= 0x7bu32 && c <= 0xbfu32) // Common
+        31u16 => (c >= 0x0e00u32 && c <= 0x0e7fu32) // Thai
+        _ => false
+    }
+}
+
+priv struct ReCharClass {
+    pub negated: bool
+    pub items: Vec<ReClassItem>
+}
+
+priv fn ReCharClass.matches(cc: ReCharClass, c: u32, ignore_case: bool) -> bool {
+    let cf = re_fold_char(c, ignore_case)
+    let hit = for i in 0..cc.items.len() {
+        let matched = match cc.items[i] {
+            .Range(lo, hi) => {
+                if !ignore_case {
+                    c >= lo && c <= hi
+                } else {
+                    if c >= lo && c <= hi {
+                        true
+                    } else {
+                        // Check case-folded match for ASCII & Latin-1 ranges
+                        let flo = re_fold_char(lo, true)
+                        let fhi = re_fold_char(hi, true)
+                        if flo <= fhi && cf >= flo && cf <= fhi {
+                            true
+                        } else {
+                            // Exact check for mixed-case ranges like [A-z]
+                            let alt = if c >= 97u32 && c <= 122u32 { c - 32u32 }
+                                else if c >= 65u32 && c <= 90u32 { c + 32u32 }
+                                else { c }
+                            alt >= lo && alt <= hi
+                        }
+                    }
+                }
+            }
+            .Digit => re_is_digit(c)
+            .NonDigit => !re_is_digit(c)
+            .Word => re_is_word(c)
+            .NonWord => !re_is_word(c)
+            .Space => re_is_space(c)
+            .NonSpace => !re_is_space(c)
+            .UnicodeProp { prop_id, negated } => {
+                let m = re_match_unicode_prop(prop_id, c)
+                if negated { !m } else { m }
+            }
+        }
+        if matched { break true }
+    } else { false }
+    if cc.negated { !hit } else { hit }
+}
+
+priv enum ReNode {
+    Empty
+    Char(u32)
+    Dot
+    Class(u32)
+    AnchorStart
+    AnchorEnd
+    WordBound
+    NonWordBound
+    Backref(u32)
+    NamedBackref(str)
+    Seq(Vec<u32>)
+    Alt(Vec<u32>)
+    Capture { group_idx: u32, name: Option<str>, body: u32 }
+    Repeat { body: u32, min: u32, max: Option<u32>, greedy: bool, cap_lo: u32, cap_hi: u32 }
+    Lookaround { body: u32, positive: bool, behind: bool }
+}
+
+// ============================================================================
+// RegExp Pattern Parser
+// ============================================================================
+
+priv struct ReParser {
+    pub units: Vec<u16>
+    pub pos: u64
+    pub flags: u8
+    pub nodes: Vec<ReNode>
+    pub classes: Vec<ReCharClass>
+    pub num_groups: u32
+    pub total_groups: u32
+    pub has_named_groups: bool
+    pub group_names: Vec<(str, u32)>
+}
+
+priv fn ReParser.add_node(mut p: ReParser, move node: ReNode) -> u32 {
+    let idx = p.nodes.len().to_u32()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn ReParser.peek(p: ReParser) -> Option<u16> {
+    if p.pos < p.units.len() { .Some(p.units[p.pos]) } else { .None }
+}
+
+priv fn ReParser.parse_hex_digits(mut p: ReParser, count: u64) -> Option<u32> {
+    if p.pos + count > p.units.len() { return .None }
+    let val: u32 = 0
+    for i in 0..count {
+        let .Some(d) = json_hex_val(p.units[p.pos + i]) else { return .None }
+        val = (val << 4) | d
+    }
+    p.pos += count
+    .Some(val)
+}
+
+priv fn ReParser.parse_ident_angle(mut p: ReParser) -> Result<str, str> {
+    // Expects '<' already consumed, reads until '>'
+    let buf = std.bytes.Bytes.new()
+    while p.pos < p.units.len() {
+        let c = p.units[p.pos]
+        p.pos += 1
+        if c == 62u16 { // '>'
+            let name = std.bytes.Bytes.into_str(move buf) ?? ""
+            if name.len() == 0 {
+                return .Err("Empty capture group name")
+            }
+            return .Ok(move name)
+        }
+        if c < 128u16 {
+            buf.push_byte(c.to_u8())
+        } else {
+            return .Err("Unsupported non-ASCII capture group name")
+        }
+    }
+    .Err("Unterminated capture group name")
+}
+
+priv fn ReParser.parse_unicode_prop_brace(mut p: ReParser, negated: bool) -> Result<ReClassItem, str> {
+    if p.pos >= p.units.len() || p.units[p.pos] != 123u16 {
+        return .Err("Invalid Unicode property escape: expected '{'")
+    }
+    p.pos += 1
+    let buf = std.bytes.Bytes.new()
+    while p.pos < p.units.len() {
+        let ch = p.units[p.pos]
+        p.pos += 1
+        if ch == 125u16 { // '}'
+            let raw = std.bytes.Bytes.into_str(move buf) ?? ""
+            match re_parse_unicode_prop_id(raw) {
+                .Some(prop_id) => return .Ok(.UnicodeProp { prop_id, negated })
+                .None => return .Err("Invalid Unicode property name")
+            }
+        }
+        if ch < 128u16 {
+            buf.push_byte(ch.to_u8())
+        } else {
+            return .Err("Invalid character in Unicode property escape")
+        }
+    }
+    .Err("Unterminated Unicode property escape")
+}
+
+priv fn ReParser.parse_class_atom(mut p: ReParser) -> Result<ReClassItem, str> {
+    if p.pos >= p.units.len() {
+        return .Err("Unterminated character class")
+    }
+    let c = p.units[p.pos]
+    p.pos += 1
+    if c != 92u16 {
+        return .Ok(.Range(c.to_u32(), c.to_u32()))
+    }
+    if p.pos >= p.units.len() {
+        return .Err("Trailing backslash in character class")
+    }
+    let esc = p.units[p.pos]
+    p.pos += 1
+    if esc == 100u16 { return .Ok(.Digit) }
+    if esc == 68u16 { return .Ok(.NonDigit) }
+    if esc == 119u16 { return .Ok(.Word) }
+    if esc == 87u16 { return .Ok(.NonWord) }
+    if esc == 115u16 { return .Ok(.Space) }
+    if esc == 83u16 { return .Ok(.NonSpace) }
+    if (p.flags & RE_FLAG_U) != 0 && (esc == 112u16 || esc == 80u16) {
+        return p.parse_unicode_prop_brace(esc == 80u16)
+    }
+    let code = match p.parse_escape_char(esc, true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(.Range(code, code))
+}
+
+priv fn ReParser.parse_legacy_octal(mut p: ReParser, first_digit: u32) -> u32 {
+    let val = first_digit
+    if p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 55u16 {
+        let d2 = (p.units[p.pos] - 48u16).to_u32()
+        let next = val * 8u32 + d2
+        if next <= 255u32 {
+            val = next
+            p.pos += 1
+            if p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 55u16 {
+                let d3 = (p.units[p.pos] - 48u16).to_u32()
+                let next3 = val * 8u32 + d3
+                if next3 <= 255u32 {
+                    val = next3
+                    p.pos += 1
+                }
+            }
+        }
+    }
+    val
+}
+
+priv fn ReParser.parse_escape_char(mut p: ReParser, esc: u16, in_class: bool) -> Result<u32, str> {
+    let is_u = (p.flags & RE_FLAG_U) != 0
+    if esc == 110u16 { return .Ok(10u32) } // \n
+    if esc == 114u16 { return .Ok(13u32) } // \r
+    if esc == 116u16 { return .Ok(9u32) }  // \t
+    if esc == 102u16 { return .Ok(12u32) } // \f
+    if esc == 118u16 { return .Ok(11u32) } // \v
+    if esc == 98u16 && in_class { return .Ok(8u32) } // [\b]
+    if esc == 48u16 { // \0 or legacy octal \0nn
+        if !is_u && p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 55u16 {
+            return .Ok(p.parse_legacy_octal(0u32))
+        }
+        return .Ok(0u32)
+    }
+    if in_class && !is_u && esc >= 49u16 && esc <= 55u16 {
+        return .Ok(p.parse_legacy_octal((esc - 48u16).to_u32()))
+    }
+    if esc == 120u16 { // \xHH
+        if p.parse_hex_digits(2) is .Some(v) { return .Ok(v) }
+        if is_u { return .Err("Invalid hex escape in Unicode RegExp") }
+        return .Ok(120u32)
+    }
+    if esc == 117u16 { // \uHHHH or \u{...}
+        if p.pos < p.units.len() && p.units[p.pos] == 123u16 {
+            p.pos += 1
+            let acc: u32 = 0
+            let digits: u32 = 0
+            while p.pos < p.units.len() && p.units[p.pos] != 125u16 {
+                let .Some(d) = json_hex_val(p.units[p.pos]) else {
+                    return .Err("Invalid \\u{...} escape")
+                }
+                acc = (acc << 4) | d
+                digits += 1
+                p.pos += 1
+                if acc > 0x10ffffu32 { return .Err("Unicode escape out of range") }
+            }
+            if p.pos >= p.units.len() || digits == 0 {
+                return .Err("Unterminated \\u{...} escape")
+            }
+            p.pos += 1 // consume '}'
+            return .Ok(acc)
+        }
+        if p.parse_hex_digits(4) is .Some(v) { return .Ok(v) }
+        if is_u { return .Err("Invalid Unicode escape in RegExp") }
+        return .Ok(117u32)
+    }
+    if esc == 99u16 { // \cA..\cZ (Annex B: invalid \c matches literal '\' + 'c' in non-u mode!)
+        if p.pos < p.units.len() {
+            let nxt = p.units[p.pos]
+            if (nxt >= 65u16 && nxt <= 90u16) || (nxt >= 97u16 && nxt <= 122u16) {
+                p.pos += 1
+                return .Ok((nxt.to_u32()) % 32u32)
+            }
+            if in_class && !is_u && ((nxt >= 48u16 && nxt <= 57u16) || nxt == 95u16) {
+                p.pos += 1
+                return .Ok((nxt.to_u32()) % 32u32)
+            }
+        }
+        if is_u {
+            return .Err("Invalid control escape in Unicode RegExp")
+        }
+        // Rewind to 'c' so caller emits literal '\' and next atom emits 'c'
+        if p.pos > 0 { p.pos -= 1 }
+        return .Ok(92u32)
+    }
+    .Ok(esc.to_u32())
+}
+
+priv fn ReParser.parse_char_class(mut p: ReParser) -> Result<u32, str> {
+    p.pos += 1 // consume '['
+    let negated = if p.pos < p.units.len() && p.units[p.pos] == 94u16 {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+    let items: Vec<ReClassItem> = []
+    while p.pos < p.units.len() {
+        if p.units[p.pos] == 93u16 {
+            p.pos += 1
+            let cid = p.classes.len().to_u32()
+            p.classes.push(ReCharClass { negated, items: move items })
+            return .Ok(p.add_node(.Class(cid)))
+        }
+        let first = match p.parse_class_atom() {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        // Check for range `a-z`
+        if first is .Range(lo, _) && p.pos + 1 < p.units.len() && p.units[p.pos] == 45u16 && p.units[p.pos + 1] != 93u16 {
+            p.pos += 1 // consume '-'
+            let second = match p.parse_class_atom() {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if second is .Range(_, hi) {
+                if lo > hi {
+                    return .Err("Range out of order in character class")
+                }
+                items.push(.Range(lo, hi))
+            } else {
+                items.push(first)
+                items.push(.Range(45u32, 45u32))
+                items.push(second)
+            }
+        } else {
+            items.push(first)
+        }
+    }
+    .Err("Unterminated character class")
+}
+
+priv fn ReParser.parse_quantifier_brace(mut p: ReParser) -> Option<(u32, Option<u32>)> {
+    let saved = p.pos
+    if p.pos >= p.units.len() || p.units[p.pos] != 123u16 {
+        return .None
+    }
+    p.pos += 1
+    let min_val: u32 = 0
+    let has_min = false
+    while p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 57u16 {
+        has_min = true
+        let d = (p.units[p.pos] - 48u16).to_u32()
+        if min_val < 1_000_000u32 { min_val = min_val * 10u32 + d }
+        p.pos += 1
+    }
+    if !has_min || p.pos >= p.units.len() {
+        p.pos = saved
+        return .None
+    }
+    if p.units[p.pos] == 125u16 { // {n}
+        p.pos += 1
+        return .Some((min_val, .Some(min_val)))
+    }
+    if p.units[p.pos] != 44u16 {
+        p.pos = saved
+        return .None
+    }
+    p.pos += 1 // consume ','
+    if p.pos < p.units.len() && p.units[p.pos] == 125u16 { // {n,}
+        p.pos += 1
+        return .Some((min_val, .None))
+    }
+    let max_val: u32 = 0
+    let has_max = false
+    while p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 57u16 {
+        has_max = true
+        let d = (p.units[p.pos] - 48u16).to_u32()
+        if max_val < 1_000_000u32 { max_val = max_val * 10u32 + d }
+        p.pos += 1
+    }
+    if !has_max || p.pos >= p.units.len() || p.units[p.pos] != 125u16 {
+        p.pos = saved
+        return .None
+    }
+    p.pos += 1
+    .Some((min_val, .Some(max_val)))
+}
+
+priv fn ReParser.parse_atom(mut p: ReParser) -> Result<u32, str> {
+    if p.pos >= p.units.len() {
+        return .Err("Unexpected end of regular expression")
+    }
+    let c = p.units[p.pos]
+    if c == 94u16 { // '^'
+        p.pos += 1
+        return .Ok(p.add_node(.AnchorStart))
+    }
+    if c == 36u16 { // '$'
+        p.pos += 1
+        return .Ok(p.add_node(.AnchorEnd))
+    }
+    if c == 46u16 { // '.'
+        p.pos += 1
+        return .Ok(p.add_node(.Dot))
+    }
+    if c == 91u16 { // '['
+        return p.parse_char_class()
+    }
+    if c == 40u16 { // '('
+        p.pos += 1
+        // Check group modifier `(?...)`
+        if p.pos < p.units.len() && p.units[p.pos] == 63u16 {
+            p.pos += 1
+            if p.pos >= p.units.len() {
+                return .Err("Invalid group in regular expression")
+            }
+            let m = p.units[p.pos]
+            if m == 58u16 { // (?:...)
+                p.pos += 1
+                let body = match p.parse_disjunction() {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if p.pos >= p.units.len() || p.units[p.pos] != 41u16 {
+                    return .Err("Unterminated non-capturing group")
+                }
+                p.pos += 1
+                return .Ok(body)
+            }
+            if m == 61u16 || m == 33u16 { // (?=...) or (?!...)
+                let positive = m == 61u16
+                p.pos += 1
+                let body = match p.parse_disjunction() {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if p.pos >= p.units.len() || p.units[p.pos] != 41u16 {
+                    return .Err("Unterminated lookahead group")
+                }
+                p.pos += 1
+                return .Ok(p.add_node(.Lookaround { body, positive, behind: false }))
+            }
+            if m == 60u16 { // (?<=...), (?<!...), or (?<name>...)
+                p.pos += 1
+                if p.pos < p.units.len() && (p.units[p.pos] == 61u16 || p.units[p.pos] == 33u16) {
+                    let positive = p.units[p.pos] == 61u16
+                    p.pos += 1
+                    let body = match p.parse_disjunction() {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    if p.pos >= p.units.len() || p.units[p.pos] != 41u16 {
+                        return .Err("Unterminated lookbehind group")
+                    }
+                    p.pos += 1
+                    return .Ok(p.add_node(.Lookaround { body, positive, behind: true }))
+                }
+                let gname = match p.parse_ident_angle() {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                // Check duplicate group name
+                for gi in 0..p.group_names.len() {
+                    if p.group_names[gi].0 == gname {
+                        return .Err("Duplicate capture group name")
+                    }
+                }
+                p.num_groups += 1
+                let gidx = p.num_groups
+                p.group_names.push((ext_copy_str(gname), gidx))
+                let body = match p.parse_disjunction() {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if p.pos >= p.units.len() || p.units[p.pos] != 41u16 {
+                    return .Err("Unterminated named capture group")
+                }
+                p.pos += 1
+                return .Ok(p.add_node(.Capture { group_idx: gidx, name: .Some(move gname), body }))
+            }
+            return .Err("Invalid group specifier in regular expression")
+        }
+        // Standard capturing group `(...)`
+        p.num_groups += 1
+        let gidx = p.num_groups
+        let body = match p.parse_disjunction() {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if p.pos >= p.units.len() || p.units[p.pos] != 41u16 {
+            return .Err("Unterminated capturing group")
+        }
+        p.pos += 1
+        return .Ok(p.add_node(.Capture { group_idx: gidx, name: .None, body }))
+    }
+    if c == 92u16 { // '\'
+        p.pos += 1
+        if p.pos >= p.units.len() {
+            return .Err("Trailing backslash in regular expression")
+        }
+        let esc = p.units[p.pos]
+        p.pos += 1
+        if esc == 98u16 { return .Ok(p.add_node(.WordBound)) }
+        if esc == 66u16 { return .Ok(p.add_node(.NonWordBound)) }
+        if esc == 100u16 {
+            let cid = p.classes.len().to_u32()
+            p.classes.push(ReCharClass { negated: false, items: [.Digit] })
+            return .Ok(p.add_node(.Class(cid)))
+        }
+        if esc == 68u16 {
+            let cid = p.classes.len().to_u32()
+            p.classes.push(ReCharClass { negated: false, items: [.NonDigit] })
+            return .Ok(p.add_node(.Class(cid)))
+        }
+        if esc == 119u16 {
+            let cid = p.classes.len().to_u32()
+            p.classes.push(ReCharClass { negated: false, items: [.Word] })
+            return .Ok(p.add_node(.Class(cid)))
+        }
+        if esc == 87u16 {
+            let cid = p.classes.len().to_u32()
+            p.classes.push(ReCharClass { negated: false, items: [.NonWord] })
+            return .Ok(p.add_node(.Class(cid)))
+        }
+        if esc == 115u16 {
+            let cid = p.classes.len().to_u32()
+            p.classes.push(ReCharClass { negated: false, items: [.Space] })
+            return .Ok(p.add_node(.Class(cid)))
+        }
+        if esc == 83u16 {
+            let cid = p.classes.len().to_u32()
+            p.classes.push(ReCharClass { negated: false, items: [.NonSpace] })
+            return .Ok(p.add_node(.Class(cid)))
+        }
+        if (p.flags & RE_FLAG_U) != 0 && (esc == 112u16 || esc == 80u16) {
+            let item = match p.parse_unicode_prop_brace(esc == 80u16) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let cid = p.classes.len().to_u32()
+            p.classes.push(ReCharClass { negated: false, items: [item] })
+            return .Ok(p.add_node(.Class(cid)))
+        }
+        // Named backreference `\k<name>` (in non-unicode mode without named groups, `\k` is identity escape 'k')
+        if esc == 107u16 && ((p.flags & RE_FLAG_U) != 0 || p.has_named_groups) {
+            if p.pos < p.units.len() && p.units[p.pos] == 60u16 {
+                p.pos += 1
+                let gname = match p.parse_ident_angle() {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok(p.add_node(.NamedBackref(move gname)))
+            }
+            return .Err("Invalid named backreference")
+        }
+        // Numeric backreference `\1`..`\99` or Annex B legacy octal escape when n > total_groups
+        if esc >= 49u16 && esc <= 57u16 {
+            let save_pos = p.pos
+            let num: u32 = (esc - 48u16).to_u32()
+            while p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 57u16 {
+                let d = (p.units[p.pos] - 48u16).to_u32()
+                if num < 1000u32 { num = num * 10u32 + d }
+                p.pos += 1
+            }
+            if num <= p.total_groups {
+                return .Ok(p.add_node(.Backref(num)))
+            }
+            if (p.flags & RE_FLAG_U) != 0 {
+                return .Err("Invalid backreference in Unicode RegExp")
+            }
+            // Annex B: non-capturing decimal escape -> legacy octal (1..7) or literal digit ('8'/'9')
+            p.pos = save_pos
+            if esc <= 55u16 {
+                let oct = p.parse_legacy_octal((esc - 48u16).to_u32())
+                return .Ok(p.add_node(.Char(oct)))
+            }
+            return .Ok(p.add_node(.Char(esc.to_u32())))
+        }
+        let ch = match p.parse_escape_char(esc, false) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(p.add_node(.Char(ch)))
+    }
+    if c == 42u16 || c == 43u16 || c == 63u16 {
+        return .Err("Nothing to repeat in regular expression")
+    }
+    p.pos += 1
+    // Decode surrogate pair in unicode mode
+    if (p.flags & RE_FLAG_U) != 0 && c >= 0xd800u16 && c <= 0xdbffu16 && p.pos < p.units.len() {
+        let lo = p.units[p.pos]
+        if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
+            p.pos += 1
+            let cp = 0x10000u32 + ((c.to_u32() - 0xd800u32) << 10) + (lo.to_u32() - 0xdc00u32)
+            return .Ok(p.add_node(.Char(cp)))
+        }
+    }
+    .Ok(p.add_node(.Char(c.to_u32())))
+}
+
+priv fn ReParser.parse_term(mut p: ReParser) -> Result<u32, str> {
+    let cap_before = p.num_groups
+    let atom = match p.parse_atom() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cap_after = p.num_groups
+    if p.pos >= p.units.len() {
+        return .Ok(atom)
+    }
+    let nxt = p.units[p.pos]
+    let quant: Option<(u32, Option<u32>)> = if nxt == 42u16 {
+        p.pos += 1
+        .Some((0u32, .None))
+    } else if nxt == 43u16 {
+        p.pos += 1
+        .Some((1u32, .None))
+    } else if nxt == 63u16 {
+        p.pos += 1
+        .Some((0u32, .Some(1u32)))
+    } else if nxt == 123u16 {
+        p.parse_quantifier_brace()
+    } else {
+        .None
+    }
+    if quant is .Some(q) {
+        if q.1 is .Some(mx) && q.0 > mx {
+            return .Err("Numbers out of order in {} quantifier")
+        }
+        let greedy = if p.pos < p.units.len() && p.units[p.pos] == 63u16 {
+            p.pos += 1
+            false
+        } else {
+            true
+        }
+        return .Ok(p.add_node(.Repeat {
+            body: atom
+            min: q.0
+            max: q.1
+            greedy
+            cap_lo: cap_before + 1
+            cap_hi: cap_after
+        }))
+    }
+    .Ok(atom)
+}
+
+priv fn ReParser.parse_alternative(mut p: ReParser) -> Result<u32, str> {
+    let terms: Vec<u32> = []
+    while p.pos < p.units.len() {
+        let c = p.units[p.pos]
+        if c == 124u16 || c == 41u16 { break }
+        let t = match p.parse_term() {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        terms.push(t)
+    }
+    if terms.len() == 0 { return .Ok(p.add_node(.Empty)) }
+    if terms.len() == 1 { return .Ok(terms[0]) }
+    .Ok(p.add_node(.Seq(move terms)))
+}
+
+priv fn ReParser.parse_disjunction(mut p: ReParser) -> Result<u32, str> {
+    let branches: Vec<u32> = []
+    let first = match p.parse_alternative() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    branches.push(first)
+    while p.pos < p.units.len() && p.units[p.pos] == 124u16 {
+        p.pos += 1
+        let next = match p.parse_alternative() {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        branches.push(next)
+    }
+    if branches.len() == 1 { return .Ok(branches[0]) }
+    .Ok(p.add_node(.Alt(move branches)))
+}
+
+// ============================================================================
+// RegExp Bytecode Compiler & Backtracking VM
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ReInst {
+    Match
+    Char(u32)
+    Dot
+    Class(u32)
+    AnchorStart
+    AnchorEnd
+    WordBound
+    NonWordBound
+    Backref(u32)
+    Jump(u32)
+    Split(u32, u32)
+    SaveStart(u32)
+    SaveEnd(u32)
+    ClearCaps(u32, u32)
+    LoopMark(u32)
+    LoopCheck(u32)
+    Lookaround { sub_id: u32, positive: bool }
+}
+
+priv struct ReProg {
+    pub code: Vec<ReInst>
+    pub backward: bool
+    pub loop_slots: u32
+}
+
+priv struct CompiledRegex {
+    pub flags: u8
+    pub num_groups: u32
+    pub group_names: Vec<(str, u32)>
+    pub classes: Vec<ReCharClass>
+    pub progs: Vec<ReProg>
+}
+
+priv struct ReCompiler {
+    pub nodes: Vec<ReNode>
+    pub group_names: Vec<(str, u32)>
+    pub progs: Vec<ReProg>
+}
+
+priv fn ReCompiler.resolve_group_name(c: ReCompiler, name: str) -> Option<u32> {
+    for i in 0..c.group_names.len() {
+        if c.group_names[i].0 == name {
+            return .Some(c.group_names[i].1)
+        }
+    }
+    .None
+}
+
+priv fn ReCompiler.emit_node(mut c: ReCompiler, prog_idx: u64, node_id: u32, backward: bool) -> Result<(), str> {
+    // Copy simple tags or clone children list before recursing (to avoid holding borrow on c.nodes)
+    let nidx = node_id.to_u64()
+    match c.nodes[nidx] {
+        .Empty => .Ok(())
+        .Char(ch) => {
+            c.progs[prog_idx].code.push(.Char(ch))
+            .Ok(())
+        }
+        .Dot => {
+            c.progs[prog_idx].code.push(.Dot)
+            .Ok(())
+        }
+        .Class(cid) => {
+            c.progs[prog_idx].code.push(.Class(cid))
+            .Ok(())
+        }
+        .AnchorStart => {
+            c.progs[prog_idx].code.push(.AnchorStart)
+            .Ok(())
+        }
+        .AnchorEnd => {
+            c.progs[prog_idx].code.push(.AnchorEnd)
+            .Ok(())
+        }
+        .WordBound => {
+            c.progs[prog_idx].code.push(.WordBound)
+            .Ok(())
+        }
+        .NonWordBound => {
+            c.progs[prog_idx].code.push(.NonWordBound)
+            .Ok(())
+        }
+        .Backref(gidx) => {
+            c.progs[prog_idx].code.push(.Backref(gidx))
+            .Ok(())
+        }
+        .NamedBackref(ref_name) => {
+            let copied = ext_copy_str(ref_name)
+            match c.resolve_group_name(copied) {
+                .Some(gidx) => {
+                    c.progs[prog_idx].code.push(.Backref(gidx))
+                    .Ok(())
+                }
+                .None => .Err("Invalid named backreference")
+            }
+        }
+        .Seq(items) => {
+            let copied: Vec<u32> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { copied.push(items[i]) }
+            if !backward {
+                for i in 0..copied.len() {
+                    match c.emit_node(prog_idx, copied[i], false) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            } else {
+                let i = copied.len()
+                while i > 0 {
+                    i -= 1
+                    match c.emit_node(prog_idx, copied[i], true) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            .Ok(())
+        }
+        .Alt(branches) => {
+            let copied: Vec<u32> = Vec.with_capacity(branches.len())
+            for i in 0..branches.len() { copied.push(branches[i]) }
+            let end_jumps: Vec<u32> = []
+            for bi in 0..copied.len() {
+                let is_last = bi + 1 == copied.len()
+                if !is_last {
+                    let split_pc = c.progs[prog_idx].code.len().to_u32()
+                    c.progs[prog_idx].code.push(.Split(split_pc + 1, 0))
+                    match c.emit_node(prog_idx, copied[bi], backward) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    let jmp_pc = c.progs[prog_idx].code.len().to_u32()
+                    c.progs[prog_idx].code.push(.Jump(0))
+                    end_jumps.push(jmp_pc)
+                    let next_pc = c.progs[prog_idx].code.len().to_u32()
+                    c.progs[prog_idx].code[split_pc.to_u64()] = .Split(split_pc + 1, next_pc)
+                } else {
+                    match c.emit_node(prog_idx, copied[bi], backward) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            let after_pc = c.progs[prog_idx].code.len().to_u32()
+            for ji in 0..end_jumps.len() {
+                c.progs[prog_idx].code[end_jumps[ji].to_u64()] = .Jump(after_pc)
+            }
+            .Ok(())
+        }
+        .Capture { group_idx, body, .. } => {
+            let g = group_idx
+            let b = body
+            if !backward {
+                c.progs[prog_idx].code.push(.SaveStart(g))
+                match c.emit_node(prog_idx, b, false) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                c.progs[prog_idx].code.push(.SaveEnd(g))
+            } else {
+                c.progs[prog_idx].code.push(.SaveEnd(g))
+                match c.emit_node(prog_idx, b, true) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                c.progs[prog_idx].code.push(.SaveStart(g))
+            }
+            .Ok(())
+        }
+        .Repeat { body, min, max, greedy, cap_lo, cap_hi } => {
+            let b = body
+            let mn = min
+            let mx = max
+            let gr = greedy
+            let clo = cap_lo
+            let chi = cap_hi
+            // Emit `min` mandatory copies
+            let capped_min = if mn > 1000u32 { 1000u32 } else { mn }
+            for _i in 0..capped_min {
+                if clo <= chi {
+                    c.progs[prog_idx].code.push(.ClearCaps(clo, chi))
+                }
+                match c.emit_node(prog_idx, b, backward) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+            match mx {
+                .Some(max_val) => {
+                    let extra = if max_val > mn { max_val - mn } else { 0u32 }
+                    let capped_extra = if extra > 1000u32 { 1000u32 } else { extra }
+                    let exit_splits: Vec<u32> = []
+                    for _i in 0..capped_extra {
+                        let split_pc = c.progs[prog_idx].code.len().to_u32()
+                        c.progs[prog_idx].code.push(.Split(0, 0))
+                        exit_splits.push(split_pc)
+                        let body_pc = c.progs[prog_idx].code.len().to_u32()
+                        let slot = c.progs[prog_idx].loop_slots
+                        c.progs[prog_idx].loop_slots += 1
+                        c.progs[prog_idx].code.push(.LoopMark(slot))
+                        if clo <= chi {
+                            c.progs[prog_idx].code.push(.ClearCaps(clo, chi))
+                        }
+                        match c.emit_node(prog_idx, b, backward) {
+                            .Ok(_) => {}
+                            .Err(e) => return .Err(e)
+                        }
+                        c.progs[prog_idx].code.push(.LoopCheck(slot))
+                        let _ = body_pc
+                    }
+                    let after_pc = c.progs[prog_idx].code.len().to_u32()
+                    for si in 0..exit_splits.len() {
+                        let spc = exit_splits[si]
+                        if gr {
+                            c.progs[prog_idx].code[spc.to_u64()] = .Split(spc + 1, after_pc)
+                        } else {
+                            c.progs[prog_idx].code[spc.to_u64()] = .Split(after_pc, spc + 1)
+                        }
+                    }
+                }
+                .None => {
+                    // Unbounded loop `*` after `min` mandatory iterations
+                    let loop_start = c.progs[prog_idx].code.len().to_u32()
+                    c.progs[prog_idx].code.push(.Split(0, 0))
+                    let slot = c.progs[prog_idx].loop_slots
+                    c.progs[prog_idx].loop_slots += 1
+                    c.progs[prog_idx].code.push(.LoopMark(slot))
+                    if clo <= chi {
+                        c.progs[prog_idx].code.push(.ClearCaps(clo, chi))
+                    }
+                    match c.emit_node(prog_idx, b, backward) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    c.progs[prog_idx].code.push(.LoopCheck(slot))
+                    c.progs[prog_idx].code.push(.Jump(loop_start))
+                    let after_pc = c.progs[prog_idx].code.len().to_u32()
+                    if gr {
+                        c.progs[prog_idx].code[loop_start.to_u64()] = .Split(loop_start + 1, after_pc)
+                    } else {
+                        c.progs[prog_idx].code[loop_start.to_u64()] = .Split(after_pc, loop_start + 1)
+                    }
+                }
+            }
+            .Ok(())
+        }
+        .Lookaround { body, positive, behind } => {
+            let b = body
+            let pos_flag = positive
+            let bhd = behind
+            let sub_id = c.progs.len().to_u32()
+            c.progs.push(ReProg { code: [], backward: bhd, loop_slots: 0 })
+            match c.emit_node(sub_id.to_u64(), b, bhd) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+            c.progs[sub_id.to_u64()].code.push(.Match)
+            c.progs[prog_idx].code.push(.Lookaround { sub_id, positive: pos_flag })
+            .Ok(())
+        }
+    }
+}
+
+priv fn re_prescan_groups(units: [u16]) -> (u32, bool) {
+    let total: u32 = 0
+    let has_named = false
+    let in_class = false
+    let i: u64 = 0
+    while i < units.len() {
+        let c = units[i]
+        if c == 92u16 {
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == 93u16 { in_class = false }
+            i += 1
+            continue
+        }
+        if c == 91u16 {
+            in_class = true
+            i += 1
+            continue
+        }
+        if c == 40u16 {
+            if i + 1 < units.len() && units[i + 1] == 63u16 {
+                if i + 2 < units.len() && units[i + 2] == 60u16 {
+                    if i + 3 < units.len() && units[i + 3] != 61u16 && units[i + 3] != 33u16 {
+                        total += 1
+                        has_named = true
+                    }
+                }
+            } else {
+                total += 1
+            }
+        }
+        i += 1
+    }
+    (total, has_named)
+}
+
+priv fn compile_regex(pattern: str, flags: u8) -> Result<CompiledRegex, str> {
+    let js_pat = JsString.from_str(pattern)
+    let units: Vec<u16> = Vec.with_capacity(js_pat.len())
+    for i in 0..js_pat.len() {
+        units.push(js_pat.char_code_at(i) ?? 0u16)
+    }
+    let (total_groups, has_named_groups) = re_prescan_groups(units.view_of())
+    let parser = ReParser {
+        units: move units
+        pos: 0
+        flags
+        nodes: []
+        classes: []
+        num_groups: 0
+        total_groups
+        has_named_groups
+        group_names: []
+    }
+    let root = match parser.parse_disjunction() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if parser.pos < parser.units.len() {
+        return .Err("Unmatched ')' in regular expression")
+    }
+    let num_groups = parser.num_groups
+    let group_names_copy: Vec<(str, u32)> = []
+    for i in 0..parser.group_names.len() {
+        group_names_copy.push((ext_copy_str(parser.group_names[i].0), parser.group_names[i].1))
+    }
+    let compiler = ReCompiler {
+        nodes: move parser.nodes
+        group_names: move parser.group_names
+        progs: [ReProg { code: [], backward: false, loop_slots: 0 }]
+    }
+    compiler.progs[0].code.push(.SaveStart(0))
+    match compiler.emit_node(0, root, false) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    compiler.progs[0].code.push(.SaveEnd(0))
+    compiler.progs[0].code.push(.Match)
+    .Ok(CompiledRegex {
+        flags
+        num_groups
+        group_names: move group_names_copy
+        classes: move parser.classes
+        progs: move compiler.progs
+    })
+}
+
+priv struct ReChoice {
+    pub pc: u32
+    pub pos: u64
+    pub cap_starts: Vec<i64>
+    pub cap_ends: Vec<i64>
+    pub loop_pos: Vec<i64>
+}
+
+priv struct ReMatchResult {
+    pub start: u64
+    pub end: u64
+    pub cap_starts: Vec<i64>
+    pub cap_ends: Vec<i64>
+}
+
+priv fn re_read_unit(units: [u16], pos: u64, unicode: bool) -> (u32, u64) {
+    let c = units[pos].to_u32()
+    if unicode && c >= 0xd800u32 && c <= 0xdbffu32 && pos + 1 < units.len() {
+        let lo = units[pos + 1].to_u32()
+        if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+            let cp = 0x10000u32 + ((c - 0xd800u32) << 10) + (lo - 0xdc00u32)
+            return (cp, 2)
+        }
+    }
+    (c, 1)
+}
+
+priv fn re_read_unit_back(units: [u16], pos: u64, unicode: bool) -> (u32, u64) {
+    let c = units[pos - 1].to_u32()
+    if unicode && c >= 0xdc00u32 && c <= 0xdfffu32 && pos >= 2 {
+        let hi = units[pos - 2].to_u32()
+        if hi >= 0xd800u32 && hi <= 0xdbffu32 {
+            let cp = 0x10000u32 + ((hi - 0xd800u32) << 10) + (c - 0xdc00u32)
+            return (cp, 2)
+        }
+    }
+    (c, 1)
+}
+
+priv fn re_run_prog(
+    rx: CompiledRegex,
+    prog_id: u64,
+    units: [u16],
+    start_pos: u64,
+    init_starts: [i64],
+    init_ends: [i64],
+    depth: u32,
+) -> Option<(u64, Vec<i64>, Vec<i64>)> {
+    if depth > 32 { return .None }
+    let prog_back = rx.progs[prog_id].backward
+    let num_caps = (rx.num_groups + 1).to_u64()
+    let loop_n = rx.progs[prog_id].loop_slots.to_u64()
+    let ignore_case = (rx.flags & RE_FLAG_I) != 0
+    let multiline = (rx.flags & RE_FLAG_M) != 0
+    let dot_all = (rx.flags & RE_FLAG_S) != 0
+    let unicode = (rx.flags & RE_FLAG_U) != 0
+
+    let cap_starts: Vec<i64> = Vec.with_capacity(num_caps)
+    let cap_ends: Vec<i64> = Vec.with_capacity(num_caps)
+    for i in 0..num_caps {
+        cap_starts.push(if i < init_starts.len() { init_starts[i] } else { -1i64 })
+        cap_ends.push(if i < init_ends.len() { init_ends[i] } else { -1i64 })
+    }
+    let loop_pos: Vec<i64> = Vec.with_capacity(loop_n)
+    for _i in 0..loop_n { loop_pos.push(-1i64) }
+
+    let stack: Vec<ReChoice> = []
+    let pc: u32 = 0
+    let pos: u64 = start_pos
+    let steps: u32 = 0
+
+    loop {
+        steps += 1
+        if steps > 1_000_000u32 {
+            return .None
+        }
+        let inst = rx.progs[prog_id].code[pc.to_u64()]
+        let failed = false
+        match inst {
+            .Match => return .Some((pos, move cap_starts, move cap_ends))
+            .Jump(tgt) => {
+                pc = tgt
+                continue
+            }
+            .Split(p1, p2) => {
+                if stack.len() < 4096 {
+                    stack.push(ReChoice {
+                        pc: p2
+                        pos
+                        cap_starts: cap_starts.clone()
+                        cap_ends: cap_ends.clone()
+                        loop_pos: loop_pos.clone()
+                    })
+                }
+                pc = p1
+                continue
+            }
+            .SaveStart(g) => {
+                let gi = g.to_u64()
+                if gi < cap_starts.len() { cap_starts[gi] = pos.to_i64() }
+                pc += 1
+                continue
+            }
+            .SaveEnd(g) => {
+                let gi = g.to_u64()
+                if gi < cap_ends.len() { cap_ends[gi] = pos.to_i64() }
+                pc += 1
+                continue
+            }
+            .ClearCaps(lo, hi) => {
+                let g = lo
+                while g <= hi {
+                    let gi = g.to_u64()
+                    if gi < cap_starts.len() {
+                        cap_starts[gi] = -1i64
+                        cap_ends[gi] = -1i64
+                    }
+                    g += 1
+                }
+                pc += 1
+                continue
+            }
+            .LoopMark(slot) => {
+                loop_pos[slot.to_u64()] = pos.to_i64()
+                pc += 1
+                continue
+            }
+            .LoopCheck(slot) => {
+                if loop_pos[slot.to_u64()] == pos.to_i64() {
+                    failed = true
+                } else {
+                    pc += 1
+                    continue
+                }
+            }
+            .Char(expected) => {
+                if !prog_back {
+                    if pos < units.len() {
+                        let (ch, w) = re_read_unit(units, pos, unicode)
+                        if re_fold_char(ch, ignore_case) == re_fold_char(expected, ignore_case) {
+                            pos += w
+                            pc += 1
+                            continue
+                        }
+                    }
+                } else {
+                    if pos > 0 {
+                        let (ch, w) = re_read_unit_back(units, pos, unicode)
+                        if re_fold_char(ch, ignore_case) == re_fold_char(expected, ignore_case) {
+                            pos -= w
+                            pc += 1
+                            continue
+                        }
+                    }
+                }
+                failed = true
+            }
+            .Dot => {
+                if !prog_back {
+                    if pos < units.len() {
+                        let (ch, w) = re_read_unit(units, pos, unicode)
+                        if dot_all || !re_is_line_term(ch) {
+                            pos += w
+                            pc += 1
+                            continue
+                        }
+                    }
+                } else {
+                    if pos > 0 {
+                        let (ch, w) = re_read_unit_back(units, pos, unicode)
+                        if dot_all || !re_is_line_term(ch) {
+                            pos -= w
+                            pc += 1
+                            continue
+                        }
+                    }
+                }
+                failed = true
+            }
+            .Class(cid) => {
+                if !prog_back {
+                    if pos < units.len() {
+                        let (ch, w) = re_read_unit(units, pos, unicode)
+                        if rx.classes[cid.to_u64()].matches(ch, ignore_case) {
+                            pos += w
+                            pc += 1
+                            continue
+                        }
+                    }
+                } else {
+                    if pos > 0 {
+                        let (ch, w) = re_read_unit_back(units, pos, unicode)
+                        if rx.classes[cid.to_u64()].matches(ch, ignore_case) {
+                            pos -= w
+                            pc += 1
+                            continue
+                        }
+                    }
+                }
+                failed = true
+            }
+            .AnchorStart => {
+                let ok = pos == 0 || (multiline && pos > 0 && re_is_line_term(units[pos - 1].to_u32()))
+                if ok { pc += 1; continue }
+                failed = true
+            }
+            .AnchorEnd => {
+                let ok = pos == units.len() || (multiline && pos < units.len() && re_is_line_term(units[pos].to_u32()))
+                if ok { pc += 1; continue }
+                failed = true
+            }
+            .WordBound => {
+                let prev_w = pos > 0 && re_is_word(units[pos - 1].to_u32())
+                let next_w = pos < units.len() && re_is_word(units[pos].to_u32())
+                if prev_w != next_w { pc += 1; continue }
+                failed = true
+            }
+            .NonWordBound => {
+                let prev_w = pos > 0 && re_is_word(units[pos - 1].to_u32())
+                let next_w = pos < units.len() && re_is_word(units[pos].to_u32())
+                if prev_w == next_w { pc += 1; continue }
+                failed = true
+            }
+            .Backref(gidx) => {
+                let gi = gidx.to_u64()
+                if gi >= cap_starts.len() || cap_starts[gi] < 0 || cap_ends[gi] < 0 {
+                    // Unmatched capture group matches empty string per ECMA-262
+                    pc += 1
+                    continue
+                }
+                let cs = cap_starts[gi].to_u64()
+                let ce = cap_ends[gi].to_u64()
+                let clen = if ce >= cs { ce - cs } else { 0 }
+                if !prog_back {
+                    if pos + clen <= units.len() {
+                        let eq = for k in 0..clen {
+                            let a = re_fold_char(units[cs + k].to_u32(), ignore_case)
+                            let b = re_fold_char(units[pos + k].to_u32(), ignore_case)
+                            if a != b { break false }
+                        } else { true }
+                        if eq {
+                            pos += clen
+                            pc += 1
+                            continue
+                        }
+                    }
+                } else {
+                    if pos >= clen {
+                        let base_p = pos - clen
+                        let eq = for k in 0..clen {
+                            let a = re_fold_char(units[cs + k].to_u32(), ignore_case)
+                            let b = re_fold_char(units[base_p + k].to_u32(), ignore_case)
+                            if a != b { break false }
+                        } else { true }
+                        if eq {
+                            pos -= clen
+                            pc += 1
+                            continue
+                        }
+                    }
+                }
+                failed = true
+            }
+            .Lookaround { sub_id, positive } => {
+                let sub_res = re_run_prog(rx, sub_id.to_u64(), units, pos, cap_starts.view_of(), cap_ends.view_of(), depth + 1)
+                match sub_res {
+                    .Some(res) => {
+                        if positive {
+                            cap_starts = move res.1
+                            cap_ends = move res.2
+                            pc += 1
+                            continue
+                        } else {
+                            failed = true
+                        }
+                    }
+                    .None => {
+                        if !positive {
+                            pc += 1
+                            continue
+                        } else {
+                            failed = true
+                        }
+                    }
+                }
+            }
+        }
+        if failed {
+            let choice = try { stack.pop()? } catch { std.NotFound {} => return .None }
+            pc = choice.pc
+            pos = choice.pos
+            cap_starts = move choice.cap_starts
+            cap_ends = move choice.cap_ends
+            loop_pos = move choice.loop_pos
+        }
+    }
+}
+
+priv fn re_exec_at(rx: CompiledRegex, units: [u16], from_pos: u64) -> Option<ReMatchResult> {
+    let sticky = (rx.flags & RE_FLAG_Y) != 0
+    let unicode = (rx.flags & RE_FLAG_U) != 0
+    let start = from_pos
+    while start <= units.len() {
+        let res = re_run_prog(rx, 0, units, start, [], [], 0)
+        if res is .Some(m) {
+            return .Some(ReMatchResult {
+                start
+                end: m.0
+                cap_starts: move m.1
+                cap_ends: move m.2
+            })
+        }
+        if sticky {
+            return .None
+        }
+        if start == units.len() {
+            break
+        }
+        if unicode && units[start] >= 0xd800u16 && units[start] <= 0xdbffu16 && start + 1 < units.len() {
+            let lo = units[start + 1]
+            if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
+                start += 2
+                continue
+            }
+        }
+        start += 1
+    }
+    .None
+}
+
+// ============================================================================
+// RegExp Builtins & String.prototype Helpers
+// ============================================================================
+
+priv fn init_regexp_builtin(mut vm: Vm) {
+    let rx_proto = vm.regexp_proto
+    ext_define_method_len(mut vm, rx_proto, "exec", FN_REGEXP_EXEC, 1)
+    ext_define_method_len(mut vm, rx_proto, "test", FN_REGEXP_TEST, 1)
+    ext_define_method_len(mut vm, rx_proto, "toString", FN_REGEXP_TO_STRING, 0)
+    ext_define_getter(mut vm, rx_proto, "source", FN_REGEXP_GET_SOURCE)
+    ext_define_getter(mut vm, rx_proto, "flags", FN_REGEXP_GET_FLAGS)
+    ext_define_getter(mut vm, rx_proto, "global", FN_REGEXP_GET_GLOBAL)
+    ext_define_getter(mut vm, rx_proto, "ignoreCase", FN_REGEXP_GET_IGNORE_CASE)
+    ext_define_getter(mut vm, rx_proto, "multiline", FN_REGEXP_GET_MULTILINE)
+    ext_define_getter(mut vm, rx_proto, "dotAll", FN_REGEXP_GET_DOT_ALL)
+    ext_define_getter(mut vm, rx_proto, "unicode", FN_REGEXP_GET_UNICODE)
+    ext_define_getter(mut vm, rx_proto, "sticky", FN_REGEXP_GET_STICKY)
+    ext_define_getter(mut vm, rx_proto, "hasIndices", FN_REGEXP_GET_HAS_INDICES)
+    // Well-known symbol hooks
+    let sym_match = ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "match")))
+    let sym_replace = ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "replace")))
+    let sym_split = ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "split")))
+    let sym_search = ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "search")))
+    ext_define_method_len(mut vm, rx_proto, sym_match, FN_REGEXP_SYM_MATCH, 1)
+    ext_define_method_len(mut vm, rx_proto, sym_replace, FN_REGEXP_SYM_REPLACE, 2)
+    ext_define_method_len(mut vm, rx_proto, sym_split, FN_REGEXP_SYM_SPLIT, 2)
+    ext_define_method_len(mut vm, rx_proto, sym_search, FN_REGEXP_SYM_SEARCH, 1)
+
+    let rx_ctor = vm.alloc_native_fn(FN_REGEXP_CTOR)
+    ext_set_ctor_meta(mut vm, rx_ctor, "RegExp", 2)
+    vm.define_prop(rx_ctor, vein_core.ATOM_PROTOTYPE, JsValue.from_obj(rx_proto), ATTR_READONLY)
+    vm.define_prop(rx_proto, vein_core.ATOM_CONSTRUCTOR, JsValue.from_obj(rx_ctor), ATTR_METHOD)
+    ext_define_species_getter(mut vm, rx_ctor)
+    ext_set_intrinsic(mut vm, "RegExp.prototype", JsValue.from_obj(rx_proto))
+    ext_set_global_builtin(mut vm, "RegExp", JsValue.from_obj(rx_ctor))
+}
+
+priv fn dispatch_regexp_builtin(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match fn_id {
+        FN_REGEXP_CTOR => regexp_ctor(mut vm, args)
+        FN_REGEXP_EXEC => regexp_exec_builtin(mut vm, this_val, args)
+        FN_REGEXP_TEST => regexp_test_builtin(mut vm, this_val, args)
+        FN_REGEXP_TO_STRING => regexp_to_string(mut vm, this_val)
+        FN_REGEXP_GET_SOURCE => regexp_get_str_prop(mut vm, this_val, true)
+        FN_REGEXP_GET_FLAGS => regexp_get_str_prop(mut vm, this_val, false)
+        FN_REGEXP_GET_GLOBAL => regexp_get_flag_prop(mut vm, this_val, RE_FLAG_G)
+        FN_REGEXP_GET_IGNORE_CASE => regexp_get_flag_prop(mut vm, this_val, RE_FLAG_I)
+        FN_REGEXP_GET_MULTILINE => regexp_get_flag_prop(mut vm, this_val, RE_FLAG_M)
+        FN_REGEXP_GET_DOT_ALL => regexp_get_flag_prop(mut vm, this_val, RE_FLAG_S)
+        FN_REGEXP_GET_UNICODE => regexp_get_flag_prop(mut vm, this_val, RE_FLAG_U)
+        FN_REGEXP_GET_STICKY => regexp_get_flag_prop(mut vm, this_val, RE_FLAG_Y)
+        FN_REGEXP_GET_HAS_INDICES => regexp_get_flag_prop(mut vm, this_val, RE_FLAG_D)
+        FN_REGEXP_SYM_MATCH => {
+            let s = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+            regex_match(mut vm, s, this_val)
+        }
+        FN_REGEXP_SYM_REPLACE => {
+            let s = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+            let repl = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+            regex_replace(mut vm, s, this_val, repl)
+        }
+        FN_REGEXP_SYM_SPLIT => {
+            let s = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+            let lim = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+            regex_split(mut vm, s, this_val, lim)
+        }
+        FN_REGEXP_SYM_SEARCH => {
+            let s = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+            regex_search(mut vm, s, this_val)
+        }
+        _ => ext_type_err(mut vm, "Unknown RegExp builtin")
+    }
+}
+
+priv fn regexp_ctor(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let pat_arg = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let flg_arg = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let pattern: str = ""
+    let flags: str = ""
+    if pat_arg.is_obj() {
+        let oid = pat_arg.as_obj()
+        if vm.heap.objects[oid.raw.to_u64()].obj.kind is .RegExp(ri) {
+            let rd = vm.heap.regexps[ri.to_u64()]
+            pattern = vm.heap.strings[rd.pattern.raw.to_u64()].s.to_utf8()
+            flags = if flg_arg.is_undefined() {
+                vm.heap.strings[rd.flags.raw.to_u64()].s.to_utf8()
+            } else {
+                vm.to_utf8(flg_arg)
+            }
+            let obj = match alloc_regexp_obj(mut vm, pattern, flags) {
+                .Ok(o) => o
+                .Err(e) => return .Err(e)
+            }
+            return .Ok(JsValue.from_obj(obj))
+        }
+    }
+    if !pat_arg.is_undefined() {
+        pattern = vm.to_utf8(pat_arg)
+    }
+    if !flg_arg.is_undefined() {
+        flags = vm.to_utf8(flg_arg)
+    }
+    let obj = match alloc_regexp_obj(mut vm, pattern, flags) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    .Ok(JsValue.from_obj(obj))
+}
+
+priv fn regexp_get_data(mut vm: Vm, this_val: JsValue) -> Result<(ObjId, u32), JsValue> {
+    if !this_val.is_obj() {
+        let err = vm.alloc_error("TypeError", "RegExp method called on non-RegExp")
+        return .Err(JsValue.from_obj(err))
+    }
+    let oid = this_val.as_obj()
+    if vm.heap.objects[oid.raw.to_u64()].obj.kind is .RegExp(ri) {
+        return .Ok((oid, ri))
+    }
+    let err = vm.alloc_error("TypeError", "RegExp method called on non-RegExp")
+    .Err(JsValue.from_obj(err))
+}
+
+priv fn regexp_read_last_index(mut vm: Vm, oid: ObjId, ri: u32) -> u64 {
+    let a = vm.atoms.intern("lastIndex")
+    let v = vm.get_prop_readonly(oid, a)
+    if v.is_number() {
+        let n = v.as_number()
+        if n.is_nan() || n <= 0.0 { return 0 }
+        return n.trunc().to_u64()
+    }
+    vm.heap.regexps[ri.to_u64()].last_index.to_u64()
+}
+
+priv fn regexp_write_last_index(mut vm: Vm, oid: ObjId, ri: u32, val: u64) {
+    vm.heap.regexps[ri.to_u64()].last_index = val.to_u32()
+    let a = vm.atoms.intern("lastIndex")
+    let _ = vm.set_prop(oid, a, JsValue.from_number(val.to_f64()))
+}
+
+priv fn regexp_compile_from_obj(mut vm: Vm, ri: u32) -> Result<CompiledRegex, JsValue> {
+    let rd = vm.heap.regexps[ri.to_u64()]
+    let pat = vm.heap.strings[rd.pattern.raw.to_u64()].s.to_utf8()
+    let flg = vm.heap.strings[rd.flags.raw.to_u64()].s.to_utf8()
+    let (fmask, _) = match parse_regex_flags(flg) {
+        .Ok(v) => v
+        .Err(m) => {
+            let err = vm.alloc_error("SyntaxError", m)
+            return .Err(JsValue.from_obj(err))
+        }
+    }
+    match compile_regex(pat, fmask) {
+        .Ok(c) => .Ok(move c)
+        .Err(m) => {
+            let err = vm.alloc_error("SyntaxError", m)
+            .Err(JsValue.from_obj(err))
+        }
+    }
+}
+
+priv fn regexp_build_match_array(
+    mut vm: Vm,
+    rx: CompiledRegex,
+    input_sid: StrId,
+    units: [u16],
+    m: ReMatchResult,
+) -> ObjId {
+    let count = (rx.num_groups + 1).to_u64()
+    let arr = vm.alloc_array([])
+    vm.push_temp_root(JsValue.from_obj(arr))
+    if vm.heap.objects[arr.raw.to_u64()].obj.kind is .Array(ai) {
+        for g in 0..count {
+            let cs = m.cap_starts[g]
+            let ce = m.cap_ends[g]
+            let ev = if cs >= 0 && ce >= cs && ce.to_u64() <= units.len() {
+                let sub = JsString.from_utf16(units[cs.to_u64()..ce.to_u64()])
+                JsValue.from_str(vm.alloc_js_string(move sub))
+            } else {
+                JS_UNDEFINED
+            }
+            vm.heap.arrays[ai.to_u64()].elems.push(ev)
+            vm.heap.arrays[ai.to_u64()].length += 1
+        }
+    }
+    let a_index = vm.atoms.intern("index")
+    let a_input = vm.atoms.intern("input")
+    let a_groups = vm.atoms.intern("groups")
+    vm.define_prop(arr, a_index, JsValue.from_number(m.start.to_f64()), ATTR_DEFAULT)
+    vm.define_prop(arr, a_input, JsValue.from_str(input_sid), ATTR_DEFAULT)
+    if rx.group_names.len() > 0 {
+        let groups_obj = vm.alloc_object_with_proto(.None)
+        vm.define_prop(arr, a_groups, JsValue.from_obj(groups_obj), ATTR_DEFAULT)
+        for i in 0..rx.group_names.len() {
+            let gname = ext_copy_str(rx.group_names[i].0)
+            let gi = rx.group_names[i].1.to_u64()
+            let cs = m.cap_starts[gi]
+            let ce = m.cap_ends[gi]
+            let gval = if cs >= 0 && ce >= cs && ce.to_u64() <= units.len() {
+                let sub = JsString.from_utf16(units[cs.to_u64()..ce.to_u64()])
+                JsValue.from_str(vm.alloc_js_string(move sub))
+            } else {
+                JS_UNDEFINED
+            }
+            let ga = vm.atoms.intern(gname)
+            vm.define_prop(groups_obj, ga, gval, ATTR_DEFAULT)
+        }
+    } else {
+        vm.define_prop(arr, a_groups, JS_UNDEFINED, ATTR_DEFAULT)
+    }
+    if (rx.flags & RE_FLAG_D) != 0 {
+        let ind_arr = vm.alloc_array([])
+        let a_indices = vm.atoms.intern("indices")
+        vm.define_prop(arr, a_indices, JsValue.from_obj(ind_arr), ATTR_DEFAULT)
+        if vm.heap.objects[ind_arr.raw.to_u64()].obj.kind is .Array(iai) {
+            for g in 0..count {
+                let cs = m.cap_starts[g]
+                let ce = m.cap_ends[g]
+                let pv = if cs >= 0 && ce >= cs {
+                    let pair = vm.alloc_array([JsValue.from_number(cs.to_f64()), JsValue.from_number(ce.to_f64())])
+                    JsValue.from_obj(pair)
+                } else {
+                    JS_UNDEFINED
+                }
+                vm.heap.arrays[iai.to_u64()].elems.push(pv)
+                vm.heap.arrays[iai.to_u64()].length += 1
+            }
+        }
+        if rx.group_names.len() > 0 {
+            let ind_groups = vm.alloc_object_with_proto(.None)
+            vm.define_prop(ind_arr, a_groups, JsValue.from_obj(ind_groups), ATTR_DEFAULT)
+            for i in 0..rx.group_names.len() {
+                let gname = ext_copy_str(rx.group_names[i].0)
+                let gi = rx.group_names[i].1.to_u64()
+                let cs = m.cap_starts[gi]
+                let ce = m.cap_ends[gi]
+                let gv = if cs >= 0 && ce >= cs {
+                    let pair = vm.alloc_array([JsValue.from_number(cs.to_f64()), JsValue.from_number(ce.to_f64())])
+                    JsValue.from_obj(pair)
+                } else {
+                    JS_UNDEFINED
+                }
+                vm.define_prop(ind_groups, vm.atoms.intern(gname), gv, ATTR_DEFAULT)
+            }
+        } else {
+            vm.define_prop(ind_arr, a_groups, JS_UNDEFINED, ATTR_DEFAULT)
+        }
+    }
+    vm.pop_temp_root()
+    arr
+}
+
+priv fn regexp_exec_builtin(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (oid, ri) = match regexp_get_data(mut vm, this_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let input_val = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let input_sid = vm.to_string_val(input_val)
+    let units = json_str_to_units(vm, input_sid)
+    let rx = match regexp_compile_from_obj(mut vm, ri) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let stateful = (rx.flags & (RE_FLAG_G | RE_FLAG_Y)) != 0
+    let from = if stateful { regexp_read_last_index(mut vm, oid, ri) } else { 0 }
+    if from > units.len() {
+        if stateful { regexp_write_last_index(mut vm, oid, ri, 0) }
+        return .Ok(JS_NULL)
+    }
+    match re_exec_at(rx, units.view_of(), from) {
+        .Some(m) => {
+            if stateful {
+                regexp_write_last_index(mut vm, oid, ri, m.end)
+            }
+            let arr = regexp_build_match_array(mut vm, rx, input_sid, units.view_of(), m)
+            .Ok(JsValue.from_obj(arr))
+        }
+        .None => {
+            if stateful { regexp_write_last_index(mut vm, oid, ri, 0) }
+            .Ok(JS_NULL)
+        }
+    }
+}
+
+priv fn regexp_test_builtin(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let res = match regexp_exec_builtin(mut vm, this_val, args) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(JsValue.from_bool(!res.is_null()))
+}
+
+priv fn regexp_to_string(mut vm: Vm, this_val: JsValue) -> Result<JsValue, JsValue> {
+    let (_, ri) = match regexp_get_data(mut vm, this_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let rd = vm.heap.regexps[ri.to_u64()]
+    let pat = vm.heap.strings[rd.pattern.raw.to_u64()].s.to_utf8()
+    let flg = vm.heap.strings[rd.flags.raw.to_u64()].s.to_utf8()
+    let sid = vm.alloc_string("/$pat/$flg")
+    .Ok(JsValue.from_str(sid))
+}
+
+priv fn regexp_get_str_prop(mut vm: Vm, this_val: JsValue, is_source: bool) -> Result<JsValue, JsValue> {
+    let (_, ri) = match regexp_get_data(mut vm, this_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let rd = vm.heap.regexps[ri.to_u64()]
+    .Ok(JsValue.from_str(if is_source { rd.pattern } else { rd.flags }))
+}
+
+priv fn regexp_get_flag_prop(mut vm: Vm, this_val: JsValue, bit: u8) -> Result<JsValue, JsValue> {
+    let (_, ri) = match regexp_get_data(mut vm, this_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let rd = vm.heap.regexps[ri.to_u64()]
+    let flg = vm.heap.strings[rd.flags.raw.to_u64()].s.to_utf8()
+    let mask = match parse_regex_flags(flg) {
+        .Ok(v) => v.0
+        .Err(_) => 0u8
+    }
+    .Ok(JsValue.from_bool((mask & bit) != 0))
+}
+
+priv fn re_advance_index(units: [u16], idx: u64, unicode: bool) -> u64 {
+    if unicode && idx < units.len() && units[idx] >= 0xd800u16 && units[idx] <= 0xdbffu16 && idx + 1 < units.len() {
+        let lo = units[idx + 1]
+        if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
+            return idx + 2
+        }
+    }
+    idx + 1
+}
+
+priv fn coerce_to_regexp(mut vm: Vm, rx_val: JsValue) -> Result<(ObjId, u32), JsValue> {
+    if rx_val.is_obj() {
+        let oid = rx_val.as_obj()
+        if vm.heap.objects[oid.raw.to_u64()].obj.kind is .RegExp(ri) {
+            return .Ok((oid, ri))
+        }
+    }
+    let pat = if rx_val.is_undefined() { "" } else { vm.to_utf8(rx_val) }
+    let oid = match alloc_regexp_obj(mut vm, pat, "") {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    if vm.heap.objects[oid.raw.to_u64()].obj.kind is .RegExp(ri) {
+        return .Ok((oid, ri))
+    }
+    let err = vm.alloc_error("TypeError", "Failed to coerce RegExp")
+    .Err(JsValue.from_obj(err))
+}
+
+/// `String.prototype.match(regexp)` / `RegExp.prototype[Symbol.match](str)`.
+pub fn regex_match(mut vm: Vm, input: JsValue, rx_val: JsValue) -> Result<JsValue, JsValue> {
+    let (oid, ri) = match coerce_to_regexp(mut vm, rx_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let rx = match regexp_compile_from_obj(mut vm, ri) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let input_sid = vm.to_string_val(input)
+    let units = json_str_to_units(vm, input_sid)
+    if (rx.flags & RE_FLAG_G) == 0 {
+        return regexp_exec_builtin(mut vm, JsValue.from_obj(oid), [JsValue.from_str(input_sid)])
+    }
+    let unicode = (rx.flags & RE_FLAG_U) != 0
+    regexp_write_last_index(mut vm, oid, ri, 0)
+    let out_arr = vm.alloc_array([])
+    vm.push_temp_root(JsValue.from_obj(out_arr))
+    let out_ai = match vm.heap.objects[out_arr.raw.to_u64()].obj.kind { .Array(ai) => ai, _ => 0u32 }
+    let pos: u64 = 0
+    while pos <= units.len() {
+        match re_exec_at(rx, units.view_of(), pos) {
+            .Some(m) => {
+                let sub = JsString.from_utf16(units.view_of()[m.start..m.end])
+                let sv = JsValue.from_str(vm.alloc_js_string(move sub))
+                vm.heap.arrays[out_ai.to_u64()].elems.push(sv)
+                vm.heap.arrays[out_ai.to_u64()].length += 1
+                if m.end == m.start {
+                    pos = re_advance_index(units.view_of(), m.end, unicode)
+                } else {
+                    pos = m.end
+                }
+            }
+            .None => break
+        }
+    }
+    regexp_write_last_index(mut vm, oid, ri, 0)
+    vm.pop_temp_root()
+    if vm.heap.arrays[out_ai.to_u64()].length == 0 {
+        return .Ok(JS_NULL)
+    }
+    .Ok(JsValue.from_obj(out_arr))
+}
+
+priv fn expand_replacement_template(
+    tpl: [u16],
+    units: [u16],
+    rx: CompiledRegex,
+    m: ReMatchResult,
+) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < tpl.len() {
+        let c = tpl[i]
+        if c == 36u16 && i + 1 < tpl.len() { // '$'
+            let nxt = tpl[i + 1]
+            if nxt == 36u16 { // $$
+                out.push(36u16)
+                i += 2
+                continue
+            }
+            if nxt == 38u16 { // $&
+                for k in m.start..m.end { out.push(units[k]) }
+                i += 2
+                continue
+            }
+            if nxt == 96u16 { // $`
+                for k in 0..m.start { out.push(units[k]) }
+                i += 2
+                continue
+            }
+            if nxt == 39u16 { // $'
+                for k in m.end..units.len() { out.push(units[k]) }
+                i += 2
+                continue
+            }
+            if nxt >= 48u16 && nxt <= 57u16 { // $n or $nn
+                let d1 = (nxt - 48u16).to_u32()
+                let num = d1
+                let consumed: u64 = 2
+                if i + 2 < tpl.len() && tpl[i + 2] >= 48u16 && tpl[i + 2] <= 57u16 {
+                    let two = d1 * 10u32 + (tpl[i + 2] - 48u16).to_u32()
+                    if two >= 1 && two <= rx.num_groups {
+                        num = two
+                        consumed = 3
+                    }
+                }
+                if num >= 1 && num <= rx.num_groups {
+                    let gi = num.to_u64()
+                    let cs = m.cap_starts[gi]
+                    let ce = m.cap_ends[gi]
+                    if cs >= 0 && ce >= cs && ce.to_u64() <= units.len() {
+                        for k in cs.to_u64()..ce.to_u64() { out.push(units[k]) }
+                    }
+                    i += consumed
+                    continue
+                }
+            }
+            if nxt == 60u16 && rx.group_names.len() > 0 { // $<name>
+                let j = i + 2
+                let found_end: Option<u64> = .None
+                while j < tpl.len() {
+                    if tpl[j] == 62u16 {
+                        found_end = .Some(j)
+                        break
+                    }
+                    j += 1
+                }
+                if found_end is .Some(end_idx) {
+                    let gname = JsString.from_utf16(tpl[i + 2..end_idx]).to_utf8()
+                    for ni in 0..rx.group_names.len() {
+                        if rx.group_names[ni].0 == gname {
+                            let gi = rx.group_names[ni].1.to_u64()
+                            let cs = m.cap_starts[gi]
+                            let ce = m.cap_ends[gi]
+                            if cs >= 0 && ce >= cs && ce.to_u64() <= units.len() {
+                                for k in cs.to_u64()..ce.to_u64() { out.push(units[k]) }
+                            }
+                            break
+                        }
+                    }
+                    i = end_idx + 1
+                    continue
+                }
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+/// `String.prototype.replace(regexp, replacement)` / `RegExp.prototype[Symbol.replace]`.
+pub fn regex_replace(mut vm: Vm, input: JsValue, rx_val: JsValue, replacement: JsValue) -> Result<JsValue, JsValue> {
+    let (oid, ri) = match coerce_to_regexp(mut vm, rx_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let rx = match regexp_compile_from_obj(mut vm, ri) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let input_sid = vm.to_string_val(input)
+    let units = json_str_to_units(vm, input_sid)
+    let is_global = (rx.flags & RE_FLAG_G) != 0
+    let unicode = (rx.flags & RE_FLAG_U) != 0
+    let is_fn = ext_is_callable(vm, replacement)
+    let tpl_units: Vec<u16> = if !is_fn {
+        let rsid = vm.to_string_val(replacement)
+        json_str_to_units(vm, rsid)
+    } else {
+        []
+    }
+
+    if is_global { regexp_write_last_index(mut vm, oid, ri, 0) }
+    let out: Vec<u16> = []
+    let last_copied: u64 = 0
+    let search_pos: u64 = if !is_global && (rx.flags & RE_FLAG_Y) != 0 {
+        regexp_read_last_index(mut vm, oid, ri)
+    } else {
+        0
+    }
+    while search_pos <= units.len() {
+        let found = re_exec_at(rx, units.view_of(), search_pos)
+        match found {
+            .Some(m) => {
+                // Copy unmatched prefix
+                for k in last_copied..m.start { out.push(units[k]) }
+                if is_fn {
+                    let cb_args: Vec<JsValue> = []
+                    let count = (rx.num_groups + 1).to_u64()
+                    for g in 0..count {
+                        let cs = m.cap_starts[g]
+                        let ce = m.cap_ends[g]
+                        if cs >= 0 && ce >= cs && ce.to_u64() <= units.len() {
+                            let sub = JsString.from_utf16(units.view_of()[cs.to_u64()..ce.to_u64()])
+                            cb_args.push(JsValue.from_str(vm.alloc_js_string(move sub)))
+                        } else {
+                            cb_args.push(JS_UNDEFINED)
+                        }
+                    }
+                    cb_args.push(JsValue.from_number(m.start.to_f64()))
+                    cb_args.push(JsValue.from_str(input_sid))
+                    let repl_val = match ext_call(mut vm, replacement, JS_UNDEFINED, cb_args.view_of()) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let repl_sid = vm.to_string_val(repl_val)
+                    let ru = json_str_to_units(vm, repl_sid)
+                    for k in 0..ru.len() { out.push(ru[k]) }
+                } else {
+                    let expanded = expand_replacement_template(tpl_units.view_of(), units.view_of(), rx, m)
+                    for k in 0..expanded.len() { out.push(expanded[k]) }
+                }
+                last_copied = m.end
+                if !is_global {
+                    if (rx.flags & RE_FLAG_Y) != 0 {
+                        regexp_write_last_index(mut vm, oid, ri, m.end)
+                    }
+                    break
+                }
+                if m.end == m.start {
+                    search_pos = re_advance_index(units.view_of(), m.end, unicode)
+                } else {
+                    search_pos = m.end
+                }
+            }
+            .None => break
+        }
+    }
+    for k in last_copied..units.len() { out.push(units[k]) }
+    if is_global { regexp_write_last_index(mut vm, oid, ri, 0) }
+    let res_str = JsString.from_utf16(out.view_of())
+    .Ok(JsValue.from_str(vm.alloc_js_string(move res_str)))
+}
+
+/// `String.prototype.split(regexp, limit)` / `RegExp.prototype[Symbol.split]`.
+pub fn regex_split(mut vm: Vm, input: JsValue, rx_val: JsValue, limit_val: JsValue) -> Result<JsValue, JsValue> {
+    let (_, ri) = match coerce_to_regexp(mut vm, rx_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let rx = match regexp_compile_from_obj(mut vm, ri) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    // Strip sticky/global flags for split semantics
+    let split_rx = CompiledRegex {
+        flags: rx.flags & (255u8 ^ (RE_FLAG_G | RE_FLAG_Y))
+        num_groups: rx.num_groups
+        group_names: move rx.group_names
+        classes: move rx.classes
+        progs: move rx.progs
+    }
+    let input_sid = vm.to_string_val(input)
+    let units = json_str_to_units(vm, input_sid)
+    let lim: u64 = if limit_val.is_undefined() {
+        0xffff_ffffu64
+    } else {
+        vm.to_u32(limit_val).to_u64()
+    }
+    if lim == 0 {
+        return .Ok(JsValue.from_obj(vm.alloc_array([])))
+    }
+    if units.len() == 0 {
+        let m = re_exec_at(split_rx, units.view_of(), 0)
+        if m is .Some(_) {
+            return .Ok(JsValue.from_obj(vm.alloc_array([])))
+        }
+        return .Ok(JsValue.from_obj(vm.alloc_array([JsValue.from_str(input_sid)])))
+    }
+    let unicode = (split_rx.flags & RE_FLAG_U) != 0
+    let out_arr = vm.alloc_array([])
+    vm.push_temp_root(JsValue.from_obj(out_arr))
+    let out_ai = match vm.heap.objects[out_arr.raw.to_u64()].obj.kind { .Array(ai) => ai, _ => 0u32 }
+    let p: u64 = 0
+    let q: u64 = 0
+    while q < units.len() {
+        let found = re_exec_at(split_rx, units.view_of(), q)
+        match found {
+            .None => break
+            .Some(m) => {
+                if m.end == p && m.start == p {
+                    q = re_advance_index(units.view_of(), q, unicode)
+                    continue
+                }
+                let piece = JsString.from_utf16(units.view_of()[p..m.start])
+                let pv = JsValue.from_str(vm.alloc_js_string(move piece))
+                vm.heap.arrays[out_ai.to_u64()].elems.push(pv)
+                vm.heap.arrays[out_ai.to_u64()].length += 1
+                if vm.heap.arrays[out_ai.to_u64()].length.to_u64() >= lim {
+                    vm.pop_temp_root()
+                    return .Ok(JsValue.from_obj(out_arr))
+                }
+                // Push captured groups (1..=num_groups)
+                let g: u64 = 1
+                while g <= split_rx.num_groups.to_u64() {
+                    let cs = m.cap_starts[g]
+                    let ce = m.cap_ends[g]
+                    let gv = if cs >= 0 && ce >= cs && ce.to_u64() <= units.len() {
+                        let sub = JsString.from_utf16(units.view_of()[cs.to_u64()..ce.to_u64()])
+                        JsValue.from_str(vm.alloc_js_string(move sub))
+                    } else {
+                        JS_UNDEFINED
+                    }
+                    vm.heap.arrays[out_ai.to_u64()].elems.push(gv)
+                    vm.heap.arrays[out_ai.to_u64()].length += 1
+                    if vm.heap.arrays[out_ai.to_u64()].length.to_u64() >= lim {
+                        vm.pop_temp_root()
+                        return .Ok(JsValue.from_obj(out_arr))
+                    }
+                    g += 1
+                }
+                p = m.end
+                q = if m.end == m.start { re_advance_index(units.view_of(), m.end, unicode) } else { m.end }
+            }
+        }
+    }
+    if vm.heap.arrays[out_ai.to_u64()].length.to_u64() < lim {
+        let tail = JsString.from_utf16(units.view_of()[p..units.len()])
+        let tv = JsValue.from_str(vm.alloc_js_string(move tail))
+        vm.heap.arrays[out_ai.to_u64()].elems.push(tv)
+        vm.heap.arrays[out_ai.to_u64()].length += 1
+    }
+    vm.pop_temp_root()
+    .Ok(JsValue.from_obj(out_arr))
+}
+
+/// `String.prototype.search(regexp)` / `RegExp.prototype[Symbol.search]` (preserves `lastIndex`).
+pub fn regex_search(mut vm: Vm, input: JsValue, rx_val: JsValue) -> Result<JsValue, JsValue> {
+    let (oid, ri) = match coerce_to_regexp(mut vm, rx_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let rx = match regexp_compile_from_obj(mut vm, ri) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let saved_last = regexp_read_last_index(mut vm, oid, ri)
+    let input_sid = vm.to_string_val(input)
+    let units = json_str_to_units(vm, input_sid)
+    let search_rx = CompiledRegex {
+        flags: rx.flags & (255u8 ^ (RE_FLAG_G | RE_FLAG_Y))
+        num_groups: rx.num_groups
+        group_names: move rx.group_names
+        classes: move rx.classes
+        progs: move rx.progs
+    }
+    let idx: i32 = match re_exec_at(search_rx, units.view_of(), 0) {
+        .Some(m) => m.start.to_i32()
+        .None => -1i32
+    }
+    regexp_write_last_index(mut vm, oid, ri, saved_last)
+    .Ok(JsValue.from_i32(idx))
+}

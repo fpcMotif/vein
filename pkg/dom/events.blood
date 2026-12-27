@@ -1,0 +1,315 @@
+/// WHATWG DOM EventTarget listener registry (`EventTable`) and
+/// Capture -> Target -> Bubble propagation path / dispatch plan builders.
+namespace vein_dom
+
+/// Standard WHATWG DOM `Event.eventPhase` values.
+@derive(Copy, Eq, Hash, Show)
+pub enum EventPhase {
+    None
+    Capturing
+    AtTarget
+    Bubbling
+}
+
+/// Returns the numeric DOM `Event.eventPhase` constant (`0`, `1`, `2`, `3`).
+@inline
+pub fn EventPhase.code(phase: EventPhase) -> u8 {
+    match phase {
+        .None => 0
+        .Capturing => 1
+        .AtTarget => 2
+        .Bubbling => 3
+    }
+}
+
+/// Single registered event listener entry on a DOM node.
+@derive(Eq, Show)
+pub struct EventListenerEntry {
+    pub event_type: str
+    pub callback_id: u32
+    pub capture: bool
+    pub once: bool
+    pub passive: bool
+    pub removed: bool
+}
+
+/// One planned listener invocation in exact WHATWG DOM §2.9 dispatch order.
+@derive(Copy, Eq, Show)
+pub struct EventDispatchStep {
+    pub current_target: NodeId
+    pub phase: EventPhase
+    pub callback_id: u32
+    pub capture: bool
+    pub once: bool
+    pub passive: bool
+}
+
+/// Sparse per-`NodeId` event listener table.
+pub struct EventTable {
+    priv entries: Map<NodeId, Vec<EventListenerEntry>>
+}
+
+/// Creates an empty `EventTable`.
+pub fn EventTable.new() -> EventTable {
+    EventTable { entries: Map.new() }
+}
+
+/// Options for registering an event listener (mirrors WHATWG `AddEventListenerOptions`).
+@derive(Copy, Eq, Hash, Show)
+pub struct EventListenerOptions {
+    pub capture: bool = false
+    pub once: bool = false
+    pub passive: bool = false
+}
+
+/// Registers an event listener on `target` following WHATWG DOM deduplication rules:
+/// if an active (non-removed) entry with identical `(event_type, callback_id, capture)`
+/// already exists, does nothing and returns `false`.
+pub fn EventTable.add_listener(
+    mut table: EventTable,
+    target: NodeId,
+    event_type: str,
+    callback_id: u32,
+    options: EventListenerOptions,
+) -> bool {
+    let owned_type = own_str(event_type)
+    if table.entries.get_view(target) is .Some(list) {
+        for i in 0..list.len() {
+            let e = list[i]
+            if !e.removed && e.event_type == owned_type && e.callback_id == callback_id && e.capture == options.capture {
+                return false
+            }
+        }
+    }
+    let entry = EventListenerEntry {
+        event_type: move owned_type,
+        callback_id: callback_id,
+        capture: options.capture,
+        once: options.once,
+        passive: options.passive,
+        removed: false,
+    }
+    table.entries.push_entry(target, move entry)
+    true
+}
+
+/// Marks the matching active `(event_type, callback_id, capture)` listener on `target`
+/// as removed (per WHATWG DOM §2.7). Returns `true` if a listener was removed.
+pub fn EventTable.remove_listener(
+    mut table: EventTable,
+    target: NodeId,
+    event_type: str,
+    callback_id: u32,
+    capture: bool,
+) -> bool {
+    let owned_type = own_str(event_type)
+    let removed = false
+    let _ = table.entries.modify(target) { mut list =>
+        for i in 0..list.len() {
+            if !list[i].removed
+                && list[i].event_type == owned_type
+                && list[i].callback_id == callback_id
+                && list[i].capture == capture
+            {
+                list[i].removed = true
+                removed = true
+                break
+            }
+        }
+    }
+    removed
+}
+
+/// Returns `true` if `target` has at least one active listener for `event_type`.
+pub fn EventTable.has_listeners(table: EventTable, target: NodeId, event_type: str) -> bool {
+    let .Some(list) = table.entries.get_view(target) else {
+        return false
+    }
+    for i in 0..list.len() {
+        if !list[i].removed && list[i].event_type == event_type {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the count of active (non-removed) listeners on `target`.
+pub fn EventTable.listener_count(table: EventTable, target: NodeId) -> u64 {
+    let .Some(list) = table.entries.get_view(target) else {
+        return 0
+    }
+    let count: u64 = 0
+    for i in 0..list.len() {
+        if !list[i].removed {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Returns a snapshot of active listeners on `target` matching `event_type` and `capture`
+/// in registration order (safe against listener mutation during event dispatch).
+pub fn EventTable.listeners_for(
+    table: EventTable,
+    target: NodeId,
+    event_type: str,
+    capture: bool,
+) -> Vec<EventListenerEntry> {
+    let out: Vec<EventListenerEntry> = []
+    let .Some(list) = table.entries.get_view(target) else {
+        return out
+    }
+    for i in 0..list.len() {
+        let e = list[i]
+        if !e.removed && e.event_type == event_type && e.capture == capture {
+            out.push(EventListenerEntry {
+                event_type: own_str(e.event_type),
+                callback_id: e.callback_id,
+                capture: e.capture,
+                once: e.once,
+                passive: e.passive,
+                removed: false,
+            })
+        }
+    }
+    out
+}
+
+/// Checks whether a listener `(event_type, callback_id, capture)` is still active
+/// (not removed by an earlier listener during the same dispatch).
+pub fn EventTable.is_listener_active(
+    table: EventTable,
+    target: NodeId,
+    event_type: str,
+    callback_id: u32,
+    capture: bool,
+) -> bool {
+    let .Some(list) = table.entries.get_view(target) else {
+        return false
+    }
+    for i in 0..list.len() {
+        let e = list[i]
+        if !e.removed && e.event_type == event_type && e.callback_id == callback_id && e.capture == capture {
+            return true
+        }
+    }
+    false
+}
+
+/// Prunes tombstoned (`removed: true`) listener entries for `target`.
+pub fn EventTable.compact_node(mut table: EventTable, target: NodeId) {
+    let empty = false
+    let _ = table.entries.modify(target) { mut list =>
+        let kept: Vec<EventListenerEntry> = []
+        for i in 0..list.len() {
+            if !list[i].removed {
+                kept.push(EventListenerEntry {
+                    event_type: own_str(list[i].event_type),
+                    callback_id: list[i].callback_id,
+                    capture: list[i].capture,
+                    once: list[i].once,
+                    passive: list[i].passive,
+                    removed: false,
+                })
+            }
+        }
+        empty = kept.len() == 0
+        list = move kept
+    }
+    if empty {
+        let _ = table.entries.remove(target)
+    }
+}
+
+/// Removes all registered listeners for `target`.
+pub fn EventTable.remove_all_for_node(mut table: EventTable, target: NodeId) {
+    let _ = table.entries.remove(target)
+}
+
+/// Builds the WHATWG DOM event propagation path for `target` in root-to-target order:
+/// `[root_ancestor, ..., parent, target]`.
+/// - Capture phase walks forward (`0..path.len()`), firing `capture: true` listeners.
+/// - Bubble phase walks backward (`path.len() - 1` down to `0`), firing `capture: false` listeners
+///   on `target` (at-target) and on ancestors when `bubbles` is `true`.
+pub fn build_propagation_path(dom: DomArena, target: NodeId) -> Vec<NodeId> {
+    let path: Vec<NodeId> = []
+    if !dom.is_valid(target) {
+        return path
+    }
+    let cur: Option<NodeId> = .Some(target)
+    while cur is .Some(n) {
+        path.push(n)
+        cur = dom.nodes[n.raw.to_u64()].parent
+    }
+    path.reverse()
+    path
+}
+
+/// Builds the full ordered list of listener invocations for dispatching `event_type`
+/// at `target` according to WHATWG DOM §2.9:
+/// 1. Capture pass (root -> target): `capture == true` listeners (`Capturing` on ancestors, `AtTarget` on `target`).
+/// 2. Bubble pass (target -> root): `capture == false` listeners (`AtTarget` on `target`, plus `Bubbling` on ancestors iff `bubbles == true`).
+pub fn build_dispatch_plan(
+    dom: DomArena,
+    table: EventTable,
+    target: NodeId,
+    event_type: str,
+    bubbles: bool,
+) -> Vec<EventDispatchStep> {
+    let steps: Vec<EventDispatchStep> = []
+    let path = build_propagation_path(dom, target)
+    let n = path.len()
+    if n == 0 {
+        return steps
+    }
+
+    // Pass 1: Capture phase (root -> target, capture == true).
+    for i in 0..n {
+        let node = path[i]
+        let phase: EventPhase = if node == target { .AtTarget } else { .Capturing }
+        if table.entries.get_view(node) is .Some(list) {
+            for j in 0..list.len() {
+                let e = list[j]
+                if !e.removed && e.event_type == event_type && e.capture {
+                    steps.push(EventDispatchStep {
+                        current_target: node,
+                        phase: phase,
+                        callback_id: e.callback_id,
+                        capture: true,
+                        once: e.once,
+                        passive: e.passive,
+                    })
+                }
+            }
+        }
+    }
+
+    // Pass 2: Bubble phase (target -> root, capture == false).
+    let i = n
+    while i > 0 {
+        i -= 1
+        let node = path[i]
+        let is_target = node == target
+        if !is_target && !bubbles {
+            break
+        }
+        let phase: EventPhase = if is_target { .AtTarget } else { .Bubbling }
+        if table.entries.get_view(node) is .Some(list) {
+            for j in 0..list.len() {
+                let e = list[j]
+                if !e.removed && e.event_type == event_type && !e.capture {
+                    steps.push(EventDispatchStep {
+                        current_target: node,
+                        phase: phase,
+                        callback_id: e.callback_id,
+                        capture: false,
+                        once: e.once,
+                        passive: e.passive,
+                    })
+                }
+            }
+        }
+    }
+
+    steps
+}

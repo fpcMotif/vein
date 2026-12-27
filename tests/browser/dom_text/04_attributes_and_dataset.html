@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Attributes and dataset</title>
+
+</head>
+<body>
+<div id="el" title="hello" DATA-TEST-ID="42"></div>
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+const el = document.getElementById("el");
+assertEq("getAttribute case-insensitive", el.getAttribute("TITLE"), "hello");
+assertEq("hasAttribute true", el.hasAttribute("data-test-id"), true);
+assertEq("dataset read", el.dataset.testId, "42");
+el.dataset.userName = "ada";
+assertEq("dataset write", el.getAttribute("data-user-name"), "ada");
+el.setAttribute("aria-label", "box");
+assertEq("setAttribute", el.getAttribute("aria-label"), "box");
+el.removeAttribute("title");
+assertEq("removeAttribute", el.hasAttribute("title"), false);
+assertEq("getAttribute missing", el.getAttribute("title"), null);
+assertEq("attributes length", el.attributes.length, 4);
+console.log("DONE");
+
+</script>
+</body>
+</html>

@@ -1,0 +1,611 @@
+namespace vein_dom
+
+/// Verifies bidirectional doubly-linked child/sibling/parent consistency for all live nodes.
+priv fn assert_tree_invariants(dom: DomArena) {
+    for raw in 0..dom.nodes.len() {
+        let id = NodeId { raw: raw.to_u32() }
+        if !dom.is_valid(id) {
+            continue
+        }
+        let n = dom.node_view(id)
+        if n.first_child is .Some(fc) {
+            assert n.last_child is .Some(_)
+            assert dom.prev_sibling(fc) is .None
+        } else {
+            assert n.last_child is .None
+        }
+        if n.last_child is .Some(lc) {
+            assert n.first_child is .Some(_)
+            assert dom.next_sibling(lc) is .None
+        }
+        let cur = n.first_child
+        let prev: Option<NodeId> = .None
+        let steps: u64 = 0
+        while cur is .Some(ch) {
+            steps += 1
+            assert steps <= dom.nodes.len()
+            assert dom.parent(ch) == .Some(id)
+            assert dom.prev_sibling(ch) == prev
+            prev = .Some(ch)
+            cur = dom.next_sibling(ch)
+        }
+        assert prev == n.last_child
+    }
+}
+
+test "tree mutations append insert_before remove replace cycle safety and fragment" {
+    let dom = DomArena.new()
+    assert dom.doc() == dom.root
+    assert dom.is_document(dom.root)
+    assert dom.quirks_mode() == .NoQuirks
+    dom.set_quirks_mode(.LimitedQuirks)
+    assert dom.quirks_mode() == .LimitedQuirks
+
+    let html = dom.create_element("HTML")
+    assert dom.tag_name(html) is .Some(t) && t == "html"
+    assert dom.tag_atom(html) == .Some(vein_core.ATOM_HTML)
+    let head = dom.create_element("head")
+    let body = dom.create_element("body")
+    assert dom.append_child(dom.root, html)
+    assert dom.append_child(html, head)
+    assert dom.append_child(html, body)
+    assert dom.document_element() == .Some(html)
+    assert dom.head_element() == .Some(head)
+    assert dom.body_element() == .Some(body)
+
+    let a = dom.create_element("div")
+    let b = dom.create_element("span")
+    let c = dom.create_element("p")
+    assert dom.append_child(body, a)
+    assert dom.append_child(body, c)
+    assert dom.insert_before(body, b, .Some(c))
+    assert dom.children(body) == [a, b, c]
+    assert dom.first_child(body) == .Some(a)
+    assert dom.last_child(body) == .Some(c)
+    assert dom.next_sibling(a) == .Some(b)
+    assert dom.prev_sibling(c) == .Some(b)
+
+    // Cycle rejection: cannot insert ancestor into descendant or self into self.
+    assert !dom.append_child(a, body)
+    assert !dom.append_child(a, a)
+    assert !dom.insert_before(body, b, .Some(head))
+
+    // Move existing child `c` before `a`.
+    assert dom.insert_before(body, c, .Some(a))
+    assert dom.children(body) == [c, a, b]
+
+    // Replace `a` with `d`.
+    let d = dom.create_element("section")
+    assert dom.replace_child(body, d, a)
+    assert dom.children(body) == [c, d, b]
+    assert dom.parent(a) is .None
+
+    // Remove `d`.
+    assert dom.remove_child(body, d)
+    assert !dom.remove_child(body, d)
+    assert dom.children(body) == [c, b]
+
+    // DocumentFragment splices its children in order and becomes empty.
+    let frag = dom.create_fragment()
+    let f1 = dom.create_text("one")
+    let f2 = dom.create_element("em")
+    assert dom.append_child(frag, f1)
+    assert dom.append_child(frag, f2)
+    assert dom.insert_before(body, frag, .Some(b))
+    assert dom.children(frag).len() == 0
+    assert dom.children(body) == [c, f1, f2, b]
+    assert dom.prev_element_sibling(b) == .Some(f2)
+    assert dom.prev_element_sibling(f2) == .Some(c)
+    assert dom.next_element_sibling(c) == .Some(f2)
+    assert dom.first_element_child(body) == .Some(c)
+    assert dom.last_element_child(body) == .Some(b)
+
+    assert_tree_invariants(dom)
+}
+
+test "foster parenting and adoption agency reparent_children" {
+    let dom = DomArena.new()
+    let body = dom.create_element("body")
+    let table = dom.create_element("table")
+    let tr = dom.create_element("tr")
+    let bold = dom.create_element("b")
+    let p = dom.create_element("p")
+    let t1 = dom.create_text("hello ")
+    let t2 = dom.create_text("world")
+
+    assert dom.append_child(dom.root, body)
+    assert dom.append_child(body, table)
+    assert dom.append_child(table, tr)
+    assert dom.append_child(tr, bold)
+    assert dom.append_child(bold, t1)
+    assert dom.append_child(bold, t2)
+
+    // Foster-parent `p` before `table` in `body`, then reparent `bold`'s children into `p`.
+    assert dom.insert_before(body, p, .Some(table))
+    dom.reparent_children(bold, p)
+    assert dom.children(bold).len() == 0
+    assert dom.children(p) == [t1, t2]
+    assert dom.parent(t1) == .Some(p)
+    assert dom.parent(t2) == .Some(p)
+    assert dom.children(body) == [p, table]
+
+    // Appending more reparented children preserves existing ones.
+    let extra = dom.create_element("span")
+    let t3 = dom.create_text("!")
+    assert dom.append_child(extra, t3)
+    dom.reparent_children(extra, p)
+    assert dom.children(p) == [t1, t2, t3]
+    assert dom.text_content(p) == "hello world!"
+
+    assert_tree_invariants(dom)
+}
+
+test "clone_node shallow and deep including template content" {
+    let dom = DomArena.new()
+    let card = dom.create_element("div")
+    dom.set_attr(card, "id", "card-1")
+    dom.set_attr(card, "class", "box primary")
+    let title = dom.create_element("h2")
+    let txt = dom.create_text("Vein")
+    let tmpl = dom.create_template()
+    let .Some(tmpl_frag) = dom.template_content(tmpl) else { assert false; return }
+    let inner_p = dom.create_element("p")
+    let inner_t = dom.create_text("tpl body")
+    assert dom.append_child(tmpl_frag, inner_p)
+    assert dom.append_child(inner_p, inner_t)
+    assert dom.append_child(title, txt)
+    assert dom.append_child(card, title)
+    assert dom.append_child(card, tmpl)
+
+    let shallow = dom.clone_node(card, false)
+    assert shallow != card
+    assert dom.children(shallow).len() == 0
+    assert dom.get_id(shallow) is .Some(v) && v == "card-1"
+    assert dom.has_class(shallow, "primary")
+
+    let deep = dom.clone_node(card, true)
+    assert deep != card
+    assert dom.children(deep).len() == 2
+    assert dom.text_content(deep) == "Vein"
+
+    // Verify template content was deeply cloned independently.
+    let deep_children = dom.children(deep)
+    let cloned_tmpl = deep_children[1]
+    assert cloned_tmpl != tmpl
+    let .Some(cloned_frag) = dom.template_content(cloned_tmpl) else { assert false; return }
+    assert cloned_frag != tmpl_frag
+    assert dom.text_content(cloned_frag) == "tpl body"
+
+    // Mutating original does not mutate deep clone.
+    dom.set_text_content(title, "Changed")
+    dom.set_text_content(inner_p, "Changed tpl")
+    assert dom.text_content(deep) == "Vein"
+    assert dom.text_content(cloned_frag) == "tpl body"
+
+    assert_tree_invariants(dom)
+}
+
+test "attributes classList inline_style and free_subtree slot reuse" {
+    let dom = DomArena.new()
+    let el = dom.create_element("div")
+    dom.set_attr(el, "ID", "hero")
+    dom.set_attr(el, "CLASS", "  foo\tbar\nbaz ")
+    dom.set_attr(el, "style", "color: red; width: 100px")
+    assert dom.get_id(el) is .Some(v) && v == "hero"
+    assert dom.get_attr(el, "id") is .Some(v) && v == "hero"
+    assert dom.get_attr_by_atom(el, vein_core.ATOM_ID) is .Some(v) && v == "hero"
+    assert dom.inline_style(el) is .Some(s) && s == "color: red; width: 100px"
+    assert dom.class_count(el) == 3
+    assert dom.has_class(el, "foo")
+    assert dom.has_class(el, "bar")
+    assert dom.has_class(el, "baz")
+    assert !dom.has_class(el, "qux")
+
+    assert !dom.set_attr_if_absent(el, "id", "ignored")
+    assert dom.get_id(el) is .Some(v) && v == "hero"
+    assert dom.set_attr_if_absent(el, "data-role", "banner")
+    assert dom.get_attr(el, "data-role") is .Some(v) && v == "banner"
+
+    // classList add / remove / toggle
+    assert dom.class_list_add(el, "active")
+    assert !dom.class_list_add(el, "active")
+    assert !dom.class_list_add(el, "bad token")
+    assert !dom.class_list_add(el, "")
+    assert dom.class_list_remove(el, "bar")
+    assert !dom.class_list_remove(el, "missing")
+    assert dom.get_attr(el, "class") is .Some(c) && c == "foo baz active"
+    assert !dom.class_list_toggle(el, "foo")
+    assert dom.class_list_toggle(el, "foo")
+    assert dom.has_class(el, "foo")
+
+    // remove_attr clears id and class caches
+    assert dom.remove_attr(el, "id")
+    assert dom.get_id(el) is .None
+    assert dom.remove_attr(el, "class")
+    assert dom.class_count(el) == 0
+
+    // SVG element preserves attribute case
+    let svg = dom.create_element_ns("svg", .Svg)
+    dom.set_attr(svg, "viewBox", "0 0 100 100")
+    assert dom.get_attr(svg, "viewBox") is .Some(vb) && vb == "0 0 100 100"
+    assert dom.get_attr(svg, "viewbox") is .None
+
+    // Free-list slot reuse
+    let before_live = dom.live_count()
+    let temp_parent = dom.create_element("div")
+    let temp_child = dom.create_text("temp")
+    assert dom.append_child(temp_parent, temp_child)
+    assert dom.live_count() == before_live + 2
+    dom.free_subtree(temp_parent)
+    assert !dom.is_valid(temp_parent)
+    assert !dom.is_valid(temp_child)
+    assert dom.live_count() == before_live
+    let reused = dom.create_element("span")
+    assert dom.is_valid(reused)
+    assert dom.live_count() == before_live + 1
+}
+
+test "queries textContent setTextContent and contains" {
+    let dom = DomArena.new()
+    let html = dom.create_element("html")
+    let body = dom.create_element("body")
+    let d1 = dom.create_element("div")
+    let d2 = dom.create_element("div")
+    let s1 = dom.create_element("span")
+    let t1 = dom.create_text("Hello ")
+    let cm = dom.create_comment("ignored in textContent")
+    let t2 = dom.create_text("World")
+
+    dom.set_attr(d1, "id", "main")
+    dom.set_attr(d1, "class", "card featured")
+    dom.set_attr(d2, "class", "card")
+    dom.set_attr(s1, "class", "featured card")
+
+    assert dom.append_child(dom.root, html)
+    assert dom.append_child(html, body)
+    assert dom.append_child(body, d1)
+    assert dom.append_child(d1, t1)
+    assert dom.append_child(d1, cm)
+    assert dom.append_child(d1, s1)
+    assert dom.append_child(s1, t2)
+    assert dom.append_child(body, d2)
+
+    assert dom.text_content(d1) == "Hello World"
+    assert dom.text_content(cm) == "ignored in textContent"
+    assert dom.text_content(dom.root) == ""
+    assert dom.get_element_by_id("main") == .Some(d1)
+    assert dom.get_element_by_id("nope") is .None
+    assert dom.get_elements_by_tag_name("DIV") == [d1, d2]
+    assert dom.get_elements_by_tag_name("*") == [html, body, d1, s1, d2]
+    assert dom.get_elements_by_class_name("card") == [d1, s1, d2]
+    assert dom.get_elements_by_class_name("featured card") == [d1, s1]
+    assert dom.contains(dom.root, t2)
+    assert dom.contains(d1, d1)
+    assert !dom.contains(d2, s1)
+
+    // append_text_data & set_text_content
+    dom.append_text_data(t2, "!")
+    assert dom.text_content(d1) == "Hello World!"
+    dom.set_text_content(d1, "Replaced")
+    assert dom.text_content(d1) == "Replaced"
+    assert dom.children(d1).len() == 1
+    dom.set_text_content(d1, "")
+    assert dom.children(d1).len() == 0
+    assert dom.text_content(d1) == ""
+}
+
+test "dirty flags propagate subtree bits up to root and clear cleanly" {
+    let dom = DomArena.new()
+    let html = dom.create_element("html")
+    let body = dom.create_element("body")
+    let leaf = dom.create_element("p")
+    let sibling = dom.create_element("div")
+    assert dom.append_child(dom.root, html)
+    assert dom.append_child(html, body)
+    assert dom.append_child(body, leaf)
+    assert dom.append_child(body, sibling)
+
+    dom.clear_dirty()
+    assert dom.dirty_flags(dom.root) == 0
+    assert dom.dirty_flags(leaf) == 0
+    assert dom.dirty_flags(sibling) == 0
+
+    // Mark leaf style+layout dirty: ancestors get subtree bits, sibling stays clean.
+    dom.mark_dirty(leaf, DIRTY_STYLE | DIRTY_LAYOUT)
+    assert dom.dirty_flags(leaf) == (DIRTY_STYLE | DIRTY_LAYOUT)
+    assert dom.dirty_flags(body) == (DIRTY_SUBTREE_STYLE | DIRTY_SUBTREE_LAYOUT)
+    assert dom.dirty_flags(html) == (DIRTY_SUBTREE_STYLE | DIRTY_SUBTREE_LAYOUT)
+    assert dom.dirty_flags(dom.root) == (DIRTY_SUBTREE_STYLE | DIRTY_SUBTREE_LAYOUT)
+    assert dom.dirty_flags(sibling) == 0
+    assert dom.is_dirty(dom.root, DIRTY_SUBTREE_LAYOUT)
+    assert !dom.is_dirty(dom.root, DIRTY_STYLE)
+
+    dom.clear_node_dirty(leaf, DIRTY_STYLE)
+    assert dom.dirty_flags(leaf) == DIRTY_LAYOUT
+    dom.clear_dirty()
+    assert dom.dirty_flags(dom.root) == 0
+}
+
+test "serialize_html5lib matches WPT format for doctype svg mathml attr sorting template and comments" {
+    let dom = DomArena.new()
+    let dt = dom.create_doctype("html", "", "")
+    let html = dom.create_element("html")
+    let head = dom.create_element("head")
+    let tmpl = dom.create_template()
+    let .Some(tfrag) = dom.template_content(tmpl) else { assert false; return }
+    let ttxt = dom.create_text("Hello\nTemplate")
+    assert dom.append_child(tfrag, ttxt)
+    assert dom.append_child(head, tmpl)
+
+    let body = dom.create_element("body")
+    let cmt = dom.create_comment("note")
+    let svg = dom.create_element_ns("svg", .Svg)
+    let a_svg = dom.create_element_ns("a", .Svg)
+    // Unsorted attributes with namespaces + literal colon attr
+    dom.set_attr(a_svg, "z", "1")
+    dom.set_attr_ns(a_svg, .Some(NS_XML), .Some("xml"), "lang", "en")
+    dom.set_attr_ns(a_svg, .Some(NS_XLINK), .Some("xlink"), "href", "#top")
+    dom.set_attr(a_svg, "xlink:href", "literal")
+    dom.set_attr_ns(a_svg, .Some(NS_XMLNS), .Some("xmlns"), "xlink", NS_XLINK)
+
+    let math = dom.create_element_ns("math", .MathMl)
+    let mi = dom.create_element_ns("mi", .MathMl)
+    let x_txt = dom.create_text("x")
+    assert dom.append_child(mi, x_txt)
+    assert dom.append_child(math, mi)
+    assert dom.append_child(svg, a_svg)
+    assert dom.append_child(body, cmt)
+    assert dom.append_child(body, svg)
+    assert dom.append_child(body, math)
+
+    assert dom.append_child(dom.root, dt)
+    assert dom.append_child(dom.root, html)
+    assert dom.append_child(html, head)
+    assert dom.append_child(html, body)
+
+    let expected = "| <!DOCTYPE html>\n"
+    expected.push("| <html>\n")
+    expected.push("|   <head>\n")
+    expected.push("|     <template>\n")
+    expected.push("|       content\n")
+    expected.push("|         \"Hello\nTemplate\"\n")
+    expected.push("|   <body>\n")
+    expected.push("|     <!-- note -->\n")
+    expected.push("|     <svg svg>\n")
+    expected.push("|       <svg a>\n")
+    expected.push("|         xlink href=\"#top\"\n")
+    expected.push("|         xlink:href=\"literal\"\n")
+    expected.push("|         xml lang=\"en\"\n")
+    expected.push("|         xmlns xlink=\"http://www.w3.org/1999/xlink\"\n")
+    expected.push("|         z=\"1\"\n")
+    expected.push("|     <math math>\n")
+    expected.push("|       <math mi>\n")
+    expected.push("|         \"x\"")
+    assert serialize_html5lib(dom, dom.root) == expected
+
+    // DOCTYPE with public & system IDs and empty DOCTYPE
+    let d2 = DomArena.new()
+    let dt_pub = d2.create_doctype("potato", "", "taco")
+    let dt_empty = d2.create_doctype("", "", "")
+    assert d2.append_child(d2.root, dt_pub)
+    assert d2.append_child(d2.root, dt_empty)
+    assert serialize_html5lib(d2, d2.root) == "| <!DOCTYPE potato \"\" \"taco\">\n| <!DOCTYPE >"
+
+    // UTF-16 code unit ordering: U+10000 (UTF-16 0xD800 0xDC00) MUST sort BEFORE U+E000 (0xE000),
+    // even though in UTF-8 bytes 0xF0 > 0xEE!
+    let d3 = DomArena.new()
+    let el3 = d3.create_element("div")
+    d3.set_attr(el3, "\u{E000}", "pua")
+    d3.set_attr(el3, "\u{10000}", "supp")
+    assert d3.append_child(d3.root, el3)
+    assert serialize_html5lib(d3, d3.root) == "| <div>\n|   \u{10000}=\"supp\"\n|   \u{E000}=\"pua\""
+}
+
+test "serialize_outer_html and serialize_inner_html follow WHATWG HTML fragment algorithm" {
+    let dom = DomArena.new()
+    let div = dom.create_element("div")
+    dom.set_attr(div, "title", "a & \"b\"\u{00A0}c")
+
+    let p = dom.create_element("p")
+    let t = dom.create_text("1 < 2 & 3 > 0\u{00A0}ok")
+    let br = dom.create_element("br")
+    let img = dom.create_element("img")
+    dom.set_attr(img, "src", "x.png")
+    let script = dom.create_element("script")
+    let js = dom.create_text("if (a < b && c > d) {}")
+    let style = dom.create_element("style")
+    let css = dom.create_text("a > b { content: \"&\" }")
+    let tmpl = dom.create_template()
+    let .Some(tfrag) = dom.template_content(tmpl) else { assert false; return }
+    let span = dom.create_element("span")
+    let stxt = dom.create_text("inside")
+
+    assert dom.append_child(p, t)
+    assert dom.append_child(script, js)
+    assert dom.append_child(style, css)
+    assert dom.append_child(span, stxt)
+    assert dom.append_child(tfrag, span)
+    assert dom.append_child(div, p)
+    assert dom.append_child(div, br)
+    assert dom.append_child(div, img)
+    assert dom.append_child(div, script)
+    assert dom.append_child(div, style)
+    assert dom.append_child(div, tmpl)
+
+    let inner_expected = "<p>1 &lt; 2 &amp; 3 &gt; 0&nbsp;ok</p>"
+    inner_expected.push("<br>")
+    inner_expected.push("<img src=\"x.png\">")
+    inner_expected.push("<script>if (a < b && c > d) {}</script>")
+    inner_expected.push("<style>a > b { content: \"&\" }</style>")
+    inner_expected.push("<template><span>inside</span></template>")
+    assert serialize_inner_html(dom, div) == inner_expected
+    assert serialize_outer_html(dom, div) == "<div title=\"a &amp; &quot;b&quot;&nbsp;c\">$inner_expected</div>"
+    assert serialize_inner_html(dom, tmpl) == "<span>inside</span>"
+}
+
+test "events propagation path and WHATWG capture target bubble dispatch order" {
+    let dom = DomArena.new()
+    let html = dom.create_element("html")
+    let body = dom.create_element("body")
+    let outer = dom.create_element("div")
+    let inner = dom.create_element("div")
+    let btn = dom.create_element("button")
+    assert dom.append_child(dom.root, html)
+    assert dom.append_child(html, body)
+    assert dom.append_child(body, outer)
+    assert dom.append_child(outer, inner)
+    assert dom.append_child(inner, btn)
+
+    let path = build_propagation_path(dom, btn)
+    assert path == [dom.root, html, body, outer, inner, btn]
+
+    let table = EventTable.new()
+    // Register listeners (note: btn bubble registered BEFORE btn capture to verify WHATWG §2.9!).
+    assert table.add_listener(dom.root, "ping", 10, EventListenerOptions { capture: true })
+    assert table.add_listener(outer, "ping", 20, EventListenerOptions { capture: true })
+    assert table.add_listener(inner, "ping", 30, EventListenerOptions { capture: true })
+    assert table.add_listener(btn, "ping", 41, EventListenerOptions { capture: false })
+    assert table.add_listener(btn, "ping", 42, EventListenerOptions { capture: true, once: true })
+    assert table.add_listener(inner, "ping", 50, EventListenerOptions { capture: false })
+    assert table.add_listener(outer, "ping", 60, EventListenerOptions { capture: false })
+    assert table.add_listener(dom.root, "ping", 70, EventListenerOptions { capture: false })
+
+    // Deduplication check: same (type, callback_id, capture) is ignored; different capture is allowed.
+    assert !table.add_listener(outer, "ping", 20, EventListenerOptions { capture: true })
+    assert table.add_listener(outer, "ping", 20, EventListenerOptions { capture: false })
+    assert table.remove_listener(outer, "ping", 20, false)
+    assert table.is_listener_active(outer, "ping", 20, true)
+    assert !table.is_listener_active(outer, "ping", 20, false)
+
+    // Bubbling dispatch order: doc-cap(10), outer-cap(20), inner-cap(30), btn-cap(42), btn-bub(41), inner-bub(50), outer-bub(60), doc-bub(70)
+    let plan = build_dispatch_plan(dom, table, btn, "ping", true)
+    assert plan.len() == 8
+    assert plan[0].callback_id == 10 && plan[0].phase == .Capturing && plan[0].phase.code() == 1
+    assert plan[1].callback_id == 20 && plan[1].phase == .Capturing
+    assert plan[2].callback_id == 30 && plan[2].phase == .Capturing
+    assert plan[3].callback_id == 42 && plan[3].phase == .AtTarget && plan[3].phase.code() == 2 && plan[3].once
+    assert plan[4].callback_id == 41 && plan[4].phase == .AtTarget
+    assert plan[5].callback_id == 50 && plan[5].phase == .Bubbling && plan[5].phase.code() == 3
+    assert plan[6].callback_id == 60 && plan[6].phase == .Bubbling
+    assert plan[7].callback_id == 70 && plan[7].phase == .Bubbling
+
+    // Non-bubbling dispatch order: capture ancestors + at-target only (no bubble ancestors).
+    let nb_plan = build_dispatch_plan(dom, table, btn, "ping", false)
+    assert nb_plan.len() == 5
+    assert nb_plan[0].callback_id == 10
+    assert nb_plan[1].callback_id == 20
+    assert nb_plan[2].callback_id == 30
+    assert nb_plan[3].callback_id == 42
+    assert nb_plan[4].callback_id == 41
+
+    // Remove & compact
+    assert table.remove_listener(btn, "ping", 42, true)
+    table.compact_node(btn)
+    assert table.listener_count(btn) == 1
+    assert table.has_listeners(btn, "ping")
+    table.remove_all_for_node(btn)
+    assert table.listener_count(btn) == 0
+    assert !table.has_listeners(btn, "ping")
+}
+
+test "property: randomized tree mutations preserve all doubly-linked invariants" (seed: u64, mut t: std.Tape) {
+    let dom = DomArena.new()
+    let pool: Vec<NodeId> = [dom.root]
+    let n = 6 + t.pick(12)
+    for i in 0..n {
+        let el = dom.create_element("n$i")
+        let parent_idx = t.pick(pool.len())
+        let _ = dom.append_child(pool[parent_idx], el)
+        pool.push(el)
+    }
+
+    let ops = 10 + t.pick(20)
+    for _ in 0..ops {
+        let op = t.pick(5)
+        let a = pool[t.pick(pool.len())]
+        let b = pool[t.pick(pool.len())]
+        if op == 0 {
+            let _ = dom.append_child(a, b)
+        } else if op == 1 {
+            let c = pool[t.pick(pool.len())]
+            let _ = dom.insert_before(a, b, .Some(c))
+        } else if op == 2 {
+            let _ = dom.detach(b)
+        } else if op == 3 {
+            dom.reparent_children(a, b)
+        } else {
+            let c = pool[t.pick(pool.len())]
+            let _ = dom.replace_child(a, b, c)
+        }
+    }
+    assert_tree_invariants(dom)
+}
+
+test "formal invariants: reject document insertion and preserve subtree dirty bits on splice reparent and clone" {
+    let dom = DomArena.new()
+    let host = dom.create_element("div")
+    let other_doc = dom.create_document(.NoQuirks)
+    // BUG-DOM-3b: inserting `dom.root` or any Document node as child must be rejected!
+    assert !dom.append_child(host, dom.root)
+    assert !dom.append_child(host, other_doc)
+    assert dom.parent(dom.root) is .None
+    assert dom.parent(other_doc) is .None
+    dom.free_subtree(host)
+    assert dom.is_valid(dom.root)
+    assert dom.parent(dom.root) is .None
+
+    // BUG-DOM-2a: DocumentFragment splice must set DIRTY_SUBTREE_STYLE & DIRTY_SUBTREE_LAYOUT on receiving parent!
+    let p = dom.create_element("div")
+    assert dom.append_child(dom.root, p)
+    dom.clear_dirty()
+    let frag = dom.create_fragment()
+    let fc = dom.create_element("span")
+    assert dom.append_child(frag, fc)
+    assert dom.append_child(p, frag)
+    assert dom.is_dirty(p, DIRTY_SUBTREE_STYLE) && dom.is_dirty(p, DIRTY_SUBTREE_LAYOUT)
+    assert dom.is_dirty(dom.root, DIRTY_SUBTREE_STYLE) && dom.is_dirty(dom.root, DIRTY_SUBTREE_LAYOUT)
+
+    // BUG-DOM-2b: reparent_children must set DIRTY_SUBTREE_STYLE & DIRTY_SUBTREE_LAYOUT on new_parent!
+    let dst = dom.create_element("section")
+    assert dom.append_child(dom.root, dst)
+    dom.clear_dirty()
+    dom.reparent_children(p, dst)
+    assert dom.is_dirty(dst, DIRTY_SUBTREE_STYLE) && dom.is_dirty(dst, DIRTY_SUBTREE_LAYOUT)
+    assert dom.is_dirty(dom.root, DIRTY_SUBTREE_STYLE) && dom.is_dirty(dom.root, DIRTY_SUBTREE_LAYOUT)
+
+    // BUG-DOM-1: clone_node deep clone must set DIRTY_SUBTREE_STYLE & DIRTY_SUBTREE_LAYOUT on cloned parents!
+    let cloned = dom.clone_node(dst, true)
+    assert dom.is_dirty(cloned, DIRTY_SUBTREE_STYLE) && dom.is_dirty(cloned, DIRTY_SUBTREE_LAYOUT)
+    assert_tree_invariants(dom)
+}
+
+test "processing instruction creation cloning textContent and WPT html5lib serialization" {
+    let dom = DomArena.new()
+    let html = dom.create_element("html")
+    let head = dom.create_element("head")
+    let body = dom.create_element("body")
+    let pi_empty = dom.create_processing_instruction("something", "")
+    let pi_data = dom.create_processing_instruction("something", "else is good")
+    assert dom.is_processing_instruction(pi_empty)
+    assert dom.pi_target(pi_empty) is .Some(t) && t == "something"
+    assert dom.text_content(pi_empty) == ""
+    assert dom.text_content(pi_data) == "else is good"
+    assert dom.text_data(pi_data) is .Some(d) && d == "else is good"
+
+    assert dom.append_child(dom.root, html)
+    assert dom.append_child(html, head)
+    assert dom.append_child(html, body)
+    assert dom.append_child(body, pi_empty)
+    assert dom.append_child(body, pi_data)
+
+    let expected = "| <html>\n|   <head>\n|   <body>\n|     <?something ?>\n|     <?something else is good?>"
+    assert serialize_html5lib(dom, dom.root) == expected
+    assert serialize_outer_html(dom, pi_data) == "<?something else is good>"
+
+    // Clone preserves target and data
+    let cloned = dom.clone_node(pi_data, false)
+    assert dom.is_processing_instruction(cloned)
+    assert dom.pi_target(cloned) is .Some(t) && t == "something"
+    assert dom.text_content(cloned) == "else is good"
+    assert_tree_invariants(dom)
+}

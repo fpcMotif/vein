@@ -1,0 +1,636 @@
+/// CSS-DOM Bridge: wires `vein_css` selectors, `getComputedStyle`, inline `element.style`,
+/// and `classList` directly into `BrowserDomBridge` and `vein_dom.DomArena`.
+namespace vein_browser
+
+pub const HOST_DOM_CLOSEST: u32       = 0x2002Bu32
+pub const HOST_DOM_COMPUTED_PROP: u32 = 0x2002Cu32
+pub const HOST_DOM_STYLE_GET: u32     = 0x2002Du32
+pub const HOST_DOM_STYLE_SET: u32     = 0x2002Eu32
+pub const HOST_DOM_STYLE_REMOVE: u32  = 0x2002Fu32
+pub const HOST_DOM_CLASS_ADD: u32     = 0x2003Fu32
+pub const HOST_DOM_CLASS_REMOVE: u32  = 0x20040u32
+pub const HOST_DOM_CLASS_TOGGLE: u32  = 0x20041u32
+
+/// Converts a CSS property name from camelCase (`backgroundColor`) to kebab-case (`background-color`).
+/// Custom properties (`--*`) preserve case verbatim.
+pub fn normalize_css_prop_name(prop: str) -> str from {} {
+    let b: [u8] = prop
+    if b.len() >= 2u64 && b[0] == 45u8 && b[1] == 45u8 {
+        return std.text.from_utf8_slice(b) ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(45u8)
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn fmt_px_val(v: f32) -> str {
+    let r = std.f32.round(v)
+    if std.f32.abs(v - r) < 0.0005 {
+        let iv = r.to_i32()
+        "${iv}px"
+    } else {
+        "${v}px"
+    }
+}
+
+priv fn fmt_length_val(lv: vein_css.LengthVal) -> str {
+    match lv {
+        .Auto => "auto"
+        .Px(v) => fmt_px_val(v)
+        .Percent(p) => "$p%"
+        .Calc { px, percent } => "calc($percent% + ${px}px)"
+        .MinContent => "min-content"
+        .MaxContent => "max-content"
+        .FitContent => "fit-content"
+        .NoneVal => "none"
+    }
+}
+
+priv fn fmt_css_color(c: vein_core.Color) -> str {
+    if c.a == 255u8 {
+        "rgb(${c.r}, ${c.g}, ${c.b})"
+    } else if c.a == 0u8 && c.r == 0u8 && c.g == 0u8 && c.b == 0u8 {
+        "rgba(0, 0, 0, 0)"
+    } else {
+        let af = c.a.to_f32() / 255.0
+        "rgba(${c.r}, ${c.g}, ${c.b}, $af)"
+    }
+}
+
+priv fn decl_value_to_str(cvs: Vec<vein_css.ComponentValue>) -> str from {} {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..cvs.len() {
+        let .Some(cv) = cvs.get_view(i) else { continue }
+        match cv {
+            .Preserved(tok) => {
+                match tok {
+                    .Ident(s) => out.push_str(s)
+                    .Dimension { repr, unit, .. } => {
+                        out.push_str(repr)
+                        out.push_str(unit)
+                    }
+                    .Number { repr, .. } => out.push_str(repr)
+                    .Percentage { repr, .. } => {
+                        out.push_str(repr)
+                        out.push_byte(37u8)
+                    }
+                    .Hash { value, .. } => {
+                        out.push_byte(35u8)
+                        out.push_str(value)
+                    }
+                    .Str(s) => {
+                        out.push_byte(34u8)
+                        out.push_str(s)
+                        out.push_byte(34u8)
+                    }
+                    .Whitespace => out.push_byte(32u8)
+                    .Comma => out.push_str(", ")
+                    .Delim(ch) => {
+                        if ch < 128u32 {
+                            out.push_byte(ch.to_u8())
+                        }
+                    }
+                    .Colon => out.push_byte(58u8)
+                    _ => {}
+                }
+            }
+            .Func { name, value } => {
+                out.push_str(name)
+                out.push_byte(40u8)
+                out.push_str(decl_value_to_str(value))
+                out.push_byte(41u8)
+            }
+            .SimpleBlock { .. } => {}
+        }
+    }
+    let raw = std.bytes.Bytes.into_str(move out) ?? ""
+    trim_css_spaces(raw)
+}
+
+priv fn trim_css_spaces(s: str) -> str from {} {
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    let hi = b.len()
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) {
+        lo += 1u64
+    }
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) {
+        hi -= 1u64
+    }
+    if lo >= hi { return "" }
+    std.text.from_utf8_slice(b[lo..hi]) ?? ""
+}
+
+/// Resolves an inherited CSS custom property (`--*`) on `id` by checking inline `style` and
+/// matching `<style>` rules along `id` and its ancestors.
+priv fn resolve_custom_property(dom: vein_dom.DomArena, id: vein_dom.NodeId, prop: str) -> str from {} {
+    let sheets = vein_css.extract_document_stylesheets(dom)
+    let state = vein_css.ElementState.empty()
+    let cur: Option<vein_dom.NodeId> = .Some(id)
+    while cur is .Some(nid) {
+        if dom.is_element(nid) {
+            // 1. Inline style wins over author stylesheet rules on the same element
+            let inline_opt = dom.inline_style(nid)
+            if inline_opt is .Some(inl) {
+                let items = vein_css.parse_declaration_list(inl)
+                let found_inl: Option<str> = .None
+                for di in 0u64..items.len() {
+                    let .Some(bi) = items.get_view(di) else { continue }
+                    if bi is .Decl(d) && d.name == prop {
+                        found_inl = .Some(decl_value_to_str(d.value))
+                    }
+                }
+                if found_inl is .Some(v) {
+                    return v
+                }
+            }
+            // 2. Author stylesheet rules matching this element
+            let found_auth: Option<str> = .None
+            for si in 0u64..sheets.len() {
+                let .Some(sheet) = sheets.get_view(si) else { continue }
+                for ri in 0u64..sheet.rules.len() {
+                    let .Some(rule) = sheet.rules.get_view(ri) else { continue }
+                    if rule is .Qualified(qr) {
+                        let sel_opt = vein_css.parse_selector_list_cvs(qr.prelude)
+                        if sel_opt is .Some(sel_list) {
+                            if vein_css.matches_selector_list(dom, nid, sel_list, state) {
+                                let decls = vein_css.parse_declarations_from_cvs(qr.block)
+                                for di in 0u64..decls.len() {
+                                    let .Some(d) = decls.get_view(di) else { continue }
+                                    if d.name == prop {
+                                        found_auth = .Some(decl_value_to_str(d.value))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if found_auth is .Some(v) {
+                return v
+            }
+        }
+        cur = dom.parent(nid)
+    }
+    ""
+}
+
+/// Returns the CSSOM computed value string for `prop` (camelCase, kebab-case, or `--custom`) on `id`.
+pub fn computed_style_property_value(
+    dom: vein_dom.DomArena,
+    styles: vein_css.StyleTree,
+    id: vein_dom.NodeId,
+    prop: str,
+) -> str from {} {
+    let key = normalize_css_prop_name(prop)
+    let kb: [u8] = key
+    if kb.len() >= 2u64 && kb[0] == 45u8 && kb[1] == 45u8 {
+        return resolve_custom_property(dom, id, key)
+    }
+    let st = styles.get(id)
+    if key == "display" {
+        return match st.display {
+            .Block => "block"
+            .Inline => "inline"
+            .InlineBlock => "inline-block"
+            .Flex => "flex"
+            .InlineFlex => "inline-flex"
+            .Grid => "grid"
+            .InlineGrid => "inline-grid"
+            .Table => "table"
+            .TableRow => "table-row"
+            .TableCell => "table-cell"
+            .TableRowGroup => "table-row-group"
+            .TableHeaderGroup => "table-header-group"
+            .TableFooterGroup => "table-footer-group"
+            .TableCaption => "table-caption"
+            .ListItem => "list-item"
+            .None => "none"
+            .Contents => "contents"
+        }
+    }
+    if key == "position" {
+        return match st.position {
+            .Static => "static"
+            .Relative => "relative"
+            .Absolute => "absolute"
+            .Fixed => "fixed"
+            .Sticky => "sticky"
+        }
+    }
+    if key == "box-sizing" {
+        return match st.box_sizing {
+            .ContentBox => "content-box"
+            .BorderBox => "border-box"
+        }
+    }
+    if key == "visibility" {
+        return match st.visibility {
+            .Visible => "visible"
+            .Hidden => "hidden"
+            .Collapse => "collapse"
+        }
+    }
+    if key == "z-index" {
+        return match st.z_index {
+            .Auto => "auto"
+            .Int(n) => "$n"
+        }
+    }
+    if key == "opacity" {
+        let r = std.f32.round(st.opacity)
+        if std.f32.abs(st.opacity - r) < 0.0005 {
+            let iv = r.to_i32()
+            return "$iv"
+        }
+        return "${st.opacity}"
+    }
+    if key == "color" { return fmt_css_color(st.color) }
+    if key == "background-color" { return fmt_css_color(st.background_color) }
+    if key == "font-size" { return fmt_px_val(st.font_size) }
+    if key == "font-weight" { return "${st.font_weight}" }
+    if key == "width" { return fmt_length_val(st.width) }
+    if key == "height" { return fmt_length_val(st.height) }
+    if key == "min-width" { return fmt_length_val(st.min_width) }
+    if key == "max-width" { return fmt_length_val(st.max_width) }
+    if key == "min-height" { return fmt_length_val(st.min_height) }
+    if key == "max-height" { return fmt_length_val(st.max_height) }
+    if key == "top" { return fmt_length_val(st.top) }
+    if key == "right" { return fmt_length_val(st.right) }
+    if key == "bottom" { return fmt_length_val(st.bottom) }
+    if key == "left" { return fmt_length_val(st.left) }
+    if key == "margin-top" { return fmt_length_val(st.margin.top) }
+    if key == "margin-right" { return fmt_length_val(st.margin.right) }
+    if key == "margin-bottom" { return fmt_length_val(st.margin.bottom) }
+    if key == "margin-left" { return fmt_length_val(st.margin.left) }
+    if key == "padding-top" { return fmt_length_val(st.padding.top) }
+    if key == "padding-right" { return fmt_length_val(st.padding.right) }
+    if key == "padding-bottom" { return fmt_length_val(st.padding.bottom) }
+    if key == "padding-left" { return fmt_length_val(st.padding.left) }
+    if key == "border-top-width" { return fmt_px_val(st.border_width.top) }
+    if key == "border-right-width" { return fmt_px_val(st.border_width.right) }
+    if key == "border-bottom-width" { return fmt_px_val(st.border_width.bottom) }
+    if key == "border-left-width" { return fmt_px_val(st.border_width.left) }
+    if key == "flex-direction" {
+        return match st.flex_direction {
+            .Row => "row"
+            .RowReverse => "row-reverse"
+            .Column => "column"
+            .ColumnReverse => "column-reverse"
+        }
+    }
+    if key == "flex-wrap" {
+        return match st.flex_wrap {
+            .NoWrap => "nowrap"
+            .Wrap => "wrap"
+            .WrapReverse => "wrap-reverse"
+        }
+    }
+    if key == "justify-content" {
+        return match st.justify_content {
+            .FlexStart => "flex-start"
+            .FlexEnd => "flex-end"
+            .Center => "center"
+            .SpaceBetween => "space-between"
+            .SpaceAround => "space-around"
+            .SpaceEvenly => "space-evenly"
+            .Start => "start"
+            .End => "end"
+            .Stretch => "stretch"
+        }
+    }
+    if key == "align-items" {
+        return match st.align_items {
+            .Stretch => "stretch"
+            .FlexStart => "flex-start"
+            .FlexEnd => "flex-end"
+            .Center => "center"
+            .Baseline => "baseline"
+            .Start => "start"
+            .End => "end"
+        }
+    }
+    if key == "overflow-x" {
+        return match st.overflow_x {
+            .Visible => "visible"
+            .Hidden => "hidden"
+            .Scroll => "scroll"
+            .Auto => "auto"
+            .Clip => "clip"
+        }
+    }
+    if key == "overflow-y" {
+        return match st.overflow_y {
+            .Visible => "visible"
+            .Hidden => "hidden"
+            .Scroll => "scroll"
+            .Auto => "auto"
+            .Clip => "clip"
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Inline `element.style` manipulation (validated via vein_css)
+// ---------------------------------------------------------------------------
+
+priv struct InlineDeclPair {
+    name: str
+    value: str
+}
+
+priv fn parse_inline_pairs(style_attr: str) -> Vec<InlineDeclPair> {
+    let items = vein_css.parse_declaration_list(style_attr)
+    let out: Vec<InlineDeclPair> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        let .Some(bi) = items.get_view(i) else { continue }
+        if bi is .Decl(d) {
+            let n = normalize_css_prop_name(d.name)
+            let v = decl_value_to_str(d.value)
+            if n != "" && v != "" {
+                out.push(InlineDeclPair { name: n, value: v })
+            }
+        }
+    }
+    out
+}
+
+priv fn serialize_inline_pairs(pairs: Vec<InlineDeclPair>) -> str from {} {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..pairs.len() {
+        let .Some(p) = pairs.get_view(i) else { continue }
+        if i > 0u64 {
+            out.push_byte(32u8)
+        }
+        out.push_str(p.name)
+        out.push_str(": ")
+        out.push_str(p.value)
+        out.push_byte(59u8)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn is_valid_css_value_str(prop: str, val: str) -> bool {
+    let vb: [u8] = val
+    if vb.len() == 0u64 {
+        return false
+    }
+    // Reject unbalanced parentheses / malformed syntax (e.g. `nonsense(`)
+    let paren_depth: i32 = 0
+    for i in 0u64..vb.len() {
+        if vb[i] == 40u8 { paren_depth += 1i32 }
+        else if vb[i] == 41u8 {
+            paren_depth -= 1i32
+            if paren_depth < 0i32 { return false }
+        }
+    }
+    if paren_depth != 0i32 {
+        return false
+    }
+    let pb: [u8] = prop
+    if pb.len() >= 2u64 && pb[0] == 45u8 && pb[1] == 45u8 {
+        return true
+    }
+    // Validate via vein_css declaration parser
+    let parsed = vein_css.parse_one_declaration("$prop: $val")
+    parsed is .Some(_)
+}
+
+/// Sets a single inline style property on `id` (expanding shorthands like `margin` when queried),
+/// rejecting syntactically invalid values per CSSOM.
+pub fn inline_style_set_property(mut dom: vein_dom.DomArena, id: vein_dom.NodeId, prop: str, val: str) {
+    let key = normalize_css_prop_name(prop)
+    let clean_val = trim_css_spaces(val)
+    if clean_val == "" {
+        inline_style_remove_property(mut dom, id, key)
+        return
+    }
+    if !is_valid_css_value_str(key, clean_val) {
+        return
+    }
+    let cur_str = dom.inline_style(id) ?? ""
+    let pairs = parse_inline_pairs(cur_str)
+    let updated = for i in 0u64..pairs.len() {
+        if pairs[i].name == key {
+            pairs[i].value = clean_val.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        pairs.push(InlineDeclPair { name: key, value: clean_val })
+    }
+    let serialized = serialize_inline_pairs(pairs)
+    dom.set_attr(id, "style", serialized)
+}
+
+/// Reads an inline style property from `id` (supports shorthand-derived longhands like `margin-top`).
+pub fn inline_style_get_property(dom: vein_dom.DomArena, id: vein_dom.NodeId, prop: str) -> str from {} {
+    let key = normalize_css_prop_name(prop)
+    let cur_str = dom.inline_style(id) ?? ""
+    if cur_str == "" {
+        return ""
+    }
+    let pairs = parse_inline_pairs(cur_str)
+    // Direct match first (last wins)
+    let direct: Option<str> = .None
+    for i in 0u64..pairs.len() {
+        let .Some(p) = pairs.get_view(i) else { continue }
+        if p.name == key {
+            direct = .Some(trim_css_spaces(p.value))
+        }
+    }
+    if direct is .Some(v) {
+        return v
+    }
+    // Expand shorthands via vein_css.expand_shorthand
+    let items = vein_css.parse_declaration_list(cur_str)
+    let expanded_val: Option<str> = .None
+    for di in 0u64..items.len() {
+        let .Some(bi) = items.get_view(di) else { continue }
+        if bi is .Decl(d) {
+            let exp = vein_css.expand_shorthand(d)
+            for ei in 0u64..exp.len() {
+                let .Some(ed) = exp.get_view(ei) else { continue }
+                if normalize_css_prop_name(ed.name) == key {
+                    expanded_val = .Some(decl_value_to_str(ed.value))
+                }
+            }
+        }
+    }
+    expanded_val ?? ""
+}
+
+/// Removes an inline style property from `id` and syncs the `style` attribute.
+pub fn inline_style_remove_property(mut dom: vein_dom.DomArena, id: vein_dom.NodeId, prop: str) {
+    let key = normalize_css_prop_name(prop)
+    let cur_str = dom.inline_style(id) ?? ""
+    if cur_str == "" {
+        return
+    }
+    let pairs = parse_inline_pairs(cur_str)
+    let kept: Vec<InlineDeclPair> = Vec.with_capacity(pairs.len())
+    for i in 0u64..pairs.len() {
+        let .Some(p) = pairs.get_view(i) else { continue }
+        if p.name != key {
+            kept.push(InlineDeclPair { name: trim_css_spaces(p.name), value: trim_css_spaces(p.value) })
+        }
+    }
+    let serialized = serialize_inline_pairs(kept)
+    if serialized == "" {
+        let _ = dom.remove_attr(id, "style")
+    } else {
+        dom.set_attr(id, "style", serialized)
+    }
+}
+
+/// Builds a JS object containing computed style properties for `window.getComputedStyle(el)`.
+pub fn build_computed_style_js_obj(
+    mut vm: vein_js_vm.Vm,
+    dom: vein_dom.DomArena,
+    styles: vein_css.StyleTree,
+    id: vein_dom.NodeId,
+) -> vein_js_vm.ObjId {
+    let obj = vm.alloc_object()
+    let props: [str; 26] = [
+        "display", "position", "boxSizing", "visibility", "zIndex", "opacity",
+        "color", "backgroundColor", "fontSize", "fontWeight",
+        "width", "height", "minWidth", "maxWidth", "minHeight", "maxHeight",
+        "marginTop", "marginRight", "marginBottom", "marginLeft",
+        "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+        "flexDirection", "justifyContent",
+    ]
+    for i in 0u64..26u64 {
+        let camel = props[i]
+        let val_s = computed_style_property_value(dom, styles, id, camel)
+        let atom = vm.atoms.intern(camel)
+        let jv = vein_js_vm.JsValue.from_str(vm.alloc_string(val_s))
+        let _ = vm.set_prop(obj, atom, jv)
+    }
+    obj
+}
+
+/// Registers the CSS/Style/ClassList host functions (`0x2002B..`) on `vm`.
+pub fn register_css_dom_host_fns(mut vm: vein_js_vm.Vm) {
+    let _ = vm.register_host_fn("__vein_dom_closest", HOST_DOM_CLOSEST)
+    let _ = vm.register_host_fn("__vein_dom_computed_prop", HOST_DOM_COMPUTED_PROP)
+    let _ = vm.register_host_fn("__vein_dom_style_get", HOST_DOM_STYLE_GET)
+    let _ = vm.register_host_fn("__vein_dom_style_set", HOST_DOM_STYLE_SET)
+    let _ = vm.register_host_fn("__vein_dom_style_rem", HOST_DOM_STYLE_REMOVE)
+    let _ = vm.register_host_fn("__vein_dom_class_add", HOST_DOM_CLASS_ADD)
+    let _ = vm.register_host_fn("__vein_dom_class_rem", HOST_DOM_CLASS_REMOVE)
+    let _ = vm.register_host_fn("__vein_dom_class_toggle", HOST_DOM_CLASS_TOGGLE)
+}
+
+/// Dispatches CSS selector, `getComputedStyle`, inline `style`, and `classList` host calls.
+pub fn dispatch_css_dom_call(
+    mut bridge: BrowserDomBridge,
+    mut vm: vein_js_vm.Vm,
+    mut dom: vein_dom.DomArena,
+    styles: vein_css.StyleTree,
+    host_fn_id: u32,
+    args: [vein_js_vm.JsValue],
+) -> Option<vein_js_vm.JsValue> {
+    if host_fn_id == HOST_DOM_QUERY_SELECTOR {
+        let root = bridge.unwrap_val(arg_at(args, 0u64)) ?? dom.doc()
+        let sel = vm.to_utf8(arg_at(args, 1u64))
+        let hit = vein_css.query_selector(dom, root, sel)
+        return .Some(wrap_opt_node_in(mut bridge, mut vm, dom, hit))
+    }
+    if host_fn_id == HOST_DOM_QUERY_ALL {
+        let root = bridge.unwrap_val(arg_at(args, 0u64)) ?? dom.doc()
+        let sel = vm.to_utf8(arg_at(args, 1u64))
+        let hits = vein_css.query_selector_all(dom, root, sel)
+        return .Some(wrap_node_vec_in(mut bridge, mut vm, dom, hits))
+    }
+    if host_fn_id == HOST_DOM_MATCHES {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let sel = vm.to_utf8(arg_at(args, 1u64))
+        let ok = if id_opt is .Some(id) { vein_css.matches_selector(dom, id, sel) } else { false }
+        return .Some(vein_js_vm.JsValue.from_bool(ok))
+    }
+    if host_fn_id == HOST_DOM_CLOSEST {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let sel = vm.to_utf8(arg_at(args, 1u64))
+        let hit: Option<vein_dom.NodeId> = if id_opt is .Some(id) {
+            vein_css.closest_element(dom, id, sel)
+        } else {
+            .None
+        }
+        return .Some(wrap_opt_node_in(mut bridge, mut vm, dom, hit))
+    }
+    if host_fn_id == HOST_DOM_COMPUTED_STYLE {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        if id_opt is .Some(id) {
+            let obj = build_computed_style_js_obj(mut vm, dom, styles, id)
+            return .Some(vein_js_vm.JsValue.from_obj(obj))
+        }
+        return .Some(vein_js_vm.JsValue.from_obj(vm.alloc_object()))
+    }
+    if host_fn_id == HOST_DOM_COMPUTED_PROP {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let prop = vm.to_utf8(arg_at(args, 1u64))
+        let val = if id_opt is .Some(id) {
+            computed_style_property_value(dom, styles, id, prop)
+        } else {
+            ""
+        }
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(val)))
+    }
+    if host_fn_id == HOST_DOM_STYLE_GET {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let prop = vm.to_utf8(arg_at(args, 1u64))
+        let val = if id_opt is .Some(id) { inline_style_get_property(dom, id, prop) } else { "" }
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(val)))
+    }
+    if host_fn_id == HOST_DOM_STYLE_SET {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let prop = vm.to_utf8(arg_at(args, 1u64))
+        let val = vm.to_utf8(arg_at(args, 2u64))
+        if id_opt is .Some(id) {
+            inline_style_set_property(mut dom, id, prop, val)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_DOM_STYLE_REMOVE {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let prop = vm.to_utf8(arg_at(args, 1u64))
+        if id_opt is .Some(id) {
+            inline_style_remove_property(mut dom, id, prop)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_DOM_CLASS_ADD {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let cls = vm.to_utf8(arg_at(args, 1u64))
+        if id_opt is .Some(id) {
+            dom.class_list_add(id, cls)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_DOM_CLASS_REMOVE {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let cls = vm.to_utf8(arg_at(args, 1u64))
+        if id_opt is .Some(id) {
+            dom.class_list_remove(id, cls)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_DOM_CLASS_TOGGLE {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let cls = vm.to_utf8(arg_at(args, 1u64))
+        let res = if id_opt is .Some(id) { dom.class_list_toggle(id, cls) } else { false }
+        return .Some(vein_js_vm.JsValue.from_bool(res))
+    }
+    .None
+}

@@ -1,0 +1,508 @@
+/// Node.js CommonJS & ESM module resolver:
+///   - `node:*` and bare built-in module detection
+///   - `file://` URL <-> POSIX path conversion (`fileURLToPath`, `pathToFileURL`)
+///   - Relative & absolute resolution with extension probing (`.js`, `.mjs`, `.cjs`, `.json`)
+///   - Directory `package.json` (`main`, `exports`, `type`) and `index.*` resolution
+///   - Upward `node_modules` resolution (regular + `@scope/pkg` + subpaths)
+namespace vein_node_rt
+
+@derive(Copy, Eq, Show)
+pub enum ModuleKind {
+    Builtin
+    CommonJs
+    Esm
+    Json
+}
+
+@derive(Eq, Show)
+pub struct ResolvedModule {
+    pub kind: ModuleKind
+    pub resolved: str
+}
+
+@derive(Eq, Show)
+pub enum ResolveError {
+    NotFound(str)
+    InvalidSpecifier(str)
+}
+
+priv fn slice_to_str(b: [u8], start: u64, end: u64) -> str from {} {
+    if start >= end || start >= b.len() {
+        return ""
+    }
+    let e = if end > b.len() { b.len() } else { end }
+    std.text.from_utf8_slice(b[start..e]) ?? ""
+}
+
+priv fn starts_with_str(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if pb.len() > sb.len() {
+        return false
+    }
+    for i in 0..pb.len() {
+        if sb[i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_known_builtin_core(name: str) -> bool {
+    name == "assert"
+        || name == "assert/strict"
+        || name == "buffer"
+        || name == "child_process"
+        || name == "console"
+        || name == "constants"
+        || name == "crypto"
+        || name == "dns"
+        || name == "dns/promises"
+        || name == "events"
+        || name == "fs"
+        || name == "fs/promises"
+        || name == "http"
+        || name == "https"
+        || name == "module"
+        || name == "net"
+        || name == "os"
+        || name == "path"
+        || name == "path/posix"
+        || name == "path/win32"
+        || name == "perf_hooks"
+        || name == "process"
+        || name == "querystring"
+        || name == "readline"
+        || name == "readline/promises"
+        || name == "stream"
+        || name == "stream/consumers"
+        || name == "stream/promises"
+        || name == "stream/web"
+        || name == "string_decoder"
+        || name == "timers"
+        || name == "timers/promises"
+        || name == "tls"
+        || name == "tty"
+        || name == "url"
+        || name == "util"
+        || name == "util/types"
+        || name == "vm"
+        || name == "worker_threads"
+        || name == "zlib"
+}
+
+/// Returns the canonical built-in name (without `node:` prefix) if `spec` refers to a Node built-in.
+pub fn canonical_builtin_name(spec: str) -> Option<str> from {} {
+    let b: [u8] = spec
+    if starts_with_str(spec, "node:") {
+        let bare = slice_to_str(b, 5, b.len())
+        if is_known_builtin_core(bare) {
+            return .Some(move bare)
+        }
+        return .None
+    }
+    if is_known_builtin_core(spec) {
+        return .Some(slice_to_str(b, 0, b.len()))
+    }
+    .None
+}
+
+pub fn is_builtin_module(spec: str) -> bool {
+    canonical_builtin_name(spec) is .Some(_)
+}
+
+/// Converts a `file://` URL string to a POSIX filesystem path (`node:url.fileURLToPath`).
+pub fn file_url_to_path(url_str: str) -> str fails { ResolveError } {
+    let parsed: Option<vein_core.Url> = try vein_core.Url.parse(url_str)
+    let .Some(u) = parsed else {
+        fail .InvalidSpecifier(url_str.clone())
+    }
+    if !u.is_file() {
+        fail .InvalidSpecifier(url_str.clone())
+    }
+    let decoded = vein_core.percent_decode_str(u.path)
+    let db: [u8] = decoded
+    if db.len() == 0 {
+        return "/"
+    }
+    decoded
+}
+
+priv fn should_percent_encode_path_byte(c: u8) -> bool {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+        return false
+    }
+    if c == 47 || c == 45 || c == 95 || c == 46 || c == 126 {
+        return false
+    }
+    true
+}
+
+priv fn hex_upper_nibble(v: u8) -> u8 {
+    if v < 10 { 48 + v } else { 65 + (v - 10) }
+}
+
+/// Converts a POSIX filesystem path to a `file://` URL string (`node:url.pathToFileURL`).
+pub fn path_to_file_url(path: str, cwd: str) -> str from {} {
+    let parts: Vec<str> = Vec.new()
+    parts.push(path.clone())
+    let abs = posix_resolve(parts, cwd)
+    let ab: [u8] = abs
+    let out = std.bytes.Bytes.with_capacity(ab.len() + 16)
+    out.push_str("file://")
+    for i in 0..ab.len() {
+        let c = ab[i]
+        if should_percent_encode_path_byte(c) {
+            out.push_byte(37) // '%'
+            out.push_byte(hex_upper_nibble((c >> 4) & 0xF))
+            out.push_byte(hex_upper_nibble(c & 0xF))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "file:///"
+}
+
+priv fn fs_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match st_opt {
+        .Some(st) => st.kind == .File
+        .None => false
+    }
+}
+
+priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match st_opt {
+        .Some(st) => st.kind == .Dir
+        .None => false
+    }
+}
+
+priv fn read_pkg_json_str_field(pkg_path: str, field: str) -> Option<str> needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(pkg_path)
+    let .Some(txt) = txt_opt else {
+        return .None
+    }
+    let bytes: [u8] = txt
+    let cur = std.json.Cursor.new(bytes)
+    let val_opt: Option<Option<str>> = try cur.opt_str(field)
+    match val_opt {
+        .Some(inner) => inner
+        .None => .None
+    }
+}
+
+priv fn read_pkg_exports_target(pkg_path: str, subpath: str, is_esm: bool) -> Option<str> needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(pkg_path)
+    let .Some(txt) = txt_opt else {
+        return .None
+    }
+    let bytes: [u8] = txt
+    let cur = std.json.Cursor.new(bytes)
+    let exp_opt: Option<Option<std.json.Cursor>> = try cur.opt_field("exports")
+    let .Some(.Some(exp_cur)) = exp_opt else {
+        return .None
+    }
+    let kind_opt: Option<std.json.Kind> = try exp_cur.kind()
+    let .Some(kind) = kind_opt else {
+        return .None
+    }
+    // Case 1: `"exports": "./dist/index.js"` (applies to subpath ".")
+    if kind == .Str {
+        if subpath == "." {
+            let s_opt: Option<str> = try exp_cur.as_str()
+            return s_opt
+        }
+        return .None
+    }
+    if kind != .Object {
+        return .None
+    }
+    // Case 2: `"exports": { ".": ..., "./sub": ... }` or conditional `{ "import": ..., "require": ..., "default": ... }`
+    let sub_opt: Option<Option<std.json.Cursor>> = try exp_cur.opt_field(subpath)
+    let target_cur = match sub_opt {
+        .Some(.Some(sc)) => sc
+        _ => {
+            if subpath != "." {
+                return .None
+            }
+            exp_cur
+        }
+    }
+    resolve_export_condition(target_cur, is_esm)
+}
+
+priv fn resolve_export_condition(cur: std.json.Cursor, is_esm: bool) -> Option<str> {
+    let k_opt: Option<std.json.Kind> = try cur.kind()
+    let .Some(k) = k_opt else {
+        return .None
+    }
+    if k == .Str {
+        let s_opt: Option<str> = try cur.as_str()
+        return s_opt
+    }
+    if k != .Object {
+        return .None
+    }
+    let primary = if is_esm { "import" } else { "require" }
+    let p_opt: Option<Option<str>> = try cur.opt_str(primary)
+    if p_opt is .Some(.Some(s)) {
+        return .Some(move s)
+    }
+    let n_opt: Option<Option<str>> = try cur.opt_str("node")
+    if n_opt is .Some(.Some(s)) {
+        return .Some(move s)
+    }
+    let d_opt: Option<Option<str>> = try cur.opt_str("default")
+    if d_opt is .Some(.Some(s)) {
+        return .Some(move s)
+    }
+    .None
+}
+
+/// Walks upward from `dir` to find the nearest `package.json` `"type"` field (`"module"` or `"commonjs"`).
+pub fn detect_package_type(dir: str) -> str needs { std.sys.Fs } {
+    let cur = posix_normalize(dir)
+    for _step in 0..64 {
+        let parts: Vec<str> = Vec.new()
+        parts.push(cur.clone())
+        parts.push("package.json")
+        let pkg_path = posix_join(parts)
+        if fs_is_file(pkg_path) {
+            if read_pkg_json_str_field(pkg_path, "type") is .Some(t) {
+                if t == "module" {
+                    return "module"
+                }
+                return "commonjs"
+            }
+            return "commonjs"
+        }
+        let parent = posix_dirname(cur)
+        if parent == cur {
+            break
+        }
+        cur = parent
+    }
+    "commonjs"
+}
+
+priv fn classify_file_kind(file_path: str) -> ModuleKind needs { std.sys.Fs } {
+    let ext = posix_extname(file_path)
+    if ext == ".mjs" { return .Esm }
+    if ext == ".cjs" { return .CommonJs }
+    if ext == ".json" { return .Json }
+    let dir = posix_dirname(file_path)
+    if detect_package_type(dir) == "module" {
+        return .Esm
+    }
+    .CommonJs
+}
+
+priv fn try_resolve_file(candidate: str) -> Option<ResolvedModule> needs { std.sys.Fs } {
+    if fs_is_file(candidate) {
+        let kind = classify_file_kind(candidate)
+        return .Some(ResolvedModule { kind: kind, resolved: candidate.clone() })
+    }
+    let exts: [str; 4] = [".js", ".json", ".mjs", ".cjs"]
+    for i in 0..4 {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(candidate)
+        buf.push_str(exts[i])
+        let with_ext = std.bytes.Bytes.into_str(move buf) ?? ""
+        if fs_is_file(with_ext) {
+            let kind = classify_file_kind(with_ext)
+            return .Some(ResolvedModule { kind: kind, resolved: move with_ext })
+        }
+    }
+    .None
+}
+
+priv fn try_resolve_dir(dir_path: str, is_esm: bool) -> Option<ResolvedModule> needs { std.sys.Fs } {
+    if !fs_is_dir(dir_path) {
+        return .None
+    }
+    let pkg_parts: Vec<str> = Vec.new()
+    pkg_parts.push(dir_path.clone())
+    pkg_parts.push("package.json")
+    let pkg_path = posix_join(pkg_parts)
+    if fs_is_file(pkg_path) {
+        if read_pkg_exports_target(pkg_path, ".", is_esm) is .Some(exp_target) {
+            let jp: Vec<str> = Vec.new()
+            jp.push(dir_path.clone())
+            jp.push(move exp_target)
+            let target_path = posix_join(jp)
+            if try_resolve_file(target_path) is .Some(r) {
+                return .Some(move r)
+            }
+        }
+        if read_pkg_json_str_field(pkg_path, "main") is .Some(main_rel) {
+            let jp: Vec<str> = Vec.new()
+            jp.push(dir_path.clone())
+            jp.push(move main_rel)
+            let target_path = posix_join(jp)
+            if try_resolve_file(target_path) is .Some(r) {
+                return .Some(move r)
+            }
+            if try_resolve_index(target_path) is .Some(r) {
+                return .Some(move r)
+            }
+        }
+    }
+    try_resolve_index(dir_path)
+}
+
+priv fn try_resolve_index(dir_path: str) -> Option<ResolvedModule> needs { std.sys.Fs } {
+    if !fs_is_dir(dir_path) {
+        return .None
+    }
+    let idx_names: [str; 4] = ["index.js", "index.json", "index.mjs", "index.cjs"]
+    for i in 0..4 {
+        let jp: Vec<str> = Vec.new()
+        jp.push(dir_path.clone())
+        jp.push(idx_names[i].clone())
+        let cand = posix_join(jp)
+        if fs_is_file(cand) {
+            let kind = classify_file_kind(cand)
+            return .Some(ResolvedModule { kind: kind, resolved: move cand })
+        }
+    }
+    .None
+}
+
+priv fn split_pkg_specifier(spec: str) -> (str, str) {
+    let b: [u8] = spec
+    if b.len() == 0 {
+        return ("", ".")
+    }
+    let first_slash: i64 = -1
+    let second_slash: i64 = -1
+    for i in 0..b.len() {
+        if b[i] == 47 {
+            if first_slash == -1 {
+                first_slash = i.to_i64()
+            } else {
+                second_slash = i.to_i64()
+                break
+            }
+        }
+    }
+    if b[0] == 64 {
+        // Scoped package `@scope/name` or `@scope/name/sub/path`
+        if second_slash == -1 {
+            return (slice_to_str(b, 0, b.len()), ".")
+        }
+        let pkg = slice_to_str(b, 0, second_slash.to_u64())
+        let sub_buf = std.bytes.Bytes.new()
+        sub_buf.push_byte(46)
+        sub_buf.push_str(slice_to_str(b, second_slash.to_u64(), b.len()))
+        let sub = std.bytes.Bytes.into_str(move sub_buf) ?? "."
+        return (move pkg, move sub)
+    }
+    if first_slash == -1 {
+        return (slice_to_str(b, 0, b.len()), ".")
+    }
+    let pkg = slice_to_str(b, 0, first_slash.to_u64())
+    let sub_buf = std.bytes.Bytes.new()
+    sub_buf.push_byte(46)
+    sub_buf.push_str(slice_to_str(b, first_slash.to_u64(), b.len()))
+    let sub = std.bytes.Bytes.into_str(move sub_buf) ?? "."
+    (move pkg, move sub)
+}
+
+/// Resolves a CommonJS `require(specifier)` or ESM `import specifier` from `from_dir`.
+pub fn resolve_module(specifier: str, from_dir: str, is_esm: bool) -> ResolvedModule needs { std.sys.Fs } fails { ResolveError } {
+    let sb: [u8] = specifier
+    if sb.len() == 0 {
+        fail .InvalidSpecifier("")
+    }
+
+    // 1. Node built-in modules (`node:fs`, `fs`, `path/posix`, ...)
+    if canonical_builtin_name(specifier) is .Some(builtin_name) {
+        return ResolvedModule { kind: .Builtin, resolved: move builtin_name }
+    }
+    if starts_with_str(specifier, "node:") {
+        fail .NotFound(specifier.clone())
+    }
+
+    // 2. `file://` URL specifier
+    if starts_with_str(specifier, "file://") {
+        let fpath = file_url_to_path(specifier)?
+        if try_resolve_file(fpath) is .Some(r) {
+            return r
+        }
+        fail .NotFound(specifier.clone())
+    }
+
+    // 3. Relative (`./`, `../`, `.`, `..`) or absolute (`/`) paths
+    if starts_with_str(specifier, "/")
+        || starts_with_str(specifier, "./")
+        || starts_with_str(specifier, "../")
+        || specifier == "."
+        || specifier == ".."
+    {
+        let parts: Vec<str> = Vec.new()
+        parts.push(specifier.clone())
+        let abs = posix_resolve(parts, from_dir)
+        if try_resolve_file(abs) is .Some(r) {
+            return r
+        }
+        if try_resolve_dir(abs, is_esm) is .Some(r) {
+            return r
+        }
+        fail .NotFound(specifier.clone())
+    }
+
+    // 4. Bare specifier: walk upward through `node_modules`
+    let (pkg_name, subpath) = split_pkg_specifier(specifier)
+    let cur = posix_normalize(from_dir)
+    for _depth in 0..64 {
+        let nm_parts: Vec<str> = Vec.new()
+        nm_parts.push(cur.clone())
+        nm_parts.push("node_modules")
+        nm_parts.push(pkg_name.clone())
+        let pkg_dir = posix_join(nm_parts)
+
+        if fs_is_dir(pkg_dir) {
+            if subpath == "." {
+                if try_resolve_dir(pkg_dir, is_esm) is .Some(r) {
+                    return r
+                }
+            } else {
+                // Check package.json exports first for subpath
+                let pj_parts: Vec<str> = Vec.new()
+                pj_parts.push(pkg_dir.clone())
+                pj_parts.push("package.json")
+                let pj = posix_join(pj_parts)
+                if fs_is_file(pj) {
+                    if read_pkg_exports_target(pj, subpath, is_esm) is .Some(exp_rel) {
+                        let ep: Vec<str> = Vec.new()
+                        ep.push(pkg_dir.clone())
+                        ep.push(move exp_rel)
+                        let exp_abs = posix_join(ep)
+                        if try_resolve_file(exp_abs) is .Some(r) {
+                            return r
+                        }
+                    }
+                }
+                let sp: Vec<str> = Vec.new()
+                sp.push(pkg_dir.clone())
+                sp.push(subpath.clone())
+                let sub_abs = posix_join(sp)
+                if try_resolve_file(sub_abs) is .Some(r) {
+                    return r
+                }
+                if try_resolve_dir(sub_abs, is_esm) is .Some(r) {
+                    return r
+                }
+            }
+        }
+        let parent = posix_dirname(cur)
+        if parent == cur {
+            break
+        }
+        cur = parent
+    }
+
+    fail .NotFound(specifier.clone())
+}

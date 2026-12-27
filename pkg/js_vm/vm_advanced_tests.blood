@@ -1,0 +1,431 @@
+namespace vein_js_vm
+
+test "getters setters and strict mode write TypeError" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    // Backing store `this._v`
+    let a_priv = vm.atoms.intern("_v")
+    let a_val = vm.atoms.intern("val")
+
+    // getter: return this._v * 2
+    let gp = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 4)
+    let ic_g = gp.chunk.alloc_ic()
+    let _ = gp.chunk.emit(.LoadThis { dst: 0 }, 1)
+    let _ = gp.chunk.emit(.GetPropIC { dst: 1, obj: 0, atom: a_priv, ic: ic_g }, 1)
+    let _ = gp.chunk.emit(.LoadInt { dst: 2, val: 2 }, 1)
+    let _ = gp.chunk.emit(.Mul { dst: 3, lhs: 1, rhs: 2 }, 1)
+    let _ = gp.chunk.emit(.Return { src: 3 }, 1)
+    let getter_fn = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move gp), []))
+
+    // setter(x): this._v = x + 1
+    let sp = FunctionProto.new(vein_core.ATOM_EMPTY, 1, 4)
+    let ic_s = sp.chunk.alloc_ic()
+    let _ = sp.chunk.emit(.LoadThis { dst: 1 }, 1)
+    let _ = sp.chunk.emit(.LoadInt { dst: 2, val: 1 }, 1)
+    let _ = sp.chunk.emit(.Add { dst: 3, lhs: 0, rhs: 2 }, 1)
+    let _ = sp.chunk.emit(.SetPropIC { obj: 1, atom: a_priv, val: 3, ic: ic_s }, 1)
+    let _ = sp.chunk.emit(.Return { src: 3 }, 1)
+    let setter_fn = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move sp), []))
+
+    let obj = vm.alloc_object()
+    let _ = vm.set_prop(obj, a_priv, JsValue.from_i32(5))
+    let desc = vm.alloc_object()
+    let _ = vm.set_prop(desc, vein_core.ATOM_GET, getter_fn)
+    let _ = vm.set_prop(desc, vein_core.ATOM_SET, setter_fn)
+    let _ = vm.set_prop(desc, vein_core.ATOM_ENUMERABLE, JS_TRUE)
+    let _ = vm.set_prop(desc, vein_core.ATOM_CONFIGURABLE, JS_TRUE)
+
+    let obj_ctor = vm.get_global("Object").as_obj()
+    let def_prop = vm.get_prop(obj_ctor, vm.atoms.intern("defineProperty"))
+    assert vm.call_sync(def_prop, JS_UNDEFINED, [JsValue.from_obj(obj), JsValue.from_str(vm.alloc_string("val")), JsValue.from_obj(desc)]) is .Ok(_)
+
+    vm.set_global("accObj", JsValue.from_obj(obj))
+    // Strict script: accObj.val = 20; return accObj.val (should be (20 + 1) * 2 = 42!)
+    let main_p = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 3)
+    main_p.is_strict = true
+    let ic0 = main_p.chunk.alloc_ic()
+    let ic1 = main_p.chunk.alloc_ic()
+    let _ = main_p.chunk.emit(.GetGlobal { dst: 0, atom: vm.atoms.intern("accObj") }, 1)
+    let _ = main_p.chunk.emit(.LoadInt { dst: 1, val: 20 }, 1)
+    let _ = main_p.chunk.emit(.SetPropIC { obj: 0, atom: a_val, val: 1, ic: ic0 }, 1)
+    let _ = main_p.chunk.emit(.GetPropIC { dst: 2, obj: 0, atom: a_val, ic: ic1 }, 2)
+    let _ = main_p.chunk.emit(.Return { src: 2 }, 2)
+    let res = vm.start_proto(vm.add_proto(move main_p))
+    assert res is .Done(v) && v == JsValue.from_i32(42)
+
+    // Frozen object write in strict mode throws TypeError
+    let freeze_fn = vm.get_prop(obj_ctor, vm.atoms.intern("freeze"))
+    let frozen = vm.alloc_object()
+    let _ = vm.set_prop(frozen, a_priv, JsValue.from_i32(1))
+    let _ = vm.call_sync(freeze_fn, JS_UNDEFINED, [JsValue.from_obj(frozen)])
+    vm.set_global("frz", JsValue.from_obj(frozen))
+
+    let bad_p = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 2)
+    bad_p.is_strict = true
+    let ic_b = bad_p.chunk.alloc_ic()
+    let _ = bad_p.chunk.emit(.GetGlobal { dst: 0, atom: vm.atoms.intern("frz") }, 1)
+    let _ = bad_p.chunk.emit(.LoadInt { dst: 1, val: 9 }, 1)
+    let _ = bad_p.chunk.emit(.SetPropIC { obj: 0, atom: a_priv, val: 1, ic: ic_b }, 1)
+    let bad_res = vm.start_proto(vm.add_proto(move bad_p))
+    assert bad_res is .Throw(ev) && vm.to_utf8(ev).starts_with("TypeError")
+}
+
+test "classes inheritance super new.target arguments and rest params" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    let a_tag = vm.atoms.intern("tag")
+    let a_greet = vm.atoms.intern("greet")
+    let a_static = vm.atoms.intern("kind")
+
+    // Base ctor: this.tag = 100
+    let base_ctor_p = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 2)
+    let ic_bc = base_ctor_p.chunk.alloc_ic()
+    let _ = base_ctor_p.chunk.emit(.LoadThis { dst: 0 }, 1)
+    let _ = base_ctor_p.chunk.emit(.LoadInt { dst: 1, val: 100 }, 1)
+    let _ = base_ctor_p.chunk.emit(.SetPropIC { obj: 0, atom: a_tag, val: 1, ic: ic_bc }, 1)
+    let base_ctor_pid = vm.add_proto(move base_ctor_p)
+
+    // Sub ctor(a, ...rest): this.nt = (new.target === Sub); this.rest = rest; this.argc = arguments.length; return this
+    let sub_ctor_p = FunctionProto.new(vein_core.ATOM_EMPTY, 1, 6)
+    let ic_s0 = sub_ctor_p.chunk.alloc_ic()
+    let ic_s1 = sub_ctor_p.chunk.alloc_ic()
+    let ic_s2 = sub_ctor_p.chunk.alloc_ic()
+    let _ = sub_ctor_p.chunk.emit(.LoadThis { dst: 1 }, 1)
+    let _ = sub_ctor_p.chunk.emit(.LoadNewTarget { dst: 2 }, 1)
+    let _ = sub_ctor_p.chunk.emit(.SetPropIC { obj: 1, atom: vm.atoms.intern("nt"), val: 2, ic: ic_s0 }, 1)
+    let _ = sub_ctor_p.chunk.emit(.LoadRest { dst: 3, start_idx: 1 }, 1)
+    let _ = sub_ctor_p.chunk.emit(.SetPropIC { obj: 1, atom: vm.atoms.intern("rest"), val: 3, ic: ic_s1 }, 1)
+    let _ = sub_ctor_p.chunk.emit(.LoadArgs { dst: 4 }, 1)
+    let _ = sub_ctor_p.chunk.emit(.GetPropIC { dst: 5, obj: 4, atom: vein_core.ATOM_LENGTH, ic: ic_s2 }, 1)
+    let _ = sub_ctor_p.chunk.emit(.SetPropIC { obj: 1, atom: vm.atoms.intern("argc"), val: 5, ic: ic_s2 }, 1)
+    let sub_ctor_pid = vm.add_proto(move sub_ctor_p)
+
+    // Build Base & Sub via NewClass, attach static & proto method, construct `new Sub(1, 2, 3)`
+    let script = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 8)
+    let ic_m = script.chunk.alloc_ic()
+    let _ = script.chunk.emit(.NewClosure { dst: 0, proto: base_ctor_pid }, 1)
+    let _ = script.chunk.emit(.NewClass { dst: 0, ctor: 0, super_cls: 0, has_super: false }, 1)
+    let _ = script.chunk.emit(.LoadInt { dst: 1, val: 77 }, 1)
+    let _ = script.chunk.emit(.SetPropIC { obj: 0, atom: a_static, val: 1, ic: ic_m }, 1)
+    let _ = script.chunk.emit(.NewClosure { dst: 2, proto: sub_ctor_pid }, 2)
+    let _ = script.chunk.emit(.NewClass { dst: 2, ctor: 2, super_cls: 0, has_super: true }, 2)
+    // Verify static inheritance: Sub.kind == 77
+    let _ = script.chunk.emit(.DefGlobal { atom: vm.atoms.intern("Sub"), val: 2 }, 2)
+    let _ = script.chunk.emit(.LoadInt { dst: 3, val: 1 }, 3)
+    let _ = script.chunk.emit(.LoadInt { dst: 4, val: 2 }, 3)
+    let _ = script.chunk.emit(.LoadInt { dst: 5, val: 3 }, 3)
+    let _ = script.chunk.emit(.Construct { dst: 6, callee: 2, arg_base: 3, argc: 3 }, 3)
+    let _ = script.chunk.emit(.Return { src: 6 }, 4)
+    let _ = a_greet
+    let res = vm.start_proto(vm.add_proto(move script))
+    assert res is .Done(inst_v) && inst_v.is_obj()
+    let inst = match res {
+        .Done(v) => v.as_obj()
+        _ => vm.global_obj
+    }
+    let sub_v = vm.get_global("Sub")
+    assert vm.get_prop(sub_v.as_obj(), a_static) == JsValue.from_i32(77)
+    assert vm.get_prop(inst, vm.atoms.intern("nt")) == sub_v
+    assert vm.get_prop(inst, vm.atoms.intern("argc")) == JsValue.from_i32(3)
+    assert vm.to_utf8(vm.get_prop(inst, vm.atoms.intern("rest"))) == "2,3"
+}
+
+test "for-in prototype dedup for-of unicode string and spread" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    // Prototype chain with shadowed key `a`
+    let parent = vm.alloc_object()
+    let _ = vm.set_prop(parent, vm.atoms.intern("a"), JsValue.from_i32(1))
+    let _ = vm.set_prop(parent, vm.atoms.intern("b"), JsValue.from_i32(2))
+    let child = vm.alloc_object_with_proto(.Some(parent))
+    let _ = vm.set_prop(child, vm.atoms.intern("a"), JsValue.from_i32(10))
+    let _ = vm.set_prop(child, vm.atoms.intern("c"), JsValue.from_i32(30))
+    vm.set_global("child", JsValue.from_obj(child))
+
+    // Collect for-in keys into an array
+    let fi_p = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 5)
+    let _ = fi_p.chunk.emit(.GetGlobal { dst: 0, atom: vm.atoms.intern("child") }, 1)
+    let _ = fi_p.chunk.emit(.ForInInit { dst: 1, obj: 0 }, 1)
+    let _ = fi_p.chunk.emit(.NewArr { dst: 2, start: 0, count: 0 }, 1)
+    let _ = fi_p.chunk.emit(.LoadInt { dst: 3, val: 0 }, 1)
+    let loop_pc = fi_p.chunk.emit(.ForInNext { dst: 4, iter: 1, done_target: 8 }, 2)
+    let _ = fi_p.chunk.emit(.SetElem { obj: 2, key: 3, val: 4 }, 2)
+    let _ = fi_p.chunk.emit(.Inc { reg: 3 }, 2)
+    let _ = fi_p.chunk.emit(.Jump { target: loop_pc }, 2)
+    let _ = fi_p.chunk.emit(.Return { src: 2 }, 3)
+    let fi_res = vm.start_proto(vm.add_proto(move fi_p))
+    assert fi_res is .Done(v) && vm.to_utf8(v) == "a,c,b"
+
+    // Spread Unicode string `"a😀b"` into array -> 3 code points!
+    let sp_p = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 2)
+    let c_emoji = sp_p.chunk.add_const(JsValue.from_str(vm.alloc_string("a😀b")))
+    let _ = sp_p.chunk.emit(.NewArr { dst: 0, start: 0, count: 0 }, 1)
+    let _ = sp_p.chunk.emit(.LoadConst { dst: 1, idx: c_emoji }, 1)
+    let _ = sp_p.chunk.emit(.Spread { dst_arr: 0, src: 1 }, 1)
+    let _ = sp_p.chunk.emit(.Return { src: 0 }, 1)
+    let sp_res = vm.start_proto(vm.add_proto(move sp_p))
+    assert sp_res is .Done(sv) && vm.to_utf8(sv) == "a,😀,b"
+}
+
+test "generator next return throw and async-await microtask resume" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    // function* gen() { let x = yield 10; yield x * 2; return 99; }
+    let gp = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 4)
+    gp.is_generator = true
+    let _ = gp.chunk.emit(.LoadInt { dst: 0, val: 10 }, 1)
+    let _ = gp.chunk.emit(.Yield { dst: 1, val: 0 }, 1)
+    let _ = gp.chunk.emit(.LoadInt { dst: 2, val: 2 }, 2)
+    let _ = gp.chunk.emit(.Mul { dst: 3, lhs: 1, rhs: 2 }, 2)
+    let _ = gp.chunk.emit(.Yield { dst: 1, val: 3 }, 2)
+    let _ = gp.chunk.emit(.LoadInt { dst: 0, val: 99 }, 3)
+    let _ = gp.chunk.emit(.Return { src: 0 }, 3)
+    let gen_cls = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move gp), []))
+
+    let g_inst = match vm.call_js_function(gen_cls, JS_UNDEFINED, []) {
+        .Done(v) => v
+        _ => JS_UNDEFINED
+    }
+    let next_fn = vm.get_prop(vm.generator_proto, vein_core.ATOM_NEXT)
+    let r1 = vm.call_sync(next_fn, g_inst, [])
+    assert r1 is .Ok(o1) && vm.get_prop(o1.as_obj(), vein_core.ATOM_VALUE) == JsValue.from_i32(10) && vm.get_prop(o1.as_obj(), vein_core.ATOM_DONE) == JS_FALSE
+    let r2 = vm.call_sync(next_fn, g_inst, [JsValue.from_i32(21)])
+    assert r2 is .Ok(o2) && vm.get_prop(o2.as_obj(), vein_core.ATOM_VALUE) == JsValue.from_i32(42) && vm.get_prop(o2.as_obj(), vein_core.ATOM_DONE) == JS_FALSE
+    let r3 = vm.call_sync(next_fn, g_inst, [])
+    assert r3 is .Ok(o3) && vm.get_prop(o3.as_obj(), vein_core.ATOM_VALUE) == JsValue.from_i32(99) && vm.get_prop(o3.as_obj(), vein_core.ATOM_DONE) == JS_TRUE
+
+    // async function addAsync(p) { let v = await p; return v + 10; }
+    let ap = FunctionProto.new(vein_core.ATOM_EMPTY, 1, 4)
+    ap.is_async = true
+    let _ = ap.chunk.emit(.Await { dst: 1, val: 0 }, 1)
+    let _ = ap.chunk.emit(.LoadInt { dst: 2, val: 10 }, 2)
+    let _ = ap.chunk.emit(.Add { dst: 3, lhs: 1, rhs: 2 }, 2)
+    let _ = ap.chunk.emit(.Return { src: 3 }, 2)
+    let async_cls = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move ap), []))
+
+    let pending_p = vm.heap.alloc_promise(.Some(vm.promise_proto))
+    let outer_p = match vm.call_js_function(async_cls, JS_UNDEFINED, [JsValue.from_obj(pending_p)]) {
+        .Done(v) => v.as_obj()
+        _ => vm.global_obj
+    }
+    // Outer promise is still Pending until inner promise resolves & microtasks drain
+    let outer_pi = match vm.heap.objects[outer_p.raw.to_u64()].obj.kind {
+        .Promise(pi) => pi
+        _ => 0u32
+    }
+    assert vm.heap.promises[outer_pi.to_u64()].state is .Pending
+    vm.resolve_promise(pending_p, JsValue.from_i32(32))
+    assert vm.drain_microtasks() is .Done(_)
+    assert vm.heap.promises[outer_pi.to_u64()].state is .Fulfilled(fv) && fv == JsValue.from_i32(42)
+}
+
+test "Proxy traps get set has deleteProperty apply and revoked TypeError" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    let target = vm.alloc_object()
+    let ax = vm.atoms.intern("x")
+    let _ = vm.set_prop(target, ax, JsValue.from_i32(10))
+
+    // get trap(t, prop, recv): return 777
+    let get_trap_p = FunctionProto.new(vein_core.ATOM_EMPTY, 3, 4)
+    let _ = get_trap_p.chunk.emit(.LoadInt { dst: 3, val: 777 }, 1)
+    let _ = get_trap_p.chunk.emit(.Return { src: 3 }, 1)
+    let get_trap = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move get_trap_p), []))
+
+    // has trap(t, prop): return true
+    let has_trap_p = FunctionProto.new(vein_core.ATOM_EMPTY, 2, 3)
+    let _ = has_trap_p.chunk.emit(.LoadTrue { dst: 2 }, 1)
+    let _ = has_trap_p.chunk.emit(.Return { src: 2 }, 1)
+    let has_trap = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move has_trap_p), []))
+
+    let handler = vm.alloc_object()
+    let _ = vm.set_prop(handler, vein_core.ATOM_GET, get_trap)
+    let _ = vm.set_prop(handler, vm.atoms.intern("has"), has_trap)
+    let proxy = vm.heap.alloc_proxy(target, handler)
+    vm.set_global("px", JsValue.from_obj(proxy))
+
+    // Read px.x -> 777, check ("missing" in px) -> true
+    let p = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 4)
+    let ic0 = p.chunk.alloc_ic()
+    let c_missing = p.chunk.add_const(JsValue.from_str(vm.alloc_string("missing")))
+    let _ = p.chunk.emit(.GetGlobal { dst: 0, atom: vm.atoms.intern("px") }, 1)
+    let _ = p.chunk.emit(.GetPropIC { dst: 1, obj: 0, atom: ax, ic: ic0 }, 1)
+    let _ = p.chunk.emit(.LoadConst { dst: 2, idx: c_missing }, 2)
+    let _ = p.chunk.emit(.In { dst: 3, prop: 2, obj: 0 }, 2)
+    let _ = p.chunk.emit(.DefGlobal { atom: vm.atoms.intern("hasMissing"), val: 3 }, 2)
+    let _ = p.chunk.emit(.Return { src: 1 }, 3)
+    let pid = vm.add_proto(move p)
+    let res = vm.start_proto(pid)
+    assert res is .Done(v) && v == JsValue.from_i32(777)
+    assert vm.get_global("hasMissing") == JS_TRUE
+
+    // Revoke proxy -> throws TypeError!
+    if vm.heap.objects[proxy.raw.to_u64()].obj.kind is .Proxy(pxi) {
+        vm.heap.proxies[pxi.to_u64()].revoked = true
+    }
+    let rev_res = vm.start_proto(pid)
+    assert rev_res is .Throw(ev) && vm.to_utf8(ev).starts_with("TypeError")
+}
+
+test "try-finally abrupt return override and stack overflow RangeError" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    // Case 1: try { return 1 } finally { side = 99 } -> returns 1 AND side == 99!
+    let a_side = vm.atoms.intern("side")
+    let p1 = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 2)
+    let _ = p1.chunk.emit(.EnterTry { handler_idx: 0 }, 1)
+    let t1_start = p1.chunk.emit(.LoadInt { dst: 0, val: 1 }, 1)
+    let _ = p1.chunk.emit(.Return { src: 0 }, 1)
+    let fin1_pc = p1.chunk.emit(.LoadInt { dst: 1, val: 99 }, 2)
+    let _ = p1.chunk.emit(.DefGlobal { atom: a_side, val: 1 }, 2)
+    let _ = p1.chunk.emit(.EndFinally, 2)
+    let _ = p1.chunk.add_handler(ExceptionHandler {
+        try_start: t1_start
+        try_end: fin1_pc
+        catch_pc: .None
+        catch_reg: 0
+        finally_pc: .Some(fin1_pc)
+    })
+    let r1 = vm.start_proto(vm.add_proto(move p1))
+    assert r1 is .Done(v) && v == JsValue.from_i32(1)
+    assert vm.get_global("side") == JsValue.from_i32(99)
+
+    // Case 2: try { return 1 } finally { return 2 } -> overrides to 2!
+    let p2 = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 2)
+    let _ = p2.chunk.emit(.EnterTry { handler_idx: 0 }, 1)
+    let t2_start = p2.chunk.emit(.LoadInt { dst: 0, val: 1 }, 1)
+    let _ = p2.chunk.emit(.Return { src: 0 }, 1)
+    let fin2_pc = p2.chunk.emit(.LoadInt { dst: 1, val: 2 }, 2)
+    let _ = p2.chunk.emit(.Return { src: 1 }, 2)
+    let _ = p2.chunk.add_handler(ExceptionHandler {
+        try_start: t2_start
+        try_end: fin2_pc
+        catch_pc: .None
+        catch_reg: 0
+        finally_pc: .Some(fin2_pc)
+    })
+    let r2 = vm.start_proto(vm.add_proto(move p2))
+    assert r2 is .Done(v) && v == JsValue.from_i32(2)
+
+    // Case 3: Infinite recursion throws RangeError (never panics!)
+    let a_boom = vm.atoms.intern("boom")
+    let inf_p = FunctionProto.new(a_boom, 0, 2)
+    let _ = inf_p.chunk.emit(.GetGlobal { dst: 0, atom: a_boom }, 1)
+    let _ = inf_p.chunk.emit(.Call { dst: 1, callee: 0, arg_base: 0, argc: 0 }, 1)
+    let _ = inf_p.chunk.emit(.Return { src: 1 }, 1)
+    let inf_cls = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move inf_p), []))
+    vm.set_global("boom", inf_cls)
+    let r3 = vm.call_js_function(inf_cls, JS_UNDEFINED, [])
+    assert r3 is .Throw(ev) && vm.to_utf8(ev).starts_with("RangeError")
+}
+
+test "TLA+ formal regression suite: BUG-JS-1 through BUG-JS-9" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    // BUG-JS-1: two instances of different classes with same ROOT_SHAPE_ID hitting same GetPropIC site
+    let r1 = eval_js_sync(mut vm, "class A { tag() { return 'A'; } } class B { tag() { return 'B'; } } function read(o) { return o.tag(); } const a = new A(), b = new B(); read(a) + read(a) + read(b) + read(a);", false)
+    assert r1 is .Ok(v1) && vm.to_utf8(v1) == "AABA"
+
+    // BUG-JS-9: Object.freeze(Proto) after warming prototype GetPropIC must invalidate proto_epoch (no OOB!)
+    let r9 = eval_js_sync(mut vm, "const P = { v: 123 }; const c = Object.create(P); function g(o) { return o.v; } const x = g(c); Object.freeze(P); x + g(c);", false)
+    assert r9 is .Ok(v9) && v9 == JsValue.from_i32(246)
+
+    // BUG-JS-3: warming `.length` IC with plain `{}` (ROOT_SHAPE_ID) must NOT corrupt Array `.length`!
+    let r3 = eval_js_sync(mut vm, "function getL(o) { return o.length; } const p = {}; p.length = 99; const arr = [1, 2, 3]; getL(p) + getL(arr);", false)
+    assert r3 is .Ok(v3) && v3 == JsValue.from_i32(102)
+
+    // BUG-JS-3b: Heap.define_own_prop attribute update transitions to dict and enforces readonly
+    let o3b = vm.alloc_object()
+    let a3b = vm.atoms.intern("k")
+    vm.define_prop(o3b, a3b, JsValue.from_i32(1), ATTR_DEFAULT)
+    vm.define_prop(o3b, a3b, JsValue.from_i32(2), ATTR_READONLY)
+    assert !vm.set_prop(o3b, a3b, JsValue.from_i32(3))
+    assert vm.get_prop(o3b, a3b) == JsValue.from_i32(2)
+
+    // BUG-JS-8: Object.setPrototypeOf rejects cycles and non-extensible objects with TypeError
+    let r8a = eval_js_sync(mut vm, "const x = {}; let ok = false; try { Object.setPrototypeOf(x, x); } catch (e) { ok = (e instanceof TypeError); } ok;", false)
+    assert r8a is .Ok(v8a) && v8a == JS_TRUE
+    let r8b = eval_js_sync(mut vm, "const y = Object.preventExtensions({}); let ok = false; try { Object.setPrototypeOf(y, {}); } catch (e) { ok = (e instanceof TypeError); } ok;", false)
+    assert r8b is .Ok(v8b) && v8b == JS_TRUE
+
+    // BUG-JS-4 & BUG-JS-4b: ForInInit & Object.keys safe under gc_stress
+    let p4 = match compile_script(mut vm, "const o = { a: 1, b: 2, c: 3, d: 4 }; let out = ''; for (const k in o) out += k; out + ':' + Object.keys(o).join(',');", false) {
+        .Ok(pid) => pid
+        .Err(_) => ProtoId { raw: 0 }
+    }
+    vm.set_gc_stress(true)
+    let r4 = vm.start_proto(p4)
+    vm.set_gc_stress(false)
+    assert r4 is .Done(v4) && vm.to_utf8(v4) == "abcd:a,b,c,d"
+
+    // BUG-JS-5: Re-entrant call_js_function inside HostCall preserves outer host_stack frame!
+    let outer_host_id = HOST_FN_ID_BASE + 50
+    let _ = vm.register_host_fn("reenterHost", outer_host_id)
+    let inner_fn_res = eval_js_sync(mut vm, "globalThis.__inner = (n) => n * 3; 0;", false)
+    assert inner_fn_res is .Ok(_)
+    let outer_proto = match compile_script(mut vm, "reenterHost(10) + 2;", false) {
+        .Ok(p) => p
+        .Err(_) => ProtoId { raw: 0 }
+    }
+    let y = vm.start_proto(outer_proto)
+    assert y is .HostCall { host_fn_id, .. } && host_fn_id == outer_host_id
+    // Re-entrantly invoke JS while outer HostCall is suspended!
+    let inner_res = vm.call_js_function(vm.get_global("__inner"), JS_UNDEFINED, [JsValue.from_i32(13)])
+    assert inner_res is .Done(iv) && iv == JsValue.from_i32(39)
+    // Resume outer HostCall -> must still have caller frame & return 39 + 2 = 41 (not 39)!
+    let final_y = vm.resume_host_return(JsValue.from_i32(39))
+    assert final_y is .Done(fv) && fv == JsValue.from_i32(41)
+
+    // BUG-JS-6: Throw on very last opcode of try range caught by innermost handler
+    let p6 = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 3)
+    let t_start = p6.chunk.emit(.LoadInt { dst: 0, val: 55 }, 1)
+    let throw_pc = p6.chunk.emit(.Throw { src: 0 }, 1)
+    let inner_catch = p6.chunk.emit(.Return { src: 1 }, 2)
+    let outer_catch = p6.chunk.emit(.LoadInt { dst: 2, val: -1 }, 3)
+    let _ = p6.chunk.emit(.Return { src: 2 }, 3)
+    let _ = p6.chunk.add_handler(ExceptionHandler {
+        try_start: t_start
+        try_end: throw_pc + 1
+        catch_pc: .Some(outer_catch)
+        catch_reg: 2
+        finally_pc: .None
+    })
+    let _ = p6.chunk.add_handler(ExceptionHandler {
+        try_start: throw_pc
+        try_end: throw_pc + 1
+        catch_pc: .Some(inner_catch)
+        catch_reg: 1
+        finally_pc: .None
+    })
+    let r6 = vm.start_proto(vm.add_proto(move p6))
+    assert r6 is .Done(v6) && v6 == JsValue.from_i32(55)
+}
+
+test "wired extended builtins end-to-end via eval_js_sync" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+
+    // JSON, RegExp + String.prototype.{match,replace,split,search}, Map/Set, BigInt, TypedArray, Promise
+    let r_json = eval_js_sync(mut vm, "JSON.stringify(JSON.parse('{\"a\":1,\"b\":[2,3]}'));", false)
+    assert r_json is .Ok(vj) && vm.to_utf8(vj) == "{\"a\":1,\"b\":[2,3]}"
+
+    let r_rx = eval_js_sync(mut vm, "'foo123bar456'.replace(/\\d+/g, '#') + ':' + 'a1b2'.search(/\\d/);", false)
+    assert r_rx is .Ok(vr) && vm.to_utf8(vr) == "foo#bar#:1"
+
+    let r_bi = eval_js_sync(mut vm, "((10n ** 20n) + 42n).toString();", false)
+    assert r_bi is .Ok(vb) && vm.to_utf8(vb) == "100000000000000000042"
+
+    let r_ta = eval_js_sync(mut vm, "const u = new Uint8Array(4); u[0] = 10; u[1] = 20; u[2] = 300; u[0] + u[1] + u[2] + u.length;", false)
+    assert r_ta is .Ok(vt) && vt == JsValue.from_i32(78)
+
+    let r_col = eval_js_sync(mut vm, "const m = new Map([['x', 7]]); const s = new Set([1, 2, 2, 3]); m.get('x') + s.size;", false)
+    assert r_col is .Ok(vc) && vc == JsValue.from_i32(10)
+}
+

@@ -1,0 +1,600 @@
+/// Node.js `node:path` POSIX and Win32 path manipulation semantics.
+namespace vein_node_rt
+
+@derive(Eq, Show)
+pub struct ParsedPath {
+    pub root: str
+    pub dir: str
+    pub base: str
+    pub ext: str
+    pub name: str
+}
+
+pub fn posix_sep() -> str { "/" }
+pub fn posix_delimiter() -> str { ":" }
+pub fn win32_sep() -> str { "\\" }
+pub fn win32_delimiter() -> str { ";" }
+
+priv fn copy_slice_to_str(bytes: [u8], start: u64, end: u64) -> str from {} {
+    if start >= end || start >= bytes.len() {
+        return ""
+    }
+    let clamped_end = if end > bytes.len() { bytes.len() } else { end }
+    std.text.from_utf8_slice(bytes[start..clamped_end]) ?? ""
+}
+
+priv fn ends_with_bytes(haystack: [u8], suffix: [u8]) -> bool {
+    if suffix.len() == 0 || suffix.len() > haystack.len() {
+        return false
+    }
+    let start = haystack.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if haystack[start + i] != suffix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+/// Returns true if `p` starts with `/`.
+pub fn posix_is_absolute(p: str) -> bool {
+    let b: [u8] = p
+    b.len() > 0 && b[0] == 47
+}
+
+/// Normalizes a POSIX path, resolving `.` and `..` segments and collapsing repeated `/`.
+pub fn posix_normalize(p: str) -> str from {} {
+    let bytes: [u8] = p
+    if bytes.len() == 0 {
+        return "."
+    }
+    let is_abs = bytes[0] == 47
+    let trailing_sep = bytes[bytes.len() - 1] == 47
+
+    let segs: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == 47 {
+            i += 1
+        }
+        let start = i
+        while i < bytes.len() && bytes[i] != 47 {
+            i += 1
+        }
+        if i > start {
+            let seg = copy_slice_to_str(bytes, start, i)
+            if seg == "." {
+                // Skip single dot
+            } else if seg == ".." {
+                if segs.len() > 0 {
+                    let last = segs[segs.len() - 1]
+                    if last != ".." {
+                        segs.truncate(segs.len() - 1)
+                    } else if !is_abs {
+                        segs.push("..")
+                    }
+                } else if !is_abs {
+                    segs.push("..")
+                }
+            } else {
+                segs.push(move seg)
+            }
+        }
+    }
+
+    if segs.len() == 0 {
+        if is_abs {
+            return "/"
+        }
+        if trailing_sep {
+            return "./"
+        }
+        return "."
+    }
+
+    let out = std.bytes.Bytes.new()
+    if is_abs {
+        out.push_byte(47)
+    }
+    for idx in 0..segs.len() {
+        if idx > 0 {
+            out.push_byte(47)
+        }
+        let s = segs[idx]
+        out.push_str(s)
+    }
+    if trailing_sep {
+        out.push_byte(47)
+    }
+    std.bytes.Bytes.into_str(move out) ?? "."
+}
+
+/// Joins path segments with `/` and normalizes the result.
+pub fn posix_join(parts: Vec<str>) -> str from {} {
+    if parts.len() == 0 {
+        return "."
+    }
+    let joined = std.bytes.Bytes.new()
+    let has_any = false
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let pb: [u8] = part
+        if pb.len() == 0 {
+            continue
+        }
+        if has_any {
+            joined.push_byte(47)
+        }
+        joined.push_str(part)
+        has_any = true
+    }
+    if !has_any {
+        return "."
+    }
+    let raw = std.bytes.Bytes.into_str(move joined) ?? ""
+    posix_normalize(raw)
+}
+
+/// Resolves a sequence of POSIX paths into an absolute path using `cwd` as fallback root.
+pub fn posix_resolve(parts: Vec<str>, cwd: str) -> str from {} {
+    let resolved = ""
+    let resolved_abs = false
+
+    let idx = parts.len()
+    while idx > 0 && !resolved_abs {
+        idx -= 1
+        let part = parts[idx]
+        let pb: [u8] = part
+        if pb.len() == 0 {
+            continue
+        }
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(part)
+        let rb: [u8] = resolved
+        if rb.len() > 0 {
+            buf.push_byte(47)
+            buf.push_str(resolved)
+        }
+        resolved = std.bytes.Bytes.into_str(move buf) ?? ""
+        resolved_abs = pb[0] == 47
+    }
+
+    if !resolved_abs {
+        let buf = std.bytes.Bytes.new()
+        let cb: [u8] = cwd
+        if cb.len() > 0 {
+            buf.push_str(cwd)
+        } else {
+            buf.push_byte(47)
+        }
+        let rb: [u8] = resolved
+        if rb.len() > 0 {
+            buf.push_byte(47)
+            buf.push_str(resolved)
+        }
+        resolved = std.bytes.Bytes.into_str(move buf) ?? "/"
+    }
+
+    let norm = posix_normalize(resolved)
+    let nb: [u8] = norm
+    // Strip trailing slash except root "/"
+    if nb.len() > 1 && nb[nb.len() - 1] == 47 {
+        return copy_slice_to_str(nb, 0, nb.len() - 1)
+    }
+    norm
+}
+
+/// Returns the directory portion of a POSIX path.
+pub fn posix_dirname(p: str) -> str from {} {
+    let b: [u8] = p
+    if b.len() == 0 {
+        return "."
+    }
+    let has_root = b[0] == 47
+    let end: i64 = -1
+    let matched_slash = true
+    let i = b.len()
+    while i > 1 {
+        i -= 1
+        if b[i] == 47 {
+            if !matched_slash {
+                end = i.to_i64()
+                break
+            }
+        } else {
+            matched_slash = false
+        }
+    }
+    if end == -1 {
+        if has_root { return "/" } else { return "." }
+    }
+    if has_root && end == 1 {
+        return "//"
+    }
+    copy_slice_to_str(b, 0, end.to_u64())
+}
+
+/// Returns the last portion of a POSIX path, optionally stripping `suffix`.
+pub fn posix_basename(p: str, suffix: str) -> str from {} {
+    let b: [u8] = p
+    let end = b.len()
+    while end > 0 && b[end - 1] == 47 {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let start = end
+    while start > 0 && b[start - 1] != 47 {
+        start -= 1
+    }
+    let base_slice = b[start..end]
+    let sb: [u8] = suffix
+    if sb.len() > 0 && sb.len() <= base_slice.len() && ends_with_bytes(base_slice, sb) {
+        return copy_slice_to_str(b, start, end - sb.len())
+    }
+    copy_slice_to_str(b, start, end)
+}
+
+/// Returns the file extension of a POSIX path (including leading `.`).
+pub fn posix_extname(p: str) -> str from {} {
+    let base = posix_basename(p, "")
+    let b: [u8] = base
+    if b.len() <= 1 {
+        return ""
+    }
+    // Find last dot not at index 0
+    let dot_idx: i64 = -1
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == 46 {
+            dot_idx = i.to_i64()
+            break
+        }
+    }
+    if dot_idx <= 0 {
+        return ""
+    }
+    // Handle special case ".."
+    if b.len() == 2 && b[0] == 46 && b[1] == 46 {
+        return ""
+    }
+    copy_slice_to_str(b, dot_idx.to_u64(), b.len())
+}
+
+/// Parses a POSIX path into `{ root, dir, base, ext, name }`.
+pub fn posix_parse(p: str) -> ParsedPath {
+    let b: [u8] = p
+    if b.len() == 0 {
+        return ParsedPath { root: "", dir: "", base: "", ext: "", name: "" }
+    }
+    let root = if b[0] == 47 { "/" } else { "" }
+    let base = posix_basename(p, "")
+    let ext = posix_extname(base)
+    let base_b: [u8] = base
+    let ext_b: [u8] = ext
+    let name = copy_slice_to_str(base_b, 0, base_b.len() - ext_b.len())
+
+    // Compute dir matching Node.js posix.parse (empty if no slash in input)
+    let end = b.len()
+    while end > 0 && b[end - 1] == 47 {
+        end -= 1
+    }
+    let dir = ""
+    if end == 0 {
+        dir = root.clone()
+    } else {
+        let last_slash: i64 = -1
+        let i = end
+        while i > 0 {
+            i -= 1
+            if b[i] == 47 {
+                last_slash = i.to_i64()
+                break
+            }
+        }
+        if last_slash == -1 {
+            dir = ""
+        } else if last_slash == 0 {
+            dir = "/"
+        } else {
+            dir = copy_slice_to_str(b, 0, last_slash.to_u64())
+        }
+    }
+    ParsedPath { root: move root, dir: move dir, base: move base, ext: move ext, name: move name }
+}
+
+/// Formats a `ParsedPath` back into a POSIX path string.
+pub fn posix_format(p: ParsedPath) -> str from {} {
+    let dir_b: [u8] = p.dir
+    let base_b: [u8] = p.base
+
+    let dir_str = if dir_b.len() > 0 { p.dir.clone() } else { p.root.clone() }
+    let base_str = if base_b.len() > 0 {
+        p.base.clone()
+    } else {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(p.name)
+        buf.push_str(p.ext)
+        std.bytes.Bytes.into_str(move buf) ?? ""
+    }
+
+    let d_b: [u8] = dir_str
+    if d_b.len() == 0 {
+        return base_str
+    }
+    if dir_str == p.root {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(dir_str)
+        buf.push_str(base_str)
+        return std.bytes.Bytes.into_str(move buf) ?? ""
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(dir_str)
+    buf.push_byte(47)
+    buf.push_str(base_str)
+    std.bytes.Bytes.into_str(move buf) ?? ""
+}
+
+priv fn split_posix_segments(abs_path: str) -> Vec<str> {
+    let b: [u8] = abs_path
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && b[i] == 47 {
+            i += 1
+        }
+        let start = i
+        while i < b.len() && b[i] != 47 {
+            i += 1
+        }
+        if i > start {
+            out.push(copy_slice_to_str(b, start, i))
+        }
+    }
+    out
+}
+
+/// Computes the relative POSIX path from `from` to `to`.
+pub fn posix_relative(from: str, to: str, cwd: str) -> str from {} {
+    let f_parts: Vec<str> = Vec.new()
+    f_parts.push(from.clone())
+    let t_parts: Vec<str> = Vec.new()
+    t_parts.push(to.clone())
+    let from_abs = posix_resolve(f_parts, cwd)
+    let to_abs = posix_resolve(t_parts, cwd)
+    if from_abs == to_abs {
+        return ""
+    }
+
+    let from_segs = split_posix_segments(from_abs)
+    let to_segs = split_posix_segments(to_abs)
+
+    let common: u64 = 0
+    let min_len = if from_segs.len() < to_segs.len() { from_segs.len() } else { to_segs.len() }
+    while common < min_len {
+        if from_segs[common] != to_segs[common] {
+            break
+        }
+        common += 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for _i in common..from_segs.len() {
+        if !first { out.push_byte(47) }
+        out.push_str("..")
+        first = false
+    }
+    for j in common..to_segs.len() {
+        if !first { out.push_byte(47) }
+        out.push_str(to_segs[j])
+        first = false
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// ============================================================================
+// Win32 path helpers (`node:path`.win32)
+// ============================================================================
+
+priv fn is_win32_sep(b: u8) -> bool {
+    b == 92 || b == 47
+}
+
+/// Returns true if `p` is an absolute Win32 path (`C:\...`, `C:/...`, `\...`, or UNC `\\...`).
+pub fn win32_is_absolute(p: str) -> bool {
+    let b: [u8] = p
+    if b.len() == 0 {
+        return false
+    }
+    if is_win32_sep(b[0]) {
+        return true
+    }
+    b.len() >= 3 && is_ascii_alpha(b[0]) && b[1] == 58 && is_win32_sep(b[2])
+}
+
+/// Normalizes a Win32 path using `\` separators and preserving drive prefixes.
+pub fn win32_normalize(p: str) -> str from {} {
+    let b: [u8] = p
+    if b.len() == 0 {
+        return "."
+    }
+    let prefix = ""
+    let idx: u64 = 0
+    let is_abs = false
+
+    if b.len() >= 2 && is_ascii_alpha(b[0]) && b[1] == 58 {
+        prefix = copy_slice_to_str(b, 0, 2)
+        idx = 2
+        if idx < b.len() && is_win32_sep(b[idx]) {
+            is_abs = true
+            while idx < b.len() && is_win32_sep(b[idx]) {
+                idx += 1
+            }
+        }
+    } else if is_win32_sep(b[0]) {
+        is_abs = true
+        if b.len() >= 2 && is_win32_sep(b[1]) {
+            prefix = "\\"
+        }
+        while idx < b.len() && is_win32_sep(b[idx]) {
+            idx += 1
+        }
+    }
+
+    let trailing_sep = is_win32_sep(b[b.len() - 1])
+    let segs: Vec<str> = Vec.new()
+    while idx < b.len() {
+        while idx < b.len() && is_win32_sep(b[idx]) {
+            idx += 1
+        }
+        let start = idx
+        while idx < b.len() && !is_win32_sep(b[idx]) {
+            idx += 1
+        }
+        if idx > start {
+            let seg = copy_slice_to_str(b, start, idx)
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if segs.len() > 0 && segs[segs.len() - 1] != ".." {
+                    segs.truncate(segs.len() - 1)
+                } else if !is_abs {
+                    segs.push("..")
+                }
+            } else {
+                segs.push(move seg)
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let pb: [u8] = prefix
+    if pb.len() > 0 {
+        out.push_str(prefix)
+    }
+    if is_abs {
+        out.push_byte(92)
+    }
+    if segs.len() == 0 {
+        if !is_abs && pb.len() == 0 {
+            return if trailing_sep { ".\\" } else { "." }
+        }
+        if !is_abs {
+            out.push_byte(46)
+        }
+        return std.bytes.Bytes.into_str(move out) ?? "."
+    }
+    for i in 0..segs.len() {
+        if i > 0 {
+            out.push_byte(92)
+        }
+        out.push_str(segs[i])
+    }
+    if trailing_sep {
+        out.push_byte(92)
+    }
+    std.bytes.Bytes.into_str(move out) ?? "."
+}
+
+/// Joins Win32 path segments with `\` and normalizes.
+pub fn win32_join(parts: Vec<str>) -> str from {} {
+    if parts.len() == 0 {
+        return "."
+    }
+    let out = std.bytes.Bytes.new()
+    let has_any = false
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let pb: [u8] = part
+        if pb.len() == 0 {
+            continue
+        }
+        if has_any {
+            out.push_byte(92)
+        }
+        out.push_str(part)
+        has_any = true
+    }
+    if !has_any {
+        return "."
+    }
+    let raw = std.bytes.Bytes.into_str(move out) ?? ""
+    win32_normalize(raw)
+}
+
+/// Returns the last component of a Win32 path.
+pub fn win32_basename(p: str, suffix: str) -> str from {} {
+    let b: [u8] = p
+    let start_bound: u64 = 0
+    if b.len() >= 2 && is_ascii_alpha(b[0]) && b[1] == 58 {
+        start_bound = 2
+    }
+    let end = b.len()
+    while end > start_bound && is_win32_sep(b[end - 1]) {
+        end -= 1
+    }
+    if end <= start_bound {
+        return ""
+    }
+    let start = end
+    while start > start_bound && !is_win32_sep(b[start - 1]) {
+        start -= 1
+    }
+    let base_slice = b[start..end]
+    let sb: [u8] = suffix
+    if sb.len() > 0 && sb.len() <= base_slice.len() && ends_with_bytes(base_slice, sb) {
+        return copy_slice_to_str(b, start, end - sb.len())
+    }
+    copy_slice_to_str(b, start, end)
+}
+
+/// Returns the directory portion of a Win32 path.
+pub fn win32_dirname(p: str) -> str from {} {
+    let b: [u8] = p
+    if b.len() == 0 {
+        return "."
+    }
+    let root_end: u64 = 0
+    if b.len() >= 2 && is_ascii_alpha(b[0]) && b[1] == 58 {
+        root_end = 2
+        if b.len() >= 3 && is_win32_sep(b[2]) {
+            root_end = 3
+        }
+    } else if is_win32_sep(b[0]) {
+        root_end = 1
+    }
+
+    let end = b.len()
+    while end > root_end && is_win32_sep(b[end - 1]) {
+        end -= 1
+    }
+    let last_sep: i64 = -1
+    let i = end
+    while i > root_end {
+        i -= 1
+        if is_win32_sep(b[i]) {
+            last_sep = i.to_i64()
+            break
+        }
+    }
+    if last_sep == -1 {
+        if root_end > 0 {
+            return copy_slice_to_str(b, 0, root_end)
+        }
+        return "."
+    }
+    copy_slice_to_str(b, 0, last_sep.to_u64())
+}
+
+/// Returns the extension of a Win32 path.
+pub fn win32_extname(p: str) -> str from {} {
+    let base = win32_basename(p, "")
+    posix_extname(base)
+}

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Geometry & Synchronous Dirty Layout Flush</title>
+<style>html, body { margin: 0; padding: 0; } #box { width: 100px; height: 50px; padding: 10px; border: 5px solid #000; box-sizing: content-box; } .wide { width: 250px !important; }</style>
+</head>
+<body>
+<div id="box"></div><div id="sib" style="height: 20px;"></div>
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+const box = document.getElementById("box");
+const sib = document.getElementById("sib");
+let r = box.getBoundingClientRect();
+assertEq("initial width", r.width, 130);
+assertEq("initial height", r.height, 80);
+assertEq("offsetWidth", box.offsetWidth, 130);
+assertEq("clientWidth", box.clientWidth, 120);
+assertEq("initial sib y", sib.getBoundingClientRect().y, 80);
+
+box.classList.add("wide");
+box.style.height = "100px";
+r = box.getBoundingClientRect();
+assertEq("flushed width", r.width, 280);
+assertEq("flushed height", r.height, 130);
+assertEq("flushed sib y", sib.getBoundingClientRect().y, 130);
+console.log("DONE");
+
+</script>
+</body>
+</html>

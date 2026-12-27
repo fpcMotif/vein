@@ -1,0 +1,378 @@
+/// Browser configuration and complete Vein CLI argument parser.
+namespace vein_browser
+
+@derive(Eq, Show)
+pub struct BrowserConfig {
+    pub width: u32
+    pub height: u32
+    pub scale: f32
+    pub full_page: bool
+    pub dark_mode: bool
+    pub no_js: bool
+    pub quiet: bool
+    pub time_perf: bool
+    pub wait_ms: u64
+    pub ahem: bool
+    pub profile_dir: Option<str>
+}
+
+pub fn BrowserConfig.default() -> BrowserConfig {
+    BrowserConfig {
+        width: 1200u32
+        height: 800u32
+        scale: 1.0
+        full_page: false
+        dark_mode: false
+        no_js: false
+        quiet: false
+        time_perf: false
+        wait_ms: 10000u64
+        ahem: false
+        profile_dir: .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum CliParseError {
+    Message(str)
+}
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Open { url: str, config: BrowserConfig }
+    Shot { url: str, out_path: str, config: BrowserConfig }
+    Html { url: str, html5lib: bool, fragment: Option<str>, config: BrowserConfig }
+    DumpLayout { url: str, config: BrowserConfig }
+    DumpRects { url: str, config: BrowserConfig }
+    DumpDisplayList { url: str, config: BrowserConfig }
+    Eval { url: str, code: str, config: BrowserConfig }
+    Run { file_or_code: str, is_eval: bool, args: Vec<str> }
+    Repl
+    Test262 {
+        file: str
+        strict: bool
+        is_module: bool
+        raw: bool
+        is_async: bool
+        harness_dir: Option<str>
+        includes: Vec<str>
+    }
+    TestHtml5Tok { file: str }
+    TestHtml5Tree { file: str }
+    TestCssParse { file: str }
+    Help
+    Version
+}
+
+priv fn own_str(s: str) -> str from {} {
+    let b: [u8] = s
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        let d = (c - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_f32_simple(s: str) -> Option<f32> {
+    let b: [u8] = s
+    if b.len() == 0u64 {
+        return .None
+    }
+    let int_part: f32 = 0.0
+    let frac_part: f32 = 0.0
+    let frac_div: f32 = 1.0
+    let in_frac = false
+    let digits: u32 = 0
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 46u8 && !in_frac {
+            in_frac = true
+            continue
+        }
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        digits += 1u32
+        let d = (c - 48u8).to_f32()
+        if in_frac {
+            frac_div = frac_div * 10.0
+            frac_part += d / frac_div
+        } else {
+            int_part = int_part * 10.0 + d
+        }
+    }
+    if digits == 0u32 {
+        return .None
+    }
+    .Some(int_part + frac_part)
+}
+
+/// Parses `WxH` viewport specification (e.g. `"800x600"`).
+pub fn parse_size(spec: str) -> (u32, u32) fails { CliParseError } {
+    let b: [u8] = spec
+    let sep: Option<u64> = for i in 0u64..b.len() {
+        if b[i] == 120u8 || b[i] == 88u8 {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(x_idx) = sep else {
+        fail .Message("invalid --size '$spec': expected WxH (e.g. 800x600)")
+    }
+    let w_str = std.text.from_utf8_slice(b[0u64..x_idx]) ?? ""
+    let h_str = std.text.from_utf8_slice(b[x_idx + 1u64..b.len()]) ?? ""
+    let .Some(w) = parse_u64_strict(w_str) else {
+        fail .Message("invalid width in --size '$spec'")
+    }
+    let .Some(h) = parse_u64_strict(h_str) else {
+        fail .Message("invalid height in --size '$spec'")
+    }
+    if w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 {
+        fail .Message("size out of bounds in --size '$spec'")
+    }
+    (w.to_u32(), h.to_u32())
+}
+
+/// Parses CLI arguments (`std.os.args()` — note index 0 is the first user argument, NOT argv[0]).
+pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliParseError } {
+    if args.len() == 0u64 {
+        return .Help
+    }
+    let first = args[0]
+    if first == "-h" || first == "--help" || first == "help" {
+        return .Help
+    }
+    if first == "-v" || first == "--version" || first == "version" {
+        return .Version
+    }
+    if first == "repl" {
+        return .Repl
+    }
+
+    // `vein run [-e|--eval] FILE|CODE [ARGS...]`
+    if first == "run" {
+        if args.len() < 2u64 {
+            fail .Message("usage: vein run [-e|--eval] <file|code> [args...]")
+        }
+        let is_eval = false
+        let idx: u64 = 1u64
+        if args[idx] == "-e" || args[idx] == "--eval" {
+            is_eval = true
+            idx += 1u64
+        }
+        if idx >= args.len() {
+            fail .Message("missing script file or code after `vein run`")
+        }
+        let target = own_str(args[idx])
+        idx += 1u64
+        let rest: Vec<str> = []
+        while idx < args.len() {
+            rest.push(own_str(args[idx]))
+            idx += 1u64
+        }
+        return .Run { file_or_code: target, is_eval, args: rest }
+    }
+
+    // `vein --test262 <file> [--strict] [--module] [--raw] [--async] [--harness-dir DIR] [--include F]...`
+    if first == "--test262" || first == "test262" {
+        let file: str = ""
+        let strict = false
+        let is_module = false
+        let raw = false
+        let is_async = false
+        let harness_dir: Option<str> = .None
+        let includes: Vec<str> = []
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--strict" {
+                strict = true
+            } else if a == "--module" {
+                is_module = true
+            } else if a == "--raw" {
+                raw = true
+            } else if a == "--async" {
+                is_async = true
+            } else if a == "--harness-dir" {
+                i += 1u64
+                if i >= args.len() { fail .Message("--harness-dir requires a path") }
+                harness_dir = .Some(own_str(args[i]))
+            } else if a == "--include" {
+                i += 1u64
+                if i >= args.len() { fail .Message("--include requires a filename") }
+                includes.push(own_str(args[i]))
+            } else if file == "" {
+                file = own_str(a)
+            } else {
+                fail .Message("unexpected argument '$a' for --test262")
+            }
+            i += 1u64
+        }
+        if file == "" {
+            fail .Message("missing test file for --test262")
+        }
+        return .Test262 { file, strict, is_module, raw, is_async, harness_dir, includes }
+    }
+
+    if first == "test-html5-tok" {
+        if args.len() < 2u64 { fail .Message("usage: vein test-html5-tok <file.test>") }
+        return .TestHtml5Tok { file: own_str(args[1]) }
+    }
+    if first == "test-html5-tree" {
+        if args.len() < 2u64 { fail .Message("usage: vein test-html5-tree <file.dat>") }
+        return .TestHtml5Tree { file: own_str(args[1]) }
+    }
+    if first == "test-css-parse" {
+        if args.len() < 2u64 { fail .Message("usage: vein test-css-parse <file.json>") }
+        return .TestCssParse { file: own_str(args[1]) }
+    }
+
+    // Parse browser subcommand + shared flags in any order
+    let cfg = BrowserConfig.default()
+    let subcmd: str = "open"
+    let start_idx: u64 = 0u64
+    if first == "open" || first == "shot" || first == "screenshot" || first == "html"
+        || first == "dump-dom" || first == "dump-layout" || first == "dump-rects"
+        || first == "dump-display-list" || first == "eval"
+    {
+        subcmd = own_str(first)
+        start_idx = 1u64
+    }
+
+    let html5lib = false
+    let fragment: Option<str> = .None
+    let out_opt: Option<str> = .None
+    let positionals: Vec<str> = []
+    let i = start_idx
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "-v" || a == "--version" {
+            return .Version
+        } else if a == "--size" || a == "--viewport" {
+            i += 1u64
+            if i >= args.len() { fail .Message("$a requires WxH value") }
+            let (w, h) = parse_size(args[i])?
+            cfg.width = w
+            cfg.height = h
+        } else if a == "--scale" {
+            i += 1u64
+            if i >= args.len() { fail .Message("--scale requires a float value") }
+            let .Some(sc) = parse_f32_simple(args[i]) else {
+                fail .Message("invalid --scale '${args[i]}'")
+            }
+            if sc <= 0.0 { fail .Message("--scale must be positive") }
+            cfg.scale = sc
+        } else if a == "--full" {
+            cfg.full_page = true
+        } else if a == "--dark" {
+            cfg.dark_mode = true
+        } else if a == "--no-js" {
+            cfg.no_js = true
+        } else if a == "--quiet" || a == "-q" {
+            cfg.quiet = true
+        } else if a == "--time" {
+            cfg.time_perf = true
+        } else if a == "--ahem" {
+            cfg.ahem = true
+        } else if a == "--html5lib" {
+            html5lib = true
+        } else if a == "--fragment" {
+            i += 1u64
+            if i >= args.len() { fail .Message("--fragment requires a context tag") }
+            fragment = .Some(own_str(args[i]))
+        } else if a == "--wait" {
+            i += 1u64
+            if i >= args.len() { fail .Message("--wait requires milliseconds") }
+            let .Some(ms) = parse_u64_strict(args[i]) else {
+                fail .Message("invalid --wait '${args[i]}'")
+            }
+            cfg.wait_ms = ms
+        } else if a == "--profile" {
+            i += 1u64
+            if i >= args.len() { fail .Message("--profile requires a directory path") }
+            cfg.profile_dir = .Some(own_str(args[i]))
+        } else if a == "-o" || a == "--out" {
+            i += 1u64
+            if i >= args.len() { fail .Message("$a requires an output file path") }
+            out_opt = .Some(own_str(args[i]))
+        } else {
+            positionals.push(own_str(a))
+        }
+        i += 1u64
+    }
+
+    if subcmd == "shot" || subcmd == "screenshot" {
+        if positionals.len() == 0u64 {
+            fail .Message("usage: vein shot <url|file> [out.png]")
+        }
+        let url = own_str(positionals[0])
+        let out_path = if out_opt is .Some(p) {
+            p
+        } else if positionals.len() >= 2u64 {
+            own_str(positionals[1])
+        } else {
+            "shot.png"
+        }
+        return .Shot { url, out_path, config: cfg }
+    }
+    if subcmd == "html" || subcmd == "dump-dom" {
+        if positionals.len() == 0u64 {
+            fail .Message("usage: vein $subcmd [--html5lib] <url|file>")
+        }
+        return .Html { url: own_str(positionals[0]), html5lib, fragment, config: cfg }
+    }
+    if subcmd == "dump-layout" {
+        if positionals.len() == 0u64 {
+            fail .Message("usage: vein dump-layout <url|file>")
+        }
+        return .DumpLayout { url: own_str(positionals[0]), config: cfg }
+    }
+    if subcmd == "dump-rects" {
+        if positionals.len() == 0u64 {
+            fail .Message("usage: vein dump-rects <url|file>")
+        }
+        return .DumpRects { url: own_str(positionals[0]), config: cfg }
+    }
+    if subcmd == "dump-display-list" {
+        if positionals.len() == 0u64 {
+            fail .Message("usage: vein dump-display-list <url|file>")
+        }
+        return .DumpDisplayList { url: own_str(positionals[0]), config: cfg }
+    }
+    if subcmd == "eval" {
+        if positionals.len() < 2u64 {
+            fail .Message("usage: vein eval <url|file> <js-code>")
+        }
+        return .Eval { url: own_str(positionals[0]), code: own_str(positionals[1]), config: cfg }
+    }
+
+    // Default: open URL
+    if positionals.len() == 0u64 {
+        return .Help
+    }
+    .Open { url: own_str(positionals[0]), config: cfg }
+}
+
+/// Returns concise CLI usage help text.
+pub fn usage_text() -> str {
+    "Vein Pure-Blood Browser & JS/Node Runtime v0.1.0\n\nUsage:\n  vein [URL] [options]                  Open page\n  vein shot URL [FILE] [options]        Save PNG/PPM screenshot\n  vein html|dump-dom URL [--html5lib]   Print DOM / HTML\n  vein dump-layout URL [--ahem]         Print layout + stacking context tree\n  vein dump-rects URL [--ahem]          Print element bounding rects JSON\n  vein dump-display-list URL            Print display list commands\n  vein eval URL CODE                    Evaluate JS in page context\n  vein run [-e|--eval] FILE|CODE [ARGS] Run JS/Node script\n  vein repl                             Interactive JS REPL\n  vein --test262 FILE [flags]           Run Test262 case\n  vein test-html5-tok|test-html5-tree|test-css-parse FILE\n\nOptions:\n  --size WxH      Viewport size (default 1200x800)\n  --scale F       Device pixel ratio (default 1.0)\n  --full          Full-page screenshot\n  --dark          Prefer dark color scheme\n  --no-js         Disable JavaScript execution\n  --ahem          Use deterministic Ahem square-glyph font metrics\n  --wait MS       Max wait timeout in ms (default 10000)\n  --profile DIR   Persistent cookies & storage profile directory\n  --quiet         Suppress diagnostics\n  --time          Print timing breakdown\n"
+}

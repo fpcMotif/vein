@@ -1,0 +1,620 @@
+/// Core layout box types, `BoxId` handles, `LayoutStyle`, `LayoutBox`, `LayoutTree`,
+/// and shared CSS length / box-sizing / subtree-shift utilities.
+namespace vein_layout
+
+/// Compact 4-byte typed handle indexing into `LayoutTree.boxes`.
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct BoxId {
+    pub raw: u32
+}
+
+@inline
+pub fn BoxId.new(raw: u32) -> BoxId {
+    BoxId { raw: raw }
+}
+
+@inline
+pub fn BoxId.index(id: BoxId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Structural kind of a box in the CSS Box Tree.
+@derive(Copy, Eq, Hash, Show)
+pub enum BoxKind {
+    Viewport
+    Block
+    Inline
+    InlineBlock
+    Flex
+    Grid
+    Table
+    TableRow
+    TableCell
+    AnonymousBlock
+    TextRun
+}
+
+/// Canonical Ladybird-style kind label used by `dump_layout_tree`.
+pub fn BoxKind.dump_name(kind: BoxKind) -> str {
+    match kind {
+        .Viewport => "Viewport"
+        .Block => "BlockContainer"
+        .AnonymousBlock => "BlockContainer"
+        .InlineBlock => "BlockContainer"
+        .Inline => "InlineContainer"
+        .Flex => "FlexContainer"
+        .Grid => "GridContainer"
+        .Table => "TableContainer"
+        .TableRow => "TableRow"
+        .TableCell => "TableCell"
+        .TextRun => "TextRun"
+    }
+}
+
+/// Formatting context established by a layout box.
+@derive(Copy, Eq, Hash, Show)
+pub enum FormattingContext {
+    None
+    Bfc
+    Ffc
+    Gfc
+    Tfc
+}
+
+/// A single positioned glyph run inside a laid-out line box.
+@derive(Eq, Show)
+pub struct TextFragment {
+    pub text: str
+    pub rect: vein_core.Rect
+    pub font_size: f32
+    pub baseline: f32
+    pub node_id: Option<vein_dom.NodeId>
+}
+
+/// A single laid-out line box containing one or more text fragments.
+@derive(Eq, Show)
+pub struct LineFragment {
+    pub rect: vein_core.Rect
+    pub baseline: f32
+    pub fragments: Vec<TextFragment>
+}
+
+/// Named rectangular area parsed from `grid-template-areas` (1-based inclusive start, exclusive end).
+@derive(Eq, Show)
+pub struct GridAreaDef {
+    pub name: str
+    pub row_start: u32
+    pub row_end: u32
+    pub col_start: u32
+    pub col_end: u32
+}
+
+/// Layout-relevant style bundle wrapping `vein_css.ComputedStyle` plus optional
+/// grid-area / table layout fields.
+@derive(Eq, Show)
+pub struct LayoutStyle {
+    pub css: vein_css.ComputedStyle
+    pub grid_template_areas: Vec<GridAreaDef>
+    pub grid_area: Option<str>
+    pub border_spacing: f32
+    pub border_collapse: bool
+}
+
+/// Converts `Vec<Vec<str>>` parsed by `vein_css` into rectangular `GridAreaDef` descriptors.
+priv fn grid_areas_from_rows(rows: [Vec<str>]) -> Vec<GridAreaDef> {
+    let defs: Vec<GridAreaDef> = []
+    for r in 0..rows.len() {
+        let row_num = (r + 1).to_u32()
+        for c in 0..rows[r].len() {
+            let col_num = (c + 1).to_u32()
+            let token = rows[r][c]
+            if token != "." && token != "" {
+                let found = for d in 0..defs.len() {
+                    if defs[d].name == token {
+                        if row_num < defs[d].row_start { defs[d].row_start = row_num }
+                        if row_num + 1 > defs[d].row_end { defs[d].row_end = row_num + 1 }
+                        if col_num < defs[d].col_start { defs[d].col_start = col_num }
+                        if col_num + 1 > defs[d].col_end { defs[d].col_end = col_num + 1 }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    let bytes: [u8] = token
+                    let owned = std.text.from_utf8_slice(bytes) ?? ""
+                    defs.push(GridAreaDef {
+                        name: move owned,
+                        row_start: row_num,
+                        row_end: row_num + 1,
+                        col_start: col_num,
+                        col_end: col_num + 1,
+                    })
+                }
+            }
+        }
+    }
+    defs
+}
+
+/// Wraps a `vein_css.ComputedStyle`, automatically wiring `grid_template_areas`,
+/// `grid_area`, and `border_collapse`.
+pub fn LayoutStyle.from_computed(move css: vein_css.ComputedStyle) -> LayoutStyle {
+    let areas = grid_areas_from_rows(css.grid_template_areas.view_of())
+    let area_opt: Option<str> = if css.grid_area is .Some(a) {
+        let bytes: [u8] = a
+        .Some(std.text.from_utf8_slice(bytes) ?? "")
+    } else {
+        .None
+    }
+    let collapse = css.border_collapse is .Collapse
+    LayoutStyle {
+        css: move css,
+        grid_template_areas: move areas,
+        grid_area: move area_opt,
+        border_spacing: 0.0,
+        border_collapse: collapse,
+    }
+}
+
+/// Returns a default `display: block` `LayoutStyle` (convenient for direct layout tests).
+pub fn LayoutStyle.block() -> LayoutStyle {
+    let s = vein_css.ComputedStyle.initial()
+    s.display = .Block
+    LayoutStyle.from_computed(move s)
+}
+
+/// Returns a default `display: inline` `LayoutStyle`.
+pub fn LayoutStyle.inline_default() -> LayoutStyle {
+    LayoutStyle.from_computed(vein_css.ComputedStyle.initial())
+}
+
+/// One node in the Box / Fragment tree.
+/// After layout, `content_rect` holds the box's final **viewport-absolute** content box.
+pub struct LayoutBox {
+    pub id: BoxId
+    pub node_id: Option<vein_dom.NodeId>
+    pub pseudo: u8 // 0 = normal, 1 = ::before, 2 = ::after
+    pub kind: BoxKind
+    pub fc: FormattingContext
+    pub style: LayoutStyle
+    pub text: str
+    pub parent: Option<BoxId>
+    pub children: Vec<BoxId>
+    pub content_rect: vein_core.Rect
+    pub padding: vein_core.Edges
+    pub border: vein_core.Edges
+    pub margin: vein_core.Edges
+    pub text_lines: Vec<LineFragment>
+    pub z_index: vein_css.ZIndex
+    pub is_stacking_context: bool
+    pub overflow_clip: bool
+    pub is_visible: bool
+    pub opacity: f32
+    pub rel_dx: f32
+    pub rel_dy: f32
+}
+
+/// Returns the padding box (`content_rect` outset by `padding`).
+@inline
+pub fn LayoutBox.padding_box(b: LayoutBox) -> vein_core.Rect {
+    b.content_rect.outset(b.padding)
+}
+
+/// Returns the border box (`padding_box` outset by `border`, matching DOM `getBoundingClientRect()`).
+@inline
+pub fn LayoutBox.border_box(b: LayoutBox) -> vein_core.Rect {
+    b.content_rect.outset(b.padding).outset(b.border)
+}
+
+/// Returns the margin box (`border_box` outset by `margin`).
+@inline
+pub fn LayoutBox.margin_box(b: LayoutBox) -> vein_core.Rect {
+    b.content_rect.outset(b.padding).outset(b.border).outset(b.margin)
+}
+
+/// Returns `true` if `b` is out-of-flow positioned (`position: absolute` or `fixed`).
+@inline
+pub fn LayoutBox.is_out_of_flow(b: LayoutBox) -> bool {
+    b.style.css.position is .Absolute | .Fixed
+}
+
+/// Returns `true` if `b` is floated (and not out-of-flow positioned).
+@inline
+pub fn LayoutBox.is_float(b: LayoutBox) -> bool {
+    !b.is_out_of_flow() && !(b.style.css.float_mode is .None)
+}
+
+/// Returns `true` if `b` establishes a new Block Formatting Context.
+pub fn LayoutBox.establishes_bfc(b: LayoutBox) -> bool {
+    if b.kind is .Viewport | .InlineBlock | .TableCell | .Table {
+        return true
+    }
+    if b.fc is .Bfc | .Ffc | .Gfc | .Tfc {
+        return true
+    }
+    if b.is_out_of_flow() || b.is_float() {
+        return true
+    }
+    if !(b.style.css.overflow_x is .Visible) || !(b.style.css.overflow_y is .Visible) {
+        return true
+    }
+    false
+}
+
+/// Arena-indexed CSS Box & Fragment tree.
+pub struct LayoutTree {
+    pub boxes: Vec<LayoutBox>
+    pub root: BoxId
+    pub viewport: vein_core.Size
+    pub ahem: bool
+    pub node_to_box: Map<u32, BoxId>
+}
+
+/// Creates a new `LayoutTree` with an initial `Viewport` box at `BoxId(0)`.
+pub fn LayoutTree.new(viewport: vein_core.Size, ahem: bool) -> LayoutTree {
+    let vp_style = LayoutStyle.block()
+    vp_style.css.width = .Px(viewport.w)
+    vp_style.css.height = .Px(viewport.h)
+    let boxes: Vec<LayoutBox> = Vec.with_capacity(64)
+    boxes.push(LayoutBox {
+        id: BoxId { raw: 0 },
+        node_id: .None,
+        pseudo: 0,
+        kind: .Viewport,
+        fc: .Bfc,
+        style: move vp_style,
+        text: "",
+        parent: .None,
+        children: [],
+        content_rect: vein_core.Rect.new(0.0, 0.0, viewport.w, viewport.h),
+        padding: vein_core.Edges.zero(),
+        border: vein_core.Edges.zero(),
+        margin: vein_core.Edges.zero(),
+        text_lines: [],
+        z_index: .Auto,
+        is_stacking_context: true,
+        overflow_clip: false,
+        is_visible: true,
+        opacity: 1.0,
+        rel_dx: 0.0,
+        rel_dy: 0.0,
+    })
+    LayoutTree {
+        boxes: move boxes,
+        root: BoxId { raw: 0 },
+        viewport: viewport,
+        ahem: ahem,
+        node_to_box: Map.new(),
+    }
+}
+
+@inline
+pub fn LayoutTree.len(tree: LayoutTree) -> u64 {
+    tree.boxes.len()
+}
+
+@inline
+pub fn LayoutTree.box_view(tree: LayoutTree, id: BoxId) -> view LayoutBox from { tree } {
+    tree.boxes[id.raw.to_u64()]
+}
+
+@inline
+pub fn LayoutTree.get_view(tree: LayoutTree, id: BoxId) -> Option<view LayoutBox> {
+    let idx = id.raw.to_u64()
+    if idx < tree.boxes.len() {
+        .Some(tree.boxes[idx])
+    } else {
+        .None
+    }
+}
+
+/// Looks up the primary `BoxId` generated for DOM node `nid`, if any.
+pub fn LayoutTree.box_for_node(tree: LayoutTree, nid: vein_dom.NodeId) -> Option<BoxId> {
+    if tree.node_to_box.get_view(nid.raw) is .Some(bid) {
+        .Some(BoxId { raw: bid.raw })
+    } else {
+        .None
+    }
+}
+
+/// Allocates a new `LayoutBox` inside `tree` and returns its `BoxId`.
+pub fn LayoutTree.alloc_box(
+    mut tree: LayoutTree,
+    node_id: Option<vein_dom.NodeId>,
+    kind: BoxKind,
+    move style: LayoutStyle,
+    text: str,
+) -> BoxId {
+    let raw = tree.boxes.len().to_u32()
+    let id = BoxId { raw: raw }
+    let z = style.css.z_index
+    let op = style.css.opacity
+    let vis = style.css.visibility is .Visible
+    let clip = !(style.css.overflow_x is .Visible) || !(style.css.overflow_y is .Visible)
+    let is_sc = !(op >= 1.0)
+        || (!(style.css.position is .Static) && !(z is .Auto))
+        || (kind is .Viewport)
+    let fc: FormattingContext = match kind {
+        .Viewport => .Bfc
+        .Flex => .Ffc
+        .Grid => .Gfc
+        .Table => .Tfc
+        .InlineBlock => .Bfc
+        .TableCell => .Bfc
+        _ => {
+            if !(style.css.position is .Static | .Relative | .Sticky)
+                || !(style.css.float_mode is .None)
+                || clip
+            {
+                .Bfc
+            } else {
+                .None
+            }
+        }
+    }
+    let bytes: [u8] = text
+    let owned_text = if bytes.len() == 0 { "" } else { std.text.from_utf8_slice(bytes) ?? "" }
+    tree.boxes.push(LayoutBox {
+        id: id,
+        node_id: node_id,
+        pseudo: 0,
+        kind: kind,
+        fc: fc,
+        style: move style,
+        text: move owned_text,
+        parent: .None,
+        children: [],
+        content_rect: vein_core.Rect.zero(),
+        padding: vein_core.Edges.zero(),
+        border: vein_core.Edges.zero(),
+        margin: vein_core.Edges.zero(),
+        text_lines: [],
+        z_index: z,
+        is_stacking_context: is_sc,
+        overflow_clip: clip,
+        is_visible: vis,
+        opacity: op,
+        rel_dx: 0.0,
+        rel_dy: 0.0,
+    })
+    if node_id is .Some(nid) {
+        if !(tree.node_to_box.contains(nid.raw)) {
+            tree.node_to_box.insert(nid.raw, id)
+        }
+    }
+    id
+}
+
+/// Appends `child` to `parent` in `tree` and sets `child.parent`.
+pub fn LayoutTree.add_child(mut tree: LayoutTree, parent: BoxId, child: BoxId) {
+    tree.boxes[child.raw.to_u64()].parent = .Some(parent)
+    tree.boxes[parent.raw.to_u64()].children.push(child)
+}
+
+// ============================================================================
+// Shared Geometry, Length Resolution & Subtree Shift Helpers
+// ============================================================================
+
+@inline
+pub fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline
+pub fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline
+pub fn f32_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Resolves a `LengthVal` against `cb_base` if definite, else `.None`.
+/// Note: when `pct_definite` is `false`, `Percent` and `Calc` with non-zero percent return `.None`
+/// (per CSS 2.2 §10.5 for percentage heights inside an `auto`-height containing block!).
+@inline
+priv fn resolve_len_checked(lv: vein_css.LengthVal, cb_base: f32, pct_definite: bool) -> Option<f32> {
+    match lv {
+        .Px(px) => .Some(px)
+        .Percent(pct) => {
+            if pct_definite { .Some((pct / 100.0) * cb_base) } else { .None }
+        }
+        .Calc { px, percent } => {
+            if percent == 0.0 {
+                .Some(px)
+            } else if pct_definite {
+                .Some(px + (percent / 100.0) * cb_base)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Resolves padding edges against containing block width (CSS percentages on padding always use CB width!).
+priv fn resolve_padding_edges(pad: vein_css.EdgeLengths, cb_w: f32) -> vein_core.Edges {
+    vein_core.Edges.new(
+        f32_max(0.0, pad.top.resolve_or(cb_w, 0.0)),
+        f32_max(0.0, pad.right.resolve_or(cb_w, 0.0)),
+        f32_max(0.0, pad.bottom.resolve_or(cb_w, 0.0)),
+        f32_max(0.0, pad.left.resolve_or(cb_w, 0.0)),
+    )
+}
+
+/// Resolves effective border widths (zeroing any side whose `border-style` is `None` or `Hidden`).
+priv fn resolve_border_edges(css: vein_css.ComputedStyle) -> vein_core.Edges {
+    let t = if css.border_style.top is .None | .Hidden { 0.0 } else { f32_max(0.0, css.border_width.top) }
+    let r = if css.border_style.right is .None | .Hidden { 0.0 } else { f32_max(0.0, css.border_width.right) }
+    let b = if css.border_style.bottom is .None | .Hidden { 0.0 } else { f32_max(0.0, css.border_width.bottom) }
+    let l = if css.border_style.left is .None | .Hidden { 0.0 } else { f32_max(0.0, css.border_width.left) }
+    vein_core.Edges.new(t, r, b, l)
+}
+
+/// Resolves margin edges against containing block width (`Auto` -> `0.0`).
+priv fn resolve_margin_edges(m: vein_css.EdgeLengths, cb_w: f32) -> vein_core.Edges {
+    vein_core.Edges.new(
+        m.top.resolve_or(cb_w, 0.0),
+        m.right.resolve_or(cb_w, 0.0),
+        m.bottom.resolve_or(cb_w, 0.0),
+        m.left.resolve_or(cb_w, 0.0),
+    )
+}
+
+/// Converts a specified CSS width into a **content-box** width honoring `box-sizing`.
+@inline
+priv fn specified_to_content_w(spec_w: f32, box_sizing: vein_css.BoxSizing, pad: vein_core.Edges, border: vein_core.Edges) -> f32 {
+    if box_sizing is .BorderBox {
+        f32_max(0.0, spec_w - pad.horizontal() - border.horizontal())
+    } else {
+        f32_max(0.0, spec_w)
+    }
+}
+
+/// Converts a specified CSS height into a **content-box** height honoring `box-sizing`.
+@inline
+priv fn specified_to_content_h(spec_h: f32, box_sizing: vein_css.BoxSizing, pad: vein_core.Edges, border: vein_core.Edges) -> f32 {
+    if box_sizing is .BorderBox {
+        f32_max(0.0, spec_h - pad.vertical() - border.vertical())
+    } else {
+        f32_max(0.0, spec_h)
+    }
+}
+
+/// Clamps content width `w` by `min-width` and `max-width` (honoring `box-sizing`).
+priv fn clamp_content_width(
+    w: f32,
+    css: vein_css.ComputedStyle,
+    cb_w: f32,
+    pad: vein_core.Edges,
+    border: vein_core.Edges,
+) -> f32 {
+    let out = f32_max(0.0, w)
+    if resolve_len_checked(css.max_width, cb_w, true) is .Some(mx) {
+        let mx_c = specified_to_content_w(mx, css.box_sizing, pad, border)
+        if out > mx_c {
+            out = mx_c
+        }
+    }
+    if resolve_len_checked(css.min_width, cb_w, true) is .Some(mn) {
+        let mn_c = specified_to_content_w(mn, css.box_sizing, pad, border)
+        if out < mn_c {
+            out = mn_c
+        }
+    }
+    out
+}
+
+/// Clamps content height `h` by `min-height` and `max-height` (honoring `box-sizing`).
+priv fn clamp_content_height(
+    h: f32,
+    css: vein_css.ComputedStyle,
+    cb_h: f32,
+    cb_h_definite: bool,
+    pad: vein_core.Edges,
+    border: vein_core.Edges,
+) -> f32 {
+    let out = f32_max(0.0, h)
+    if resolve_len_checked(css.max_height, cb_h, cb_h_definite) is .Some(mx) {
+        let mx_c = specified_to_content_h(mx, css.box_sizing, pad, border)
+        if out > mx_c {
+            out = mx_c
+        }
+    }
+    if resolve_len_checked(css.min_height, cb_h, cb_h_definite) is .Some(mn) {
+        let mn_c = specified_to_content_h(mn, css.box_sizing, pad, border)
+        if out < mn_c {
+            out = mn_c
+        }
+    }
+    out
+}
+
+/// Translates `box_id` and its entire laid-out descendant subtree (including `text_lines`
+/// and `TextFragment` rects) by `(dx, dy)` iteratively without recursion.
+pub fn shift_subtree(mut tree: LayoutTree, box_id: BoxId, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 {
+        return
+    }
+    let stack: Vec<BoxId> = [box_id]
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? box_id
+        let idx = cur.raw.to_u64()
+        tree.boxes[idx].content_rect.x += dx
+        tree.boxes[idx].content_rect.y += dy
+        for li in 0..tree.boxes[idx].text_lines.len() {
+            tree.boxes[idx].text_lines[li].rect.x += dx
+            tree.boxes[idx].text_lines[li].rect.y += dy
+            for fi in 0..tree.boxes[idx].text_lines[li].fragments.len() {
+                tree.boxes[idx].text_lines[li].fragments[fi].rect.x += dx
+                tree.boxes[idx].text_lines[li].fragments[fi].rect.y += dy
+            }
+        }
+        let n_ch = tree.boxes[idx].children.len()
+        for ci in 0..n_ch {
+            let child_id = tree.boxes[idx].children[ci]
+            // Do not shift `position: fixed` descendants when a scrolling/relative ancestor shifts.
+            if !(tree.boxes[child_id.raw.to_u64()].style.css.position is .Fixed) {
+                stack.push(child_id)
+            }
+        }
+    }
+}
+
+/// Parses `grid-template-areas` string rows (e.g. `["hdr hdr", "nav main", "ftr ftr"]`)
+/// into rectangular `GridAreaDef` descriptors.
+pub fn parse_grid_template_areas(rows: [str]) -> Vec<GridAreaDef> {
+    let defs: Vec<GridAreaDef> = []
+    for r in 0..rows.len() {
+        let row_num = (r + 1).to_u32()
+        let bytes: [u8] = rows[r]
+        let n = bytes.len()
+        let i: u64 = 0
+        let col_num: u32 = 1
+        while i < n {
+            while i < n && (bytes[i] == 32 || bytes[i] == 9) {
+                i += 1
+            }
+            let start = i
+            while i < n && bytes[i] != 32 && bytes[i] != 9 {
+                i += 1
+            }
+            if i > start {
+                let slice: view str = rows[r][start..i]
+                let token = std.text.from_utf8_slice(slice) ?? ""
+                if token != "." && token != "" {
+                    let found = for d in 0..defs.len() {
+                        if defs[d].name == token {
+                            if row_num < defs[d].row_start { defs[d].row_start = row_num }
+                            if row_num + 1 > defs[d].row_end { defs[d].row_end = row_num + 1 }
+                            if col_num < defs[d].col_start { defs[d].col_start = col_num }
+                            if col_num + 1 > defs[d].col_end { defs[d].col_end = col_num + 1 }
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !found {
+                        defs.push(GridAreaDef {
+                            name: move token,
+                            row_start: row_num,
+                            row_end: row_num + 1,
+                            col_start: col_num,
+                            col_end: col_num + 1,
+                        })
+                    }
+                }
+                col_num += 1
+            }
+        }
+    }
+    defs
+}

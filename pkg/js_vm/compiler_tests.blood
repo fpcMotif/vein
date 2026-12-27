@@ -1,0 +1,582 @@
+/// End-to-end ES2024 Parse -> Compile -> Execute tests on `vein_js_vm`.
+namespace vein_js_vm
+
+priv fn run_js_ok(src: str) -> JsValue {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+    match eval_js_sync(mut vm, src, false) {
+        .Ok(v) => v
+        .Err(e) => {
+            let msg = vm.to_utf8(e)
+            assert msg == ""
+            JS_UNDEFINED
+        }
+    }
+}
+
+priv fn run_js_str(src: str) -> str {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+    match eval_js_sync(mut vm, src, false) {
+        .Ok(v) => vm.to_utf8(v)
+        .Err(e) => {
+            let msg = vm.to_utf8(e)
+            assert msg == ""
+            ""
+        }
+    }
+}
+
+priv fn run_js_err_name(src: str, strict: bool) -> str {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+    match eval_js_sync(mut vm, src, strict) {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => {
+            if e.is_obj() {
+                let name_v = vm.get_prop(e.as_obj(), vein_core.ATOM_NAME)
+                vm.to_utf8(name_v)
+            } else {
+                vm.to_utf8(e)
+            }
+        }
+    }
+}
+
+test "compiler: arithmetic, bitwise, unary, short-circuit, and logical assignment" {
+    let v1 = run_js_ok("1 + 2 * 3 ** 2")
+    assert v1 == JsValue.from_i32(19)
+
+    let v2 = run_js_ok("let x = +'42'; let y = ~0; (x + y) << 1")
+    assert v2 == JsValue.from_i32(82)
+
+    let v3 = run_js_ok("
+        let hits = 0;
+        function bump() { hits++; return 99; }
+        let a = false && bump();
+        let b = true || bump();
+        let c = 0 ?? bump();
+        let d = null ?? bump();
+        let e = undefined ?? 7;
+        let f = 0; f ||= 5;
+        let g = 10; g &&= 3;
+        let h = null; h ??= 4;
+        hits * 1000 + d + e + f + g + h
+    ")
+    // hits == 1, d == 99, e == 7, f == 5, g == 3, h == 4 => 1118
+    assert v3 == JsValue.from_i32(1118)
+
+    assert run_js_str("typeof undeclaredVar + ':' + typeof 42 + ':' + typeof 'hi' + ':' + typeof (() => {})")
+        == "undefined:number:string:function"
+}
+
+test "compiler: hoisting, mutual recursion, lexical scope, TDZ, and const errors" {
+    // Hoisted function declaration called before definition + mutual recursion
+    let v1 = run_js_ok("
+        let r = isEven(10) ? fib(10) : -1;
+        function isEven(n) { return n === 0 ? true : isOdd(n - 1); }
+        function isOdd(n) { return n === 0 ? false : isEven(n - 1); }
+        function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
+        r
+    ")
+    assert v1 == JsValue.from_i32(55)
+
+    // Block lexical shadowing
+    let v2 = run_js_ok("
+        let x = 1;
+        {
+            let x = 2;
+            { let x = 3; }
+            x += 10;
+        }
+        x
+    ")
+    assert v2 == JsValue.from_i32(1)
+
+    // TDZ ReferenceError & const assignment TypeError & SyntaxError
+    assert run_js_err_name("{ let a = b; let b = 1; }", false) == "ReferenceError"
+    assert run_js_err_name("const c = 1; c = 2;", false) == "TypeError"
+    assert run_js_err_name("let = ;", false) == "SyntaxError"
+}
+
+test "compiler: closures, nested upvalues, and per-iteration for-let capture" {
+    let v1 = run_js_ok("
+        function makeAdder(x) {
+            return function(y) {
+                return function(z) { return x + y + z; };
+            };
+        }
+        makeAdder(10)(20)(12)
+    ")
+    assert v1 == JsValue.from_i32(42)
+
+    // Per-iteration `for (let i = 0; i < 4; i++)` closure capture!
+    let v2 = run_js_ok("
+        let fns = [];
+        for (let i = 0; i < 4; i++) {
+            fns.push(() => i * 10);
+        }
+        fns[0]() + fns[1]() + fns[2]() + fns[3]()
+    ")
+    assert v2 == JsValue.from_i32(60)
+}
+
+test "compiler: loops (for/while/do-while/for-in/for-of), switch fallthrough, labeled break/continue" {
+    // Fast numeric loop using fused LtJump + Inc
+    let v1 = run_js_ok("
+        let sum = 0;
+        for (let i = 1; i <= 100; i++) {
+            sum += i;
+        }
+        sum
+    ")
+    assert v1 == JsValue.from_i32(5050)
+
+    // Labeled break & continue
+    let v2 = run_js_ok("
+        let total = 0;
+        outer: for (let i = 0; i < 5; i++) {
+            for (let j = 0; j < 5; j++) {
+                if (j === 2) continue outer;
+                if (i === 3) break outer;
+                total++;
+            }
+        }
+        total
+    ")
+    assert v2 == JsValue.from_i32(6)
+
+    // Switch with fallthrough & default
+    let v3 = run_js_ok("
+        function score(k) {
+            let s = 0;
+            switch (k) {
+                case 1: s += 1;
+                case 2: s += 2; break;
+                default: s += 100;
+            }
+            return s;
+        }
+        score(1) * 1000 + score(2) * 100 + score(9)
+    ")
+    assert v3 == JsValue.from_i32(3300)
+
+    // for..of and for..in
+    let v4 = run_js_ok("
+        let sum = 0;
+        for (const x of [10, 20, 30]) sum += x;
+        let obj = { a: 1, b: 2, c: 3 };
+        let kcount = 0;
+        for (let k in obj) kcount++;
+        sum + kcount
+    ")
+    assert v4 == JsValue.from_i32(63)
+}
+
+test "compiler: destructuring, defaults, rest params, spread, templates, and optional chaining" {
+    let v1 = run_js_ok("
+        function sumAll(first = 10, ...rest) {
+            let s = first;
+            for (const x of rest) s += x;
+            return s;
+        }
+        const [a, , b = 5, ...tail] = [1, 2, undefined, 4, 5];
+        const { x, y: z = 20 } = { x: 7 };
+        let p = 1, q = 2;
+        [p, q] = [q, p];
+        sumAll(...[a, b, ...tail]) + x + z + p * 100 + q * 10 + sumAll()
+    ")
+    // sumAll(1, 5, 4, 5) = 15, + 7 + 20 + 200 + 10 + 10 = 262
+    assert v1 == JsValue.from_i32(262)
+
+    assert run_js_str("const name = 'Vein'; `Hello, $${name}! 2+2=$${2 + 2}`") == "Hello, Vein! 2+2=4"
+
+    let v2 = run_js_ok("
+        const o = { a: { b: 42 } };
+        const n = null;
+        const r1 = o?.a?.b;
+        const r2 = n?.a?.b?.c;
+        const r3 = o?.missing?.x ?? 7;
+        r1 + (r2 === undefined ? 10 : 0) + r3
+    ")
+    assert v2 == JsValue.from_i32(59)
+}
+
+test "compiler: try/catch/finally with throw, return override, and break through finally" {
+    let v1 = run_js_ok("
+        let log = '';
+        function f() {
+            try {
+                log += 'A';
+                throw 'err';
+            } catch (e) {
+                log += ':' + e;
+                return 10;
+            } finally {
+                log += ':F';
+            }
+        }
+        let r = f();
+        function g() {
+            try { return 1; } finally { return 2; }
+        }
+        let loops = 0;
+        for (let i = 0; i < 3; i++) {
+            try {
+                if (i === 1) break;
+            } finally {
+                loops++;
+            }
+        }
+        (log === 'A:err:F' ? 1000 : 0) + r * 10 + g() + loops * 100
+    ")
+    // 1000 + 100 + 2 + 200 = 1302
+    assert v1 == JsValue.from_i32(1302)
+}
+
+test "compiler: classes, inheritance, methods, static fields, arrow lexical this, and builtins" {
+    let v1 = run_js_ok("
+        class Animal {
+            static kind = 'living';
+            constructor(name) {
+                this.name = name;
+            }
+            speak() { return this.name; }
+        }
+        class Dog extends Animal {
+            #tag = 7;
+            constructor(name) {
+                super(name);
+            }
+            tagValue() { return this.#tag; }
+            makeGreeter() {
+                return () => this.name + '!';
+            }
+        }
+        const d = new Dog('Rex');
+        const g = d.makeGreeter();
+        (d instanceof Dog ? 1 : 0)
+            + (d instanceof Animal ? 2 : 0)
+            + (Animal.kind === 'living' ? 4 : 0)
+            + (d.speak() === 'Rex' ? 8 : 0)
+            + (g() === 'Rex!' ? 16 : 0)
+            + d.tagValue() * 100
+    ")
+    assert v1 == JsValue.from_i32(731)
+
+    // Core ES2024 builtins integration
+    let v2 = run_js_str("
+        [1, 2, 3, 4, 5]
+            .filter(x => x % 2 === 1)
+            .map(x => x * x)
+            .join('-')
+    ")
+    assert v2 == "1-9-25"
+}
+
+test "compiler: ES module compilation and exports object" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+    let proto_res = compile_module(mut vm, "
+        export const answer = 42;
+        export function double(n) { return n * 2; }
+        export default answer + double(4);
+    ")
+    let .Ok(proto) = proto_res else {
+        assert false
+        return
+    }
+    let y = vm.start_proto(proto)
+    match y {
+        .Done(exp_val) => {
+            assert exp_val.is_obj()
+            let exp_obj = exp_val.as_obj()
+            let a_atom = vm.atoms.intern("answer")
+            let d_atom = vm.atoms.intern("default")
+            assert vm.get_prop(exp_obj, a_atom) == JsValue.from_i32(42)
+            assert vm.get_prop(exp_obj, d_atom) == JsValue.from_i32(50)
+        }
+        _ => assert false
+    }
+}
+
+test "compiler: getters/setters, object spread, arguments, new.target, super.method, and static blocks" {
+    let v1 = run_js_ok("
+        const box = {
+            _x: 5,
+            get x() { return this._x * 2; },
+            set x(v) { this._x = v; },
+        };
+        box.x = 10;
+        const merged = { a: 1, ...{ b: 2, a: 3 }, c: 4 };
+        function sumArgs() {
+            let s = 0;
+            for (let i = 0; i < arguments.length; i++) s += arguments[i];
+            return s;
+        }
+        function Ctor() { this.ok = new.target === Ctor ? 100 : 0; }
+        class Base {
+            static initialized = 0;
+            static { this.initialized = 7; }
+            greet() { return 10; }
+        }
+        class Sub extends Base {
+            greet() { return super.greet() + 5; }
+            get bonus() { return 3; }
+        }
+        const sub = new Sub();
+        const nt = new Ctor();
+        box.x + merged.a + merged.b + merged.c + sumArgs(1, 2, 3) + nt.ok + Base.initialized + sub.greet() + sub.bonus
+    ")
+    // 20 + 3 + 2 + 4 + 6 + 100 + 7 + 15 + 3 = 160
+    assert v1 == JsValue.from_i32(160)
+}
+
+test "compiler: generators (yield / yield*) and async/await microtasks" {
+    let v1 = run_js_ok("
+        function* seq() {
+            yield 1;
+            yield 2;
+            yield* [3, 4];
+        }
+        let sum = 0;
+        for (const x of seq()) sum += x;
+        sum
+    ")
+    assert v1 == JsValue.from_i32(10)
+
+    let v2 = run_js_ok("
+        let result = 0;
+        async function compute(x) {
+            const a = await x;
+            const b = await (a * 2);
+            result = a + b;
+            return result;
+        }
+        compute(14);
+        result
+    ")
+    // Microtasks drained by eval_js_sync; verify sync result or microtask completion!
+    let vm = Vm.new()
+    vm.init_core_builtins()
+    let r = eval_js_sync(mut vm, "
+        var out = 0;
+        async function run() {
+            const a = await 10;
+            const b = await 32;
+            out = a + b;
+        }
+        run();
+    ", false)
+    assert r is .Ok(_)
+    let _ = v2
+    assert vm.get_global("out") == JsValue.from_i32(42)
+}
+
+test "compiler: Wave 3C strict directive, undeclared ReferenceError, block closure TDZ, NFE, mapped arguments" {
+    // 01_07_strict_directive + undeclared global ReferenceError
+    let v1 = run_js_ok("
+        function strictFn() { 'use strict'; return this === undefined ? 1 : 0; }
+        function parenNotStrict() { ('use strict'); return this !== undefined ? 2 : 0; }
+        strictFn() + parenNotStrict()
+    ")
+    assert v1 == JsValue.from_i32(3)
+    assert run_js_err_name("function f() { 'use strict'; undeclaredXYZ = 1; } f();", false) == "ReferenceError"
+    assert run_js_err_name("(() => notDefinedABC)()", false) == "ReferenceError"
+    assert run_js_str("typeof notDefinedABC") == "undefined"
+
+    // Block closure capturing sibling const TDZ binding
+    assert run_js_err_name("{ function f() { return x; } f(); const x = 1; }", false) == "ReferenceError"
+
+    // 05_07_named_fn_expr
+    let v2 = run_js_ok("
+        const fact = function f(n) { return n <= 1 ? 1 : n * f(n - 1); };
+        fact(5) + (typeof f === 'undefined' ? 1000 : 0)
+    ")
+    assert v2 == JsValue.from_i32(1120)
+    assert run_js_err_name("const g = function self() { 'use strict'; self = 1; }; g();", false) == "TypeError"
+
+    // 05_08_arguments_object (sloppy mapped, strict unmapped, default unmapped)
+    let v3 = run_js_ok("
+        function sloppy(a, b) {
+            a = 10;
+            const ok1 = arguments[0] === 10 ? 1 : 0;
+            arguments[1] = 20;
+            const ok2 = b === 20 ? 2 : 0;
+            return ok1 + ok2;
+        }
+        function strictFn(a, b) {
+            'use strict';
+            a = 10;
+            const ok1 = arguments[0] === 1 ? 4 : 0;
+            arguments[1] = 20;
+            const ok2 = b === 2 ? 8 : 0;
+            return ok1 + ok2;
+        }
+        function withDef(a = 5) {
+            a = 99;
+            return arguments[0] === 1 ? 16 : 0;
+        }
+        sloppy(1, 2) + strictFn(1, 2) + withDef(1)
+    ")
+    assert v3 == JsValue.from_i32(31)
+}
+
+test "compiler: Wave 3C fn.length, name inference, class semantics, yield* return, and async generators" {
+    // 06_02_default_params & 06_07_fn_name_length
+    let v1 = run_js_ok("
+        function f(a = 1, b = a * 2, c = b + 3) { return a + b + c; }
+        function g(a, b = 1, c) {}
+        const anon = function(x, y) {};
+        const arr = () => {};
+        const obj = { m(x) {}, get g() { return 1; }, set g(v) {} };
+        const dg = Object.getOwnPropertyDescriptor(obj, 'g');
+        (f.length === 0 ? 1 : 0)
+            + (g.length === 1 ? 2 : 0)
+            + (anon.name === 'anon' && anon.length === 2 ? 4 : 0)
+            + (arr.name === 'arr' ? 8 : 0)
+            + (obj.m.name === 'm' ? 16 : 0)
+            + (dg.get.name === 'get g' && dg.set.name === 'set g' ? 32 : 0)
+    ")
+    assert v1 == JsValue.from_i32(63)
+
+    // 11_01, 11_04, 11_07, 11_08: class methods non-enumerable, ctor requires new, private fields non-enumerable, derived this TDZ, Error subclassing
+    let v2 = run_js_ok("
+        class Point {
+            #secret = 42;
+            constructor(x) { this.x = x; }
+            getX() { return this.x; }
+            getSecret() { return this.#secret; }
+        }
+        const p = new Point(5);
+        const nonEnum = Object.getOwnPropertyDescriptor(Point.prototype, 'getX').enumerable === false;
+        const privHidden = Object.keys(p).length === 1;
+        class MyErr extends Error {
+            constructor(msg, code) { super(msg); this.code = code; this.name = 'MyErr'; }
+        }
+        const e = new MyErr('boom', 500);
+        (nonEnum ? 1 : 0) + (privHidden ? 2 : 0) + (p.getSecret() === 42 ? 4 : 0)
+            + (e instanceof MyErr && e instanceof Error && e.message === 'boom' && e.code === 500 ? 8 : 0)
+    ")
+    assert v2 == JsValue.from_i32(15)
+    assert run_js_err_name("class P {} P();", false) == "TypeError"
+    assert run_js_err_name("class B {} class D extends B { constructor() { this.x = 1; super(); } } new D();", false) == "ReferenceError"
+
+    // 13_04_yield_star return value
+    assert run_js_str("
+        function* inner() { yield 'a'; yield 'b'; return 'DONE'; }
+        function* outer() { yield 1; const r = yield* inner(); yield r; yield* [2, 3]; }
+        [...outer()].join(',')
+    ") == "1,a,b,DONE,2,3"
+
+    // 13_07_async_generator + for await
+    let vm = Vm.new()
+    vm.init_core_builtins()
+    let r = eval_js_sync(mut vm, "
+        var out = '';
+        async function* agen() {
+            yield await Promise.resolve(1);
+            yield await Promise.resolve(2);
+            yield 3;
+        }
+        (async () => {
+            const arr = [];
+            for await (const v of agen()) arr.push(v);
+            out = arr.join(',');
+        })();
+    ", false)
+    assert r is .Ok(_)
+    assert vm.to_utf8(vm.get_global("out")) == "1,2,3"
+}
+
+test "compiler: Wave 4A 3-level class super(), template ToPrimitive, direct eval, lone surrogates" {
+    // 3-level class hierarchy (DeltaBlue pattern: base ctor calls overridden subclass method during super())
+    let v1 = run_js_ok("
+        class Base {
+            constructor() { this.val = this.compute(); }
+            compute() { return 1; }
+        }
+        class Mid extends Base {
+            constructor() { super(); this.val += 10; }
+        }
+        class Leaf extends Mid {
+            constructor() { super(); this.val += 100; }
+            compute() { return 7; }
+        }
+        const leaf = new Leaf();
+        leaf.val + (leaf instanceof Leaf && leaf instanceof Mid && leaf instanceof Base ? 1000 : 0)
+    ")
+    assert v1 == JsValue.from_i32(1117)
+
+    // Template literal uses ToString (hint "string")
+    assert run_js_str("
+        const o = { [Symbol.toPrimitive](h) { return h === 'string' ? 'STR' : 'DEF'; } };
+        `$${o}` + ':' + (o + '')
+    ") == "STR:DEF"
+
+    // Direct eval sees enclosing lexical local
+    let v2 = run_js_ok("
+        let local = 10;
+        eval('local + 5')
+    ")
+    assert v2 == JsValue.from_i32(15)
+
+    // Lone surrogate string literal preserves raw UTF-16 unit 0xD800
+    assert run_js_err_name("encodeURI('\\uD800')", false) == "URIError"
+}
+
+test "compiler: Test262 Boost (Annex B for-in init, catch var shadow, CallExpr LHS, arrow arguments, var delete)" {
+    // Annex B §B.3.6 sloppy for-in initializer
+    let v1 = run_js_ok("
+        var effects = 0, stored;
+        for (var a = (++effects, -1) in stored = a, { p: 1, q: 2 }) {}
+        effects * 100 + (stored === -1 ? 10 : 0) + (a === 'q' ? 1 : 0)
+    ")
+    assert v1 == JsValue.from_i32(111)
+
+    // Annex B §B.3.5 catch parameter var redeclaration
+    let v2 = run_js_ok("
+        var outer = 'prior';
+        try { throw 'err'; } catch (outer) { var outer = 'in-catch'; }
+        var during = '', after = '';
+        try { throw 'exc'; } catch (e) {
+            for (var e in { prop: 1 }) { during = e; }
+            after = e;
+        }
+        (outer === 'prior' ? 1 : 0) + (during === 'prop' ? 2 : 0) + (after === 'prop' ? 4 : 0)
+    ")
+    assert v2 == JsValue.from_i32(7)
+
+    // Annex B sloppy CallExpression LHS throws ReferenceError at runtime after calling f()
+    let v3 = run_js_ok("
+        var called = 0, caught = 0;
+        function f() { called++; return 1; }
+        try { f() = 2; } catch (e) { if (e instanceof ReferenceError) caught += 1; }
+        try { f()++; } catch (e) { if (e instanceof ReferenceError) caught += 2; }
+        try { for (f() in { a: 1 }) {} } catch (e) { if (e instanceof ReferenceError) caught += 4; }
+        called * 10 + caught
+    ")
+    assert v3 == JsValue.from_i32(37)
+
+    // Arrow function inherits enclosing function `arguments`
+    let v4 = run_js_ok("
+        function outer(x) {
+            const a = arguments;
+            const arrow = () => a === arguments && arguments[0] === 99;
+            return arrow();
+        }
+        outer(99) ? 1 : 0
+    ")
+    assert v4 == JsValue.from_i32(1)
+
+    // Global `var` binding is non-configurable (`delete y === false`)
+    let v5 = run_js_ok("var nonDelVar = 123; (delete nonDelVar === false && nonDelVar === 123) ? 1 : 0")
+    assert v5 == JsValue.from_i32(1)
+}
+
+
+
+

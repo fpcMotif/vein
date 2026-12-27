@@ -1,0 +1,524 @@
+/// Unit and integration tests for `vein_css` (Tokenizer, Parser, An+B, Color,
+/// Selectors L4 + Specificity, Shorthands, calc(), var() cycles, Selector
+/// Matching, querySelectorAll, and full CSS Cascade).
+namespace vein_css
+
+test "tokenizer: core tokens, escapes, comments, strings, urls, numbers" {
+    let toks = tokenize("/* header */ div#main.hero[data-x=\"hi\\20 there\"] { width: 1.5e2px; opacity: 50%; background: url(img/a.png); }")
+    assert toks.len() > 15
+    assert toks[0] is .Whitespace
+    assert toks[1] == Token.Ident("div")
+    assert toks[2] == Token.Hash { value: "main", kind: HashType.Id }
+    assert toks[3] == Token.Delim(46) // '.'
+    assert toks[4] == Token.Ident("hero")
+
+    // Escaped string `"hi\20 there"` -> `"hi there"`
+    let found_str = false
+    let found_dim = false
+    let found_pct = false
+    let found_url = false
+    for i in 0..toks.len() {
+        match toks[i] {
+            Token.Str(s) => if s == "hi there" { found_str = true }
+            Token.Dimension { repr: _, value, kind, unit } => {
+                if unit == "px" && value == 150.0 && (kind is .Number) { found_dim = true }
+            }
+            Token.Percentage { repr: _, value, kind } => {
+                if value == 50.0 && (kind is .Integer) { found_pct = true }
+            }
+            Token.Url(u) => if u == "img/a.png" { found_url = true }
+            _ => {}
+        }
+    }
+    assert found_str
+    assert found_dim
+    assert found_pct
+    assert found_url
+
+    // Quoted url("foo.css") must tokenize as Function("url") + Str + RParen
+    let qurl = tokenize("url(\"foo.css\")")
+    assert qurl.len() == 3
+    assert qurl[0] == Token.Function("url")
+    assert qurl[1] == Token.Str("foo.css")
+    assert qurl[2] is .RParen
+
+    // CDO / CDC / BadString / BadUrl / unclosed comment / \0 preprocessing
+    let edge = tokenize("<!-- --> \"bad\n url(a b) /* unclosed")
+    assert edge[0] is .Cdo
+    assert edge[2] is .Cdc
+    assert edge[4] is .BadString
+    let saw_bad_url = false
+    for i in 0..edge.len() {
+        if edge[i] is .BadUrl { saw_bad_url = true }
+    }
+    assert saw_bad_url
+
+    // Preprocessing CRLF and NUL
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("a\r\nb")
+    raw.push_byte(12)
+    raw.push_str("c")
+    raw.push_byte(0)
+    raw.push_str("d")
+    let pp = preprocess_css(std.bytes.Bytes.into_str_lossy(move raw))
+    assert pp == "a\nb\nc\u{FFFD}d"
+}
+
+test "parser: stylesheet, declarations, !important, error recovery, at-rules" {
+    let sheet = parse_stylesheet("<!-- --> div > p { color: red !important; margin: 10px 20px; bad_decl; padding: 4px } @media (min-width: 800px) { .wide { width: 100%; } }")
+    assert sheet.rules.len() == 2
+
+    if sheet.rules[0] is .Qualified(qr) {
+        let decls = parse_declarations_from_cvs(qr.block.view_of())
+        assert decls.len() == 3
+        assert decls[0].name == "color"
+        assert decls[0].important
+        assert decls[1].name == "margin"
+        assert !decls[1].important
+        assert decls[2].name == "padding"
+    } else {
+        assert false
+    }
+
+    // @media evaluation
+    if sheet.rules[1] is .At(at) {
+        assert at.name == "media"
+        let wide_env = MediaQueryEnv { width: 1024.0, height: 768.0, dark_mode: false, print: false, device_pixel_ratio: 1.0 }
+        let narrow_env = MediaQueryEnv { width: 500.0, height: 768.0, dark_mode: true, print: false, device_pixel_ratio: 1.0 }
+        assert eval_media_prelude(at.prelude.view_of(), wide_env)
+        assert !eval_media_prelude(at.prelude.view_of(), narrow_env)
+    } else {
+        assert false
+    }
+
+    // @media prefers-color-scheme & range syntax
+    let dark_at = parse_one_rule("@media (prefers-color-scheme: dark) and (width <= 600px) { body { color: white; } }")
+    if dark_at is .Some(Rule.At(at)) {
+        let env_match = MediaQueryEnv { width: 500.0, height: 800.0, dark_mode: true, print: false, device_pixel_ratio: 1.0 }
+        let env_light = MediaQueryEnv { width: 500.0, height: 800.0, dark_mode: false, print: false, device_pixel_ratio: 1.0 }
+        assert eval_media_prelude(at.prelude.view_of(), env_match)
+        assert !eval_media_prelude(at.prelude.view_of(), env_light)
+    } else {
+        assert false
+    }
+
+    // @supports
+    let sup = parse_one_rule("@supports (display: flex) and (not (unknown-prop: 1)) { .f { display: flex; } }")
+    if sup is .Some(Rule.At(at)) {
+        assert eval_supports_prelude(at.prelude.view_of())
+    } else {
+        assert false
+    }
+
+    // @keyframes, @import, @font-face
+    let kf_rule = parse_one_rule("@keyframes fade { from { opacity: 0; } 50% { opacity: 0.5; } to { opacity: 1; } }")
+    if kf_rule is .Some(Rule.At(at)) {
+        let kf = parse_keyframes_rule(at)
+        assert kf is .Some(_)
+        if kf is .Some(k) {
+            assert k.name == "fade"
+            assert k.stops.len() == 3
+            assert k.stops[0].offset == 0.0
+            assert k.stops[1].offset == 0.5
+            assert k.stops[2].offset == 1.0
+        }
+    } else {
+        assert false
+    }
+
+    let imp = parse_one_rule("@import url(\"theme.css\") screen;")
+    if imp is .Some(Rule.At(at)) {
+        let parsed_imp = parse_import_rule(at)
+        assert parsed_imp is .Some(_)
+        if parsed_imp is .Some(ir) {
+            assert ir.url == "theme.css"
+        }
+    } else {
+        assert false
+    }
+
+    // css-parsing-tests JSON serializer smoke check
+    let one = parse_one_declaration("color: red !important")
+    assert one is .Some(_)
+    if one is .Some(d) {
+        assert decl_to_test_json(d) == "[\"declaration\",\"color\",[[\"ident\",\"red\"]],true]"
+    }
+}
+
+test "anplusb: CSS Syntax L3 microsyntax and 1-based matching" {
+    assert parse_an_plus_b("odd") == .Some(AnPlusB.new(2, 1))
+    assert parse_an_plus_b(" /**/ EvEn ") == .Some(AnPlusB.new(2, 0))
+    assert parse_an_plus_b("3") == .Some(AnPlusB.new(0, 3))
+    assert parse_an_plus_b("+2") == .Some(AnPlusB.new(0, 2))
+    assert parse_an_plus_b("-14") == .Some(AnPlusB.new(0, -14))
+    assert parse_an_plus_b("3n+1") == .Some(AnPlusB.new(3, 1))
+    assert parse_an_plus_b("3n + 1") == .Some(AnPlusB.new(3, 1))
+    assert parse_an_plus_b("3n-2") == .Some(AnPlusB.new(3, -2))
+    assert parse_an_plus_b("3n - 2") == .Some(AnPlusB.new(3, -2))
+    assert parse_an_plus_b("-n+3") == .Some(AnPlusB.new(-1, 3))
+    assert parse_an_plus_b("+n") == .Some(AnPlusB.new(1, 0))
+    assert parse_an_plus_b("-n-4") == .Some(AnPlusB.new(-1, -4))
+    assert parse_an_plus_b("n - 5") == .Some(AnPlusB.new(1, -5))
+
+    // Invalid inputs
+    assert parse_an_plus_b("") is .None
+    assert parse_an_plus_b("+ 2") is .None
+    assert parse_an_plus_b("3.1") is .None
+    assert parse_an_plus_b("3 n") is .None
+    assert parse_an_plus_b("+ n") is .None
+
+    // Matching semantics
+    let odd = AnPlusB.new(2, 1)
+    assert odd.matches(1)
+    assert !odd.matches(2)
+    assert odd.matches(3)
+
+    let first_three = AnPlusB.new(-1, 3)
+    assert first_three.matches(1)
+    assert first_three.matches(2)
+    assert first_three.matches(3)
+    assert !first_three.matches(4)
+
+    assert an_plus_b_to_test_json(parse_an_plus_b("2n+1")) == "[2,1]"
+    assert an_plus_b_to_test_json(parse_an_plus_b("bad")) == "null"
+}
+
+test "color: CSS Color 3 & 4 named, hex, rgb, hsl, hwb, currentcolor" {
+    // Named colors
+    assert parse_color("rebeccapurple") == .Some(CssColor.Rgba(vein_core.Color.rgb(102, 51, 153)))
+    assert parse_color("CornflowerBlue") == .Some(CssColor.Rgba(vein_core.Color.rgb(100, 149, 237)))
+    assert parse_color("transparent") == .Some(CssColor.Rgba(vein_core.Color.transparent()))
+    assert parse_color("currentColor") == .Some(CssColor.CurrentColor)
+    assert parse_color("gray") == parse_color("grey")
+    assert parse_color("aqua") == parse_color("cyan")
+
+    // Hex 3/4/6/8
+    assert parse_color("#f0a") == .Some(CssColor.Rgba(vein_core.Color.rgb(255, 0, 170)))
+    assert parse_color("#f0a8") == .Some(CssColor.Rgba(vein_core.Color.rgba(255, 0, 170, 136)))
+    assert parse_color("#123456") == .Some(CssColor.Rgba(vein_core.Color.rgb(0x12, 0x34, 0x56)))
+    assert parse_color("#12345680") == .Some(CssColor.Rgba(vein_core.Color.rgba(0x12, 0x34, 0x56, 0x80)))
+    assert parse_color("#12345") is .None
+
+    // rgb / rgba legacy & modern
+    assert parse_color("rgb(255, 128, 0)") == .Some(CssColor.Rgba(vein_core.Color.rgb(255, 128, 0)))
+    assert parse_color("rgba(100%, 0%, 50%, 50%)") == .Some(CssColor.Rgba(vein_core.Color.rgba(255, 0, 128, 128)))
+    assert parse_color("rgb(10 20 30 / 0.5)") == .Some(CssColor.Rgba(vein_core.Color.rgba(10, 20, 30, 128)))
+    assert parse_color("rgb(none 255 0)") == .Some(CssColor.Rgba(vein_core.Color.rgb(0, 255, 0)))
+    // Legacy forbids mixing numbers & percentages
+    assert parse_color("rgb(255, 50%, 0)") is .None
+
+    // hsl / hsla
+    assert parse_color("hsl(120, 100%, 50%)") == .Some(CssColor.Rgba(vein_core.Color.rgb(0, 255, 0)))
+    assert parse_color("hsl(0.5turn 100% 50%)") == .Some(CssColor.Rgba(vein_core.Color.rgb(0, 255, 255)))
+    assert parse_color("hsla(240deg, 100%, 50%, 0.5)") == .Some(CssColor.Rgba(vein_core.Color.rgba(0, 0, 255, 128)))
+
+    // hwb
+    assert parse_color("hwb(0 0% 0%)") == .Some(CssColor.Rgba(vein_core.Color.rgb(255, 0, 0)))
+    assert parse_color("hwb(120 50% 50%)") == .Some(CssColor.Rgba(vein_core.Color.rgb(128, 128, 128)))
+    assert parse_color("hwb(240 20% 20% / 50%)") == .Some(CssColor.Rgba(vein_core.Color.rgba(51, 51, 204, 128)))
+
+    // CSS Color 4 test serialization
+    assert parse_color_to_test_str("#ff0000") == .Some("rgb(255, 0, 0)")
+    assert parse_color_to_test_str("hsl(0 100 12.5)") == .Some("rgb(63.75, 0, 0)")
+    assert parse_color_to_test_str("currentcolor") == .Some("currentcolor")
+}
+
+test "selector_ast: Selectors L4 parsing & exact specificity" {
+    let .Some(s1) = parse_selector_list("div#app.main[data-role=\"nav\"] > ul li:nth-child(2n+1)::before") else {
+        assert false
+        return
+    }
+    assert s1.selectors.len() == 1
+    let sel = s1.selectors[0]
+    // #app = (1,0,0); .main, [data-role], :nth-child = (0,3,0); div, ul, li, ::before = (0,0,4)
+    assert sel.specificity() == Specificity.new(1, 3, 4)
+    assert sel.pseudo_element() == .Some(PseudoElement.Before)
+
+    // :where() has (0,0,0) specificity; :is() and :not() take max argument specificity
+    let .Some(s_where) = parse_selector_list("div:where(#id.cls)") else { assert false; return }
+    assert s_where.selectors[0].specificity() == Specificity.new(0, 0, 1)
+
+    let .Some(s_is) = parse_selector_list("div:is(.a, #hero.b, span)") else { assert false; return }
+    assert s_is.selectors[0].specificity() == Specificity.new(1, 1, 1)
+
+    let .Some(s_not) = parse_selector_list("a:not(.disabled, #skip)") else { assert false; return }
+    assert s_not.selectors[0].specificity() == Specificity.new(1, 0, 1)
+
+    let .Some(s_has) = parse_selector_list("section:has(> h2.title)") else { assert false; return }
+    assert s_has.selectors[0].specificity() == Specificity.new(0, 1, 2)
+}
+
+test "style: shorthand expansion, calc(), length units, and var() cycle detection" {
+    // 1/2/3/4-value margin shorthand
+    let .Some(m2) = parse_one_declaration("margin: 10px 20px") else { assert false; return }
+    let exp_m2 = expand_shorthand(m2)
+    assert exp_m2.len() == 4
+    assert exp_m2[0].name == "margin-top"
+    assert exp_m2[1].name == "margin-right"
+    assert exp_m2[2].name == "margin-bottom"
+    assert exp_m2[3].name == "margin-left"
+
+    // border shorthand -> 12 longhands (4 sides * width/style/color)
+    let .Some(bd) = parse_one_declaration("border: 2px solid #ff0000") else { assert false; return }
+    let exp_bd = expand_shorthand(bd)
+    assert exp_bd.len() == 12
+
+    // flex: 1 -> flex-grow: 1, flex-shrink: 1, flex-basis: 0%
+    let .Some(fl) = parse_one_declaration("flex: 1") else { assert false; return }
+    let exp_fl = expand_shorthand(fl)
+    assert exp_fl.len() == 3
+    assert exp_fl[0].name == "flex-grow"
+    assert exp_fl[2].name == "flex-basis"
+
+    // calc() & length units
+    let ctx = LengthContext { font_size: 20.0, root_font_size: 16.0, viewport_width: 1000.0, viewport_height: 800.0 }
+    assert eval_calc("100% - 20px", ctx) == .Some(LengthVal.Calc { px: -20.0, percent: 100.0 })
+    assert eval_calc("(2em + 1rem) * 2", ctx) == .Some(LengthVal.Px(112.0))
+    assert eval_calc("10vw + 5vh", ctx) == .Some(LengthVal.Px(140.0))
+    assert eval_calc("clamp(10px, 50px, 30px)", ctx) == .Some(LengthVal.Px(30.0))
+    assert eval_calc("min(100px, 25px, 60px)", ctx) == .Some(LengthVal.Px(25.0))
+    assert eval_calc("max(10px, 2em)", ctx) == .Some(LengthVal.Px(40.0))
+
+    // var() substitution & cycle detection
+    let props: Map<str, Vec<ComponentValue>> = Map.new()
+    props.insert("--primary", parse_component_value_list("#123456"))
+    props.insert("--alias", parse_component_value_list("var(--primary)"))
+    props.insert("--cyc-a", parse_component_value_list("var(--cyc-b)"))
+    props.insert("--cyc-b", parse_component_value_list("var(--cyc-a)"))
+
+    let resolved = substitute_vars(parse_component_value_list("var(--alias)").view_of(), props)
+    assert resolved is .Some(_)
+    if resolved is .Some(rv) {
+        assert parse_color_cvs(rv.view_of()) == .Some(CssColor.Rgba(vein_core.Color.rgb(0x12, 0x34, 0x56)))
+    }
+
+    // Missing var with fallback
+    let fb = substitute_vars(parse_component_value_list("var(--missing, #00ff00)").view_of(), props)
+    assert fb is .Some(_)
+    if fb is .Some(rv) {
+        assert parse_color_cvs(rv.view_of()) == .Some(CssColor.Rgba(vein_core.Color.rgb(0, 255, 0)))
+    }
+
+    // Cycle without fallback -> .None (no infinite recursion!)
+    let cyc_none = substitute_vars(parse_component_value_list("var(--cyc-a)").view_of(), props)
+    assert cyc_none is .None
+
+    // Cycle WITH outer fallback -> resolves fallback cleanly!
+    let cyc_fb = substitute_vars(parse_component_value_list("var(--cyc-a, #ff0000)").view_of(), props)
+    assert cyc_fb is .Some(_)
+    if cyc_fb is .Some(rv) {
+        assert parse_color_cvs(rv.view_of()) == .Some(CssColor.Rgba(vein_core.Color.rgb(255, 0, 0)))
+    }
+}
+
+test "selector_match: combinators, attributes, structural & logical pseudo-classes, query_selector_all" {
+    let dom = vein_dom.DomArena.new()
+    let doc = dom.doc()
+    let html = dom.create_element("html")
+    dom.set_attr(html, "lang", "en-US")
+    let body = dom.create_element("body")
+    let nav = dom.create_element("nav")
+    dom.set_attr(nav, "id", "top-nav")
+    dom.set_attr(nav, "class", "bar sticky")
+    let ul = dom.create_element("ul")
+    let li1 = dom.create_element("li")
+    dom.set_attr(li1, "class", "item active")
+    let a1 = dom.create_element("a")
+    dom.set_attr(a1, "href", "https://example.com/home")
+    let li2 = dom.create_element("li")
+    dom.set_attr(li2, "class", "item")
+    let badge = dom.create_element("span")
+    dom.set_attr(badge, "class", "badge")
+    let li3 = dom.create_element("li")
+    dom.set_attr(li3, "class", "item")
+    dom.set_attr(li3, "data-tags", "alpha beta gamma")
+
+    let _ = dom.append_child(doc, html)
+    let _ = dom.append_child(html, body)
+    let _ = dom.append_child(body, nav)
+    let _ = dom.append_child(nav, ul)
+    let _ = dom.append_child(ul, li1)
+    let _ = dom.append_child(li1, a1)
+    let _ = dom.append_child(ul, li2)
+    let _ = dom.append_child(li2, badge)
+    let _ = dom.append_child(ul, li3)
+
+    // Root, ID, class, descendant, child, sibling combinators
+    assert matches_selector(dom, html, ":root")
+    assert matches_selector(dom, html, ":lang(en)")
+    assert matches_selector(dom, nav, "body > nav#top-nav.bar.sticky")
+    assert !matches_selector(dom, nav, "html > nav")
+    assert matches_selector(dom, li2, "li.active + li")
+    assert matches_selector(dom, li3, "li.active ~ li")
+    assert matches_selector(dom, a1, ":any-link[href^=\"https://\"][href$=\"/home\"]")
+    assert matches_selector(dom, li3, "[data-tags~=\"beta\"]")
+    assert matches_selector(dom, li3, "[data-tags*=\"BETA\" i]")
+    assert !matches_selector(dom, li3, "[data-tags*=\"BETA\" s]")
+    dom.set_attr(li2, "data-k", "beta-1")
+    assert matches_selector(dom, li2, "[data-k|=\"beta\"]")
+    assert matches_selector(dom, li2, "[data-k|=\"beta-1\"]")
+    assert !matches_selector(dom, li2, "[data-k|=\"bet\"]")
+    assert query_selector(dom, doc, "[data-k|=\"beta\"]") == .Some(li2)
+    assert matches_selector(dom, badge, ":empty")
+    assert !matches_selector(dom, li2, ":empty")
+
+    // :nth-child, :first-child, :last-child, :not, :has
+    assert matches_selector(dom, li1, "li:first-child")
+    assert matches_selector(dom, li3, "li:last-child")
+    assert matches_selector(dom, li2, "li:nth-child(even)")
+    assert matches_selector(dom, li2, "li:has(> .badge)")
+    assert !matches_selector(dom, li1, "li:has(> .badge)")
+
+    // query_selector & query_selector_all
+    assert query_selector(dom, doc, "#top-nav a") == .Some(a1)
+    let odd_items = query_selector_all(dom, doc, "ul > li:nth-child(odd)")
+    assert odd_items.len() == 2
+    assert odd_items[0] == li1
+    assert odd_items[1] == li3
+
+    let not_active = query_selector_all(dom, doc, "li.item:not(.active)")
+    assert not_active.len() == 2
+    assert not_active[0] == li2
+    assert not_active[1] == li3
+
+    // closest_element
+    assert closest_element(dom, badge, "nav.sticky") == .Some(nav)
+}
+
+test "cascade: UA defaults, specificity, !important, inline, @media, var(), ::before/::after" {
+    let dom = vein_dom.DomArena.new()
+    let doc = dom.doc()
+    let html = dom.create_element("html")
+    let head = dom.create_element("head")
+    let style_el = dom.create_element("style")
+    let css = ":root { --accent: #0080ff; font-size: 16px; }\n"
+    css.push(".card { display: flex; gap: 12px; padding: 10px 20px; color: var(--accent); background: #222222; }\n")
+    css.push("#hero.card { color: #ff0000; }\n")
+    css.push(".card { color: #00ff00 !important; }\n")
+    css.push(".card::before { content: \">>\"; font-weight: bold; }\n")
+    css.push("@media (prefers-color-scheme: dark) { .card { opacity: 0.9; } }\n")
+    let style_txt = dom.create_text(css)
+    let _ = dom.append_child(style_el, style_txt)
+    let _ = dom.append_child(head, style_el)
+
+    let body = dom.create_element("body")
+    let card = dom.create_element("div")
+    dom.set_attr(card, "id", "hero")
+    dom.set_attr(card, "class", "card")
+    dom.set_attr(card, "style", "margin: 1rem; width: calc(100% - 32px);")
+    let child_p = dom.create_element("p")
+    let p_txt = dom.create_text("Hello")
+
+    let _ = dom.append_child(doc, html)
+    let _ = dom.append_child(html, head)
+    let _ = dom.append_child(html, body)
+    let _ = dom.append_child(body, card)
+    let _ = dom.append_child(card, child_p)
+    let _ = dom.append_child(child_p, p_txt)
+
+    let media = MediaQueryEnv {
+        width: 1024.0
+        height: 768.0
+        dark_mode: true
+        print: false
+        device_pixel_ratio: 1.0
+    }
+    let extra: Vec<str> = Vec.new()
+    let tree = compute_styles_for_document(dom, extra.view_of(), media, ElementState.empty())
+
+    // UA stylesheet: head is display: none, body is block with 8px margin, dark mode bg #121212
+    let head_s = tree.get(head)
+    assert head_s.display == Display.None
+    let body_s = tree.get(body)
+    assert body_s.display == Display.Block
+    assert body_s.margin.top == LengthVal.Px(8.0)
+    assert body_s.background_color == vein_core.Color.rgb(0x12, 0x12, 0x12)
+
+    // Author + Inline + !important + @media + shorthands + calc()
+    let card_s = tree.get(card)
+    assert card_s.display == Display.Flex
+    assert card_s.row_gap == LengthVal.Px(12.0)
+    assert card_s.column_gap == LengthVal.Px(12.0)
+    assert card_s.padding.top == LengthVal.Px(10.0)
+    assert card_s.padding.right == LengthVal.Px(20.0)
+    assert card_s.margin.left == LengthVal.Px(16.0) // 1rem
+    assert card_s.width == LengthVal.Calc { px: -32.0, percent: 100.0 }
+    // `.card { color: #00ff00 !important }` beats `#hero.card { color: #ff0000 }`!
+    assert card_s.color == vein_core.Color.rgb(0, 255, 0)
+    assert card_s.background_color == vein_core.Color.rgb(0x22, 0x22, 0x22)
+    assert card_s.opacity == 0.9
+
+    // Inheritance: child <p> inherits green color from .card, but NOT padding/background
+    let p_s = tree.get(child_p)
+    assert p_s.display == Display.Block
+    assert p_s.color == vein_core.Color.rgb(0, 255, 0)
+    assert p_s.padding.top == LengthVal.Px(0.0)
+    assert p_s.background_color == vein_core.Color.transparent()
+
+    // Pseudo-element ::before
+    let before_opt = tree.before(card)
+    assert before_opt is .Some(_)
+    if before_opt is .Some(bs) {
+        assert bs.content == .Some(">>")
+        assert bs.font_weight == 700
+        assert bs.color == vein_core.Color.rgb(0, 255, 0)
+    }
+    assert tree.after(card) is .None
+}
+
+test "conformance & layout_oracle: Color 4/5, grid-template-areas, table props, batch runner" {
+    // CSS Color 4 & 5 functions
+    assert parse_color_to_test_str("lab(50 20 -10)") == .Some("lab(50 20 -10)")
+    assert parse_color_to_test_str("oklab(50% 50% -50% / 50%)") == .Some("oklab(0.5 0.2 -0.2 / 0.5)")
+    assert parse_color_to_test_str("lch(50% 50% 700deg)") == .Some("lch(50 75 340)")
+    assert parse_color_to_test_str("oklch(50% 50% -10deg)") == .Some("oklch(0.5 0.2 350)")
+    assert parse_color_to_test_str("color(xyz 10% 20% 30%)") == .Some("color(xyz-d65 0.1 0.2 0.3)")
+    assert parse_color_to_test_str("device-cmyk(0 81% 81% 30% / 50%)") == .Some("color(device-cmyk 0 0.81 0.81 0.3 / 0.5)")
+    assert parse_color_to_test_json("light-dark(white, black)") == "[\"color(srgb 1 1 1)\",\"color(srgb 0 0 0)\"]"
+    assert parse_color("oklch(0.7 0.15 180)") is .Some(_)
+
+    // layout_oracle grid-template-areas, grid-area, grid-auto-rows, border-collapse, table-layout
+    let dom = vein_dom.DomArena.new()
+    let doc = dom.doc()
+    let html = dom.create_element("html")
+    let body = dom.create_element("body")
+    let grid = dom.create_element("div")
+    dom.set_attr(grid, "class", "g")
+    let hdr = dom.create_element("div")
+    dom.set_attr(hdr, "class", "hdr")
+    let tbl = dom.create_element("table")
+    let _ = dom.append_child(doc, html)
+    let _ = dom.append_child(html, body)
+    let _ = dom.append_child(body, grid)
+    let _ = dom.append_child(grid, hdr)
+    let _ = dom.append_child(body, tbl)
+
+    let css = ".g { display: grid; grid-template-areas: \"hdr hdr\" \"nav main\"; grid-auto-rows: 40px; grid-auto-flow: row dense; }\n"
+    css.push(".hdr { grid-area: hdr; }\n")
+    css.push("table { border-collapse: collapse; table-layout: fixed; }\n")
+    let extra: Vec<str> = Vec.new()
+    extra.push(css)
+    let tree = compute_styles_for_document(dom, extra.view_of(), MediaQueryEnv.default(), ElementState.empty())
+
+    let gs = tree.get(grid)
+    assert gs.display == Display.Grid
+    assert gs.grid_template_areas.len() == 2
+    assert gs.grid_template_areas[0].len() == 2
+    assert gs.grid_template_areas[0][0] == "hdr"
+    assert gs.grid_template_areas[1][1] == "main"
+    assert gs.grid_auto_rows.len() == 1
+    assert gs.grid_auto_rows[0] == GridTrackSize.Px(40.0)
+    assert gs.grid_auto_flow == GridAutoFlow.RowDense
+
+    let hs = tree.get(hdr)
+    assert hs.grid_area == .Some("hdr")
+
+    let ts = tree.get(tbl)
+    assert ts.border_collapse == BorderCollapse.Collapse
+    assert ts.table_layout == TableLayout.Fixed
+
+    // Batch conformance runner JSON output format
+    let anb_res = run_css_parsing_test_json("An+B.json", "[\"2n+1\", [2, 1], \"bad\", null]")
+    assert anb_res == "{\"results\":[{\"id\":\"An+B.json#0\",\"pass\":true,\"error\":\"\"},{\"id\":\"An+B.json#1\",\"pass\":true,\"error\":\"\"}]}"
+}
+

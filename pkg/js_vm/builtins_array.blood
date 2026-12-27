@@ -1,0 +1,1002 @@
+/// `Array` constructor, static helpers, and full ES2024 `Array.prototype` (including generic
+/// array-like support and stable merge sort with optional JS comparator).
+namespace vein_js_vm
+
+pub fn init_array_builtins(mut vm: Vm) {
+    let arr_ctor = vm.alloc_native_fn(FN_ARRAY_CTOR)
+    vm.define_native_prop(arr_ctor, "prototype", JsValue.from_obj(vm.array_proto), ATTR_READONLY)
+    vm.define_native_prop(vm.array_proto, "constructor", JsValue.from_obj(arr_ctor), ATTR_METHOD)
+    vm.define_native_method(arr_ctor, "isArray", FN_ARRAY_IS_ARRAY)
+    vm.define_native_method(arr_ctor, "from", FN_ARRAY_FROM)
+    vm.define_native_method(arr_ctor, "of", FN_ARRAY_OF)
+
+    vm.define_native_method(vm.array_proto, "push", FN_ARRAY_PUSH)
+    vm.define_native_method(vm.array_proto, "pop", FN_ARRAY_POP)
+    vm.define_native_method(vm.array_proto, "shift", FN_ARRAY_SHIFT)
+    vm.define_native_method(vm.array_proto, "unshift", FN_ARRAY_UNSHIFT)
+    vm.define_native_method(vm.array_proto, "slice", FN_ARRAY_SLICE)
+    vm.define_native_method(vm.array_proto, "splice", FN_ARRAY_SPLICE)
+    vm.define_native_method(vm.array_proto, "concat", FN_ARRAY_CONCAT)
+    vm.define_native_method(vm.array_proto, "join", FN_ARRAY_JOIN)
+    vm.define_native_method(vm.array_proto, "reverse", FN_ARRAY_REVERSE)
+    vm.define_native_method(vm.array_proto, "sort", FN_ARRAY_SORT)
+    vm.define_native_method(vm.array_proto, "indexOf", FN_ARRAY_INDEX_OF)
+    vm.define_native_method(vm.array_proto, "lastIndexOf", FN_ARRAY_LAST_INDEX_OF)
+    vm.define_native_method(vm.array_proto, "includes", FN_ARRAY_INCLUDES)
+    vm.define_native_method(vm.array_proto, "forEach", FN_ARRAY_FOR_EACH)
+    vm.define_native_method(vm.array_proto, "map", FN_ARRAY_MAP)
+    vm.define_native_method(vm.array_proto, "filter", FN_ARRAY_FILTER)
+    vm.define_native_method(vm.array_proto, "reduce", FN_ARRAY_REDUCE)
+    vm.define_native_method(vm.array_proto, "reduceRight", FN_ARRAY_REDUCE_RIGHT)
+    vm.define_native_method(vm.array_proto, "find", FN_ARRAY_FIND)
+    vm.define_native_method(vm.array_proto, "findIndex", FN_ARRAY_FIND_INDEX)
+    vm.define_native_method(vm.array_proto, "findLast", FN_ARRAY_FIND_LAST)
+    vm.define_native_method(vm.array_proto, "findLastIndex", FN_ARRAY_FIND_LAST_INDEX)
+    vm.define_native_method(vm.array_proto, "some", FN_ARRAY_SOME)
+    vm.define_native_method(vm.array_proto, "every", FN_ARRAY_EVERY)
+    vm.define_native_method(vm.array_proto, "flat", FN_ARRAY_FLAT)
+    vm.define_native_method(vm.array_proto, "flatMap", FN_ARRAY_FLAT_MAP)
+    vm.define_native_method(vm.array_proto, "fill", FN_ARRAY_FILL)
+    vm.define_native_method(vm.array_proto, "copyWithin", FN_ARRAY_COPY_WITHIN)
+    vm.define_native_method(vm.array_proto, "at", FN_ARRAY_AT)
+    vm.define_native_method(vm.array_proto, "entries", FN_ARRAY_ENTRIES)
+    vm.define_native_method(vm.array_proto, "keys", FN_ARRAY_KEYS)
+    vm.define_native_method(vm.array_proto, "values", FN_ARRAY_VALUES)
+    vm.define_native_method(vm.array_proto, "toReversed", FN_ARRAY_TO_REVERSED)
+    vm.define_native_method(vm.array_proto, "toSorted", FN_ARRAY_TO_SORTED)
+    vm.define_native_method(vm.array_proto, "toSpliced", FN_ARRAY_TO_SPLICED)
+    vm.define_native_method(vm.array_proto, "with", FN_ARRAY_WITH)
+    vm.define_native_method(vm.array_proto, "toString", FN_ARRAY_TO_STRING)
+
+    vm.define_native_prop(arr_ctor, "name", JsValue.from_str(vm.alloc_string("Array")), ATTR_CONFIGURABLE)
+    vm.define_native_prop(arr_ctor, "length", JsValue.from_i32(1), ATTR_CONFIGURABLE)
+    vm.define_global_builtin("Array", JsValue.from_obj(arr_ctor))
+}
+
+priv fn is_real_array(vm: Vm, v: JsValue) -> Option<u32> {
+    if v.is_obj() {
+        if vm.heap.objects[v.as_obj().raw.to_u64()].obj.kind is .Array(ai) {
+            return .Some(ai)
+        }
+    }
+    .None
+}
+
+priv fn array_like_len(vm: Vm, v: JsValue) -> u64 {
+    if v.is_str() {
+        return vm.heap.strings[v.as_str().raw.to_u64()].s.len()
+    }
+    if !v.is_obj() { return 0 }
+    let oid = v.as_obj()
+    if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Array(ai) {
+        return vm.heap.arrays[ai.to_u64()].length.to_u64()
+    }
+    let lv = vm.get_prop(oid, vein_core.ATOM_LENGTH)
+    let n = vm.to_number(lv)
+    if n.is_nan() || n <= 0.0 { return 0 }
+    if n > 4294967295.0 { return 4294967295 }
+    n.trunc().to_u64()
+}
+
+priv fn array_like_has(mut vm: Vm, v: JsValue, idx: u64) -> bool {
+    if v.is_str() {
+        return idx < vm.heap.strings[v.as_str().raw.to_u64()].s.len()
+    }
+    if !v.is_obj() { return false }
+    let oid = v.as_obj()
+    if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Array(ai) {
+        let aidx = ai.to_u64()
+        if idx < vm.heap.arrays[aidx].elems.len() {
+            return !vm.heap.arrays[aidx].elems[idx].is_empty()
+        }
+        return false
+    }
+    let atom = vm.atoms.intern("$idx")
+    vm.has_prop(oid, atom)
+}
+
+priv fn array_like_get(mut vm: Vm, v: JsValue, idx: u64) -> JsValue {
+    if v.is_obj() {
+        if vm.heap.objects[v.as_obj().raw.to_u64()].obj.kind is .Array(ai) {
+            let aidx = ai.to_u64()
+            if idx < vm.heap.arrays[aidx].elems.len() {
+                let raw = vm.heap.arrays[aidx].elems[idx]
+                return if raw.is_empty() { JS_UNDEFINED } else { raw }
+            }
+            return JS_UNDEFINED
+        }
+    }
+    vm.get_elem(v, JsValue.from_number(idx.to_f64()))
+}
+
+priv fn clamp_rel_index(raw: i64, len: u64) -> u64 {
+    let l = len.to_i64()
+    if raw < 0 {
+        let adj = l + raw
+        if adj < 0 { 0 } else { adj.to_u64() }
+    } else if raw > l {
+        len
+    } else {
+        raw.to_u64()
+    }
+}
+
+priv fn to_int_or_inf(vm: Vm, v: JsValue, default_val: i64) -> i64 {
+    if v.is_undefined() { return default_val }
+    let n = vm.to_number(v)
+    if n.is_nan() || n == 0.0 { return 0 }
+    if n.is_infinite() {
+        return if n > 0.0 { 4294967295i64 } else { -4294967295i64 }
+    }
+    n.trunc().to_i64()
+}
+
+/// Stable merge sort for `Array.prototype.sort` / `toSorted`.
+priv fn stable_sort_values(mut vm: Vm, move items: Vec<JsValue>, cmp_fn: JsValue) -> Result<Vec<JsValue>, JsValue> {
+    let n = items.len()
+    if n <= 1 {
+        return .Ok(move items)
+    }
+    let use_cmp = !cmp_fn.is_undefined()
+    let buf: Vec<JsValue> = Vec.filled(n, JS_UNDEFINED)
+    let width: u64 = 1
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let left = i
+            let mid = if i + width < n { i + width } else { n }
+            let right = if i + width * 2 < n { i + width * 2 } else { n }
+            let l = left
+            let r = mid
+            let k = left
+            while l < mid && r < right {
+                let a = items[l]
+                let b = items[r]
+                // Per ECMA-262: `undefined` always sorts after defined values!
+                let leq = if a.is_undefined() && b.is_undefined() {
+                    true
+                } else if a.is_undefined() {
+                    false
+                } else if b.is_undefined() {
+                    true
+                } else if use_cmp {
+                    let cr = vm.call_sync(cmp_fn, JS_UNDEFINED, [a, b])
+                    match cr {
+                        .Ok(cv) => {
+                            let num = vm.to_number(cv)
+                            num.is_nan() || num <= 0.0
+                        }
+                        .Err(e) => return .Err(e)
+                    }
+                } else {
+                    let sa = JsString.from_str(vm.to_utf8(a))
+                    let sb = JsString.from_str(vm.to_utf8(b))
+                    !(JsString.cmp_str(sa, sb) is .Greater)
+                }
+                if leq {
+                    buf[k] = a
+                    l += 1
+                } else {
+                    buf[k] = b
+                    r += 1
+                }
+                k += 1
+            }
+            while l < mid { buf[k] = items[l]; l += 1; k += 1 }
+            while r < right { buf[k] = items[r]; r += 1; k += 1 }
+            for idx in left..right {
+                items[idx] = buf[idx]
+            }
+            i += width * 2
+        }
+        width = width * 2
+    }
+    .Ok(move items)
+}
+
+priv fn flatten_into(mut vm: Vm, src: JsValue, depth: i64, mut out: Vec<JsValue>) {
+    let len = array_like_len(vm, src)
+    for i in 0..len {
+        if !array_like_has(mut vm, src, i) { continue }
+        let elem = array_like_get(mut vm, src, i)
+        if depth > 0 && is_real_array(vm, elem) is .Some(_) {
+            flatten_into(mut vm, elem, depth - 1, mut out)
+        } else {
+            out.push(elem)
+        }
+    }
+}
+
+pub fn dispatch_array_fn(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if fn_id >= 110 && this_val.is_nullish() {
+        return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+    }
+    match fn_id {
+        100 => {
+            // Array(...)
+            if args.len() == 1 && args[0].is_number() {
+                let n = args[0].as_number()
+                let u = f64_to_u32(n)
+                if u.to_f64() != n {
+                    return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "Invalid array length")))
+                }
+                let arr = vm.alloc_array([])
+                if vm.heap.objects[arr.raw.to_u64()].obj.kind is .Array(ai) {
+                    vm.heap.arrays[ai.to_u64()].length = u
+                }
+                return .Ok(JsValue.from_obj(arr))
+            }
+            let elems: Vec<JsValue> = Vec.with_capacity(args.len())
+            for i in 0..args.len() { elems.push(args[i]) }
+            .Ok(JsValue.from_obj(vm.alloc_array(move elems)))
+        }
+        101 => {
+            // Array.isArray(x)
+            .Ok(JsValue.from_bool(is_real_array(vm, arg_at(args, 0)) is .Some(_)))
+        }
+        102 => {
+            // Array.from(items, mapFn?, thisArg?) — supports Set, Map, String, [Symbol.iterator], & array-likes
+            let src = arg_at(args, 0)
+            if src.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            let map_fn = arg_at(args, 1)
+            let map_this = arg_at(args, 2)
+            let raw_items: Vec<JsValue> = []
+            let handled_iter = false
+            if src.is_obj() {
+                let oid = src.as_obj()
+                let skind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+                match skind {
+                    .Set(seti) => {
+                        handled_iter = true
+                        let slen = vm.heap.sets[seti.to_u64()].values.len()
+                        for i in 0..slen {
+                            let ev = vm.heap.sets[seti.to_u64()].values[i]
+                            if !ev.is_empty() { raw_items.push(ev) }
+                        }
+                    }
+                    .Map(mapi) => {
+                        handled_iter = true
+                        let mlen = vm.heap.maps[mapi.to_u64()].entries.len()
+                        for i in 0..mlen {
+                            let entry = vm.heap.maps[mapi.to_u64()].entries[i]
+                            if !entry.0.is_empty() {
+                                raw_items.push(JsValue.from_obj(vm.alloc_array([entry.0, entry.1])))
+                            }
+                        }
+                    }
+                    _ => {
+                        let iter_sym = JsValue.from_sym(ext_get_well_known_sym(mut vm, "iterator"))
+                        let iter_atom = vm.atoms.intern(vm.to_prop_key(iter_sym))
+                        let iter_m = vm.get_prop_readonly(oid, iter_atom)
+                        if iter_m.is_obj() {
+                            handled_iter = true
+                            let it = vm.call_sync(iter_m, src, [])?
+                            if it.is_obj() {
+                                let next_fn = vm.get_prop_readonly(it.as_obj(), vein_core.ATOM_NEXT)
+                                if next_fn.is_obj() {
+                                    let guard: u32 = 0
+                                    while guard < 100000 {
+                                        guard += 1
+                                        let step = vm.call_sync(next_fn, it, [])?
+                                        if !step.is_obj() { break }
+                                        let done_v = vm.get_prop_readonly(step.as_obj(), vein_core.ATOM_DONE)
+                                        if vm.to_bool(done_v) { break }
+                                        raw_items.push(vm.get_prop_readonly(step.as_obj(), vein_core.ATOM_VALUE))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !handled_iter {
+                let len = array_like_len(vm, src)
+                for i in 0..len {
+                    raw_items.push(array_like_get(mut vm, src, i))
+                }
+            }
+            let out_obj = vm.alloc_array([])
+            vm.push_temp_root(JsValue.from_obj(out_obj))
+            for i in 0..raw_items.len() {
+                let item = raw_items[i]
+                let val = if !map_fn.is_undefined() {
+                    match vm.call_sync(map_fn, map_this, [item, JsValue.from_number(i.to_f64())]) {
+                        .Ok(mv) => mv
+                        .Err(e) => {
+                            vm.pop_temp_root()
+                            return .Err(e)
+                        }
+                    }
+                } else {
+                    item
+                }
+                if vm.heap.objects[out_obj.raw.to_u64()].obj.kind is .Array(oai) {
+                    vm.heap.arrays[oai.to_u64()].elems.push(val)
+                    vm.heap.arrays[oai.to_u64()].length += 1
+                }
+            }
+            vm.pop_temp_root()
+            .Ok(JsValue.from_obj(out_obj))
+        }
+        103 => {
+            // Array.of(...items)
+            let out: Vec<JsValue> = Vec.with_capacity(args.len())
+            for i in 0..args.len() { out.push(args[i]) }
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        110 => {
+            // push(...items)
+            if is_real_array(vm, this_val) is .Some(ai) {
+                let aidx = ai.to_u64()
+                let cur_len = vm.heap.arrays[aidx].length.to_u64()
+                let elen = vm.heap.arrays[aidx].elems.len()
+                if cur_len > elen && cur_len < 65536 {
+                    for _k in elen..cur_len { vm.heap.arrays[aidx].elems.push(JS_EMPTY) }
+                }
+                for i in 0..args.len() {
+                    vm.heap.arrays[aidx].elems.push(args[i])
+                    vm.heap.arrays[aidx].length += 1
+                }
+                return .Ok(JsValue.from_number(vm.heap.arrays[aidx].length.to_f64()))
+            }
+            let len = array_like_len(vm, this_val)
+            for i in 0..args.len() {
+                let _ = vm.set_elem(this_val, JsValue.from_number((len + i).to_f64()), args[i])
+            }
+            let new_len = len + args.len()
+            if this_val.is_obj() {
+                let _ = vm.set_prop(this_val.as_obj(), vein_core.ATOM_LENGTH, JsValue.from_number(new_len.to_f64()))
+            }
+            .Ok(JsValue.from_number(new_len.to_f64()))
+        }
+        111 => {
+            // pop()
+            if is_real_array(vm, this_val) is .Some(ai) {
+                let aidx = ai.to_u64()
+                if vm.heap.arrays[aidx].length == 0 { return .Ok(JS_UNDEFINED) }
+                let new_len = vm.heap.arrays[aidx].length - 1
+                vm.heap.arrays[aidx].length = new_len
+                let u = new_len.to_u64()
+                if u < vm.heap.arrays[aidx].elems.len() {
+                    let v = vm.heap.arrays[aidx].elems[u]
+                    vm.heap.arrays[aidx].elems.truncate(u)
+                    return .Ok(if v.is_empty() { JS_UNDEFINED } else { v })
+                }
+                return .Ok(JS_UNDEFINED)
+            }
+            let len = array_like_len(vm, this_val)
+            if len == 0 { return .Ok(JS_UNDEFINED) }
+            let last = array_like_get(mut vm, this_val, len - 1)
+            if this_val.is_obj() {
+                let _ = vm.set_prop(this_val.as_obj(), vein_core.ATOM_LENGTH, JsValue.from_number((len - 1).to_f64()))
+            }
+            .Ok(last)
+        }
+        112 => {
+            // shift()
+            if is_real_array(vm, this_val) is .Some(ai) {
+                let aidx = ai.to_u64()
+                if vm.heap.arrays[aidx].length == 0 { return .Ok(JS_UNDEFINED) }
+                let first = if vm.heap.arrays[aidx].elems.len() > 0 {
+                    let v = vm.heap.arrays[aidx].elems[0]
+                    let n = vm.heap.arrays[aidx].elems.len()
+                    for i in 1..n {
+                        vm.heap.arrays[aidx].elems[i - 1] = vm.heap.arrays[aidx].elems[i]
+                    }
+                    vm.heap.arrays[aidx].elems.truncate(n - 1)
+                    if v.is_empty() { JS_UNDEFINED } else { v }
+                } else {
+                    JS_UNDEFINED
+                }
+                vm.heap.arrays[aidx].length -= 1
+                return .Ok(first)
+            }
+            .Ok(JS_UNDEFINED)
+        }
+        113 => {
+            // unshift(...items)
+            if is_real_array(vm, this_val) is .Some(ai) {
+                let aidx = ai.to_u64()
+                let old_len = vm.heap.arrays[aidx].elems.len()
+                let add = args.len()
+                let next: Vec<JsValue> = Vec.with_capacity(old_len + add)
+                for i in 0..add { next.push(args[i]) }
+                for i in 0..old_len { next.push(vm.heap.arrays[aidx].elems[i]) }
+                vm.heap.arrays[aidx].elems = move next
+                vm.heap.arrays[aidx].length += add.to_u32()
+                return .Ok(JsValue.from_number(vm.heap.arrays[aidx].length.to_f64()))
+            }
+            .Ok(JsValue.from_i32(0))
+        }
+        114 => {
+            // slice(start?, end?)
+            let len = array_like_len(vm, this_val)
+            let s = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 0), 0), len)
+            let e = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 1), len.to_i64()), len)
+            let out: Vec<JsValue> = if e > s { Vec.with_capacity(e - s) } else { [] }
+            if e > s {
+                for i in s..e {
+                    if array_like_has(mut vm, this_val, i) {
+                        out.push(array_like_get(mut vm, this_val, i))
+                    } else {
+                        out.push(JS_EMPTY)
+                    }
+                }
+            }
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        115 => {
+            // splice(start, deleteCount?, ...items)
+            let len = array_like_len(vm, this_val)
+            let start = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 0), 0), len)
+            let del_count: u64 = if args.len() <= 1 {
+                len - start
+            } else {
+                let dc = to_int_or_inf(vm, arg_at(args, 1), 0)
+                if dc <= 0 { 0 } else if dc.to_u64() > len - start { len - start } else { dc.to_u64() }
+            }
+            let removed: Vec<JsValue> = Vec.with_capacity(del_count)
+            for i in 0..del_count {
+                removed.push(array_like_get(mut vm, this_val, start + i))
+            }
+            if is_real_array(vm, this_val) is .Some(ai) {
+                let aidx = ai.to_u64()
+                let insert_count = if args.len() > 2 { args.len() - 2 } else { 0 }
+                let new_elems: Vec<JsValue> = Vec.with_capacity(len - del_count + insert_count)
+                for i in 0..start { new_elems.push(array_like_get(mut vm, this_val, i)) }
+                for i in 2..args.len() { new_elems.push(args[i]) }
+                for i in (start + del_count)..len { new_elems.push(array_like_get(mut vm, this_val, i)) }
+                let nl = new_elems.len().to_u32()
+                vm.heap.arrays[aidx].elems = move new_elems
+                vm.heap.arrays[aidx].length = nl
+            }
+            .Ok(JsValue.from_obj(vm.alloc_array(move removed)))
+        }
+        116 => {
+            // concat(...items) — respects [Symbol.isConcatSpreadable]
+            let spread_sym = JsValue.from_sym(ext_get_well_known_sym(mut vm, "isConcatSpreadable"))
+            let spread_atom = vm.atoms.intern(vm.to_prop_key(spread_sym))
+            let out: Vec<JsValue> = []
+            let this_spread = if this_val.is_obj() {
+                let sp = vm.get_prop_checked(this_val, this_val.as_obj(), spread_atom)?
+                if !sp.is_undefined() { vm.to_bool(sp) } else { is_real_array(vm, this_val) is .Some(_) }
+            } else { false }
+            if this_spread {
+                let n = array_like_len(vm, this_val)
+                for i in 0..n { out.push(array_like_get(mut vm, this_val, i)) }
+            } else {
+                out.push(this_val)
+            }
+            for ai in 0..args.len() {
+                let a = args[ai]
+                let a_spread = if a.is_obj() {
+                    let sp = vm.get_prop_checked(a, a.as_obj(), spread_atom)?
+                    if !sp.is_undefined() { vm.to_bool(sp) } else { is_real_array(vm, a) is .Some(_) }
+                } else { false }
+                if a_spread {
+                    let n = array_like_len(vm, a)
+                    for i in 0..n { out.push(array_like_get(mut vm, a, i)) }
+                } else {
+                    out.push(a)
+                }
+            }
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        117 => {
+            // join(sep?) — cycle-safe via vm.join_stack!
+            if this_val.is_obj() {
+                let tid = this_val.as_obj()
+                for ji in 0..vm.join_stack.len() {
+                    if vm.join_stack[ji] == tid {
+                        return .Ok(JsValue.from_str(vm.alloc_string("")))
+                    }
+                }
+                vm.join_stack.push(tid)
+            }
+            let sep = if args.len() == 0 || args[0].is_undefined() { "," } else { vm.to_utf8(args[0]) }
+            let len = array_like_len(vm, this_val)
+            let out = std.bytes.Bytes.new()
+            for i in 0..len {
+                if i > 0 { out.push_str(sep) }
+                let e = array_like_get(mut vm, this_val, i)
+                if !e.is_nullish() && !e.is_empty() {
+                    if is_real_array(vm, e) is .Some(_) {
+                        let sub = dispatch_array_fn(mut vm, FN_ARRAY_JOIN, e, [])?
+                        out.push_str(vm.to_utf8(sub))
+                    } else {
+                        out.push_str(vm.to_utf8(e))
+                    }
+                }
+            }
+            if this_val.is_obj() && vm.join_stack.len() > 0 {
+                vm.join_stack.truncate(vm.join_stack.len() - 1)
+            }
+            let s = std.bytes.Bytes.into_str(move out) ?? ""
+            .Ok(JsValue.from_str(vm.alloc_string(s)))
+        }
+        118 => {
+            // reverse()
+            if is_real_array(vm, this_val) is .Some(ai) {
+                let aidx = ai.to_u64()
+                let n = vm.heap.arrays[aidx].elems.len()
+                let lo: u64 = 0
+                if n > 1 {
+                    let hi = n - 1
+                    while lo < hi {
+                        let tmp = vm.heap.arrays[aidx].elems[lo]
+                        vm.heap.arrays[aidx].elems[lo] = vm.heap.arrays[aidx].elems[hi]
+                        vm.heap.arrays[aidx].elems[hi] = tmp
+                        lo += 1
+                        hi -= 1
+                    }
+                }
+            }
+            .Ok(this_val)
+        }
+        119 => {
+            // sort(compareFn?)
+            let cmp_fn = arg_at(args, 0)
+            let len = array_like_len(vm, this_val)
+            let items: Vec<JsValue> = Vec.with_capacity(len)
+            for i in 0..len { items.push(array_like_get(mut vm, this_val, i)) }
+            match stable_sort_values(mut vm, move items, cmp_fn) {
+                .Ok(sorted) => {
+                    if is_real_array(vm, this_val) is .Some(ai) {
+                        let aidx = ai.to_u64()
+                        vm.heap.arrays[aidx].elems = move sorted
+                        vm.heap.arrays[aidx].length = len.to_u32()
+                    } else {
+                        for i in 0..sorted.len() {
+                            let _ = vm.set_elem(this_val, JsValue.from_number(i.to_f64()), sorted[i])
+                        }
+                    }
+                    .Ok(this_val)
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        120 => {
+            // indexOf(search, fromIndex?)
+            let needle = arg_at(args, 0)
+            let len = array_like_len(vm, this_val)
+            let from = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 1), 0), len)
+            for i in from..len {
+                if array_like_has(mut vm, this_val, i) {
+                    if vm.strict_eq(array_like_get(mut vm, this_val, i), needle) {
+                        return .Ok(JsValue.from_number(i.to_f64()))
+                    }
+                }
+            }
+            .Ok(JsValue.from_i32(-1))
+        }
+        121 => {
+            // lastIndexOf(search, fromIndex?)
+            let needle = arg_at(args, 0)
+            let len = array_like_len(vm, this_val)
+            if len == 0 { return .Ok(JsValue.from_i32(-1)) }
+            let raw_from = if args.len() >= 2 { to_int_or_inf(vm, args[1], (len - 1).to_i64()) } else { (len - 1).to_i64() }
+            let start_i64 = if raw_from < 0 { len.to_i64() + raw_from } else if raw_from >= len.to_i64() { (len - 1).to_i64() } else { raw_from }
+            if start_i64 < 0 { return .Ok(JsValue.from_i32(-1)) }
+            let i = start_i64
+            while i >= 0 {
+                let u = i.to_u64()
+                if array_like_has(mut vm, this_val, u) {
+                    if vm.strict_eq(array_like_get(mut vm, this_val, u), needle) {
+                        return .Ok(JsValue.from_number(u.to_f64()))
+                    }
+                }
+                i -= 1
+            }
+            .Ok(JsValue.from_i32(-1))
+        }
+        122 => {
+            // includes(search, fromIndex?)
+            let needle = arg_at(args, 0)
+            let len = array_like_len(vm, this_val)
+            let from = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 1), 0), len)
+            for i in from..len {
+                if vm.same_value_zero(array_like_get(mut vm, this_val, i), needle) {
+                    return .Ok(JS_TRUE)
+                }
+            }
+            .Ok(JS_FALSE)
+        }
+        123 => {
+            // forEach(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            for i in 0..len {
+                if !array_like_has(mut vm, this_val, i) { continue }
+                let e = array_like_get(mut vm, this_val, i)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(i.to_f64()), this_val])
+                if r is .Err(err) { return .Err(err) }
+            }
+            .Ok(JS_UNDEFINED)
+        }
+        124 => {
+            // map(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            if !cb.is_obj() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Array.prototype.map callback is not a function")))
+            }
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            let out_obj = vm.alloc_array([])
+            if vm.heap.objects[out_obj.raw.to_u64()].obj.kind is .Array(oai) {
+                vm.heap.arrays[oai.to_u64()].length = len.to_u32()
+            }
+            vm.push_temp_root(JsValue.from_obj(out_obj))
+            for i in 0..len {
+                if !array_like_has(mut vm, this_val, i) {
+                    if vm.heap.objects[out_obj.raw.to_u64()].obj.kind is .Array(oai) {
+                        vm.heap.arrays[oai.to_u64()].elems.push(JS_EMPTY)
+                    }
+                    continue
+                }
+                let e = array_like_get(mut vm, this_val, i)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(i.to_f64()), this_val])
+                match r {
+                    .Ok(v) => {
+                        if vm.heap.objects[out_obj.raw.to_u64()].obj.kind is .Array(oai) {
+                            vm.heap.arrays[oai.to_u64()].elems.push(v)
+                        }
+                    }
+                    .Err(err) => {
+                        vm.pop_temp_root()
+                        return .Err(err)
+                    }
+                }
+            }
+            vm.pop_temp_root()
+            .Ok(JsValue.from_obj(out_obj))
+        }
+        125 => {
+            // filter(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            if !cb.is_obj() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Array.prototype.filter callback is not a function")))
+            }
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            let out_obj = vm.alloc_array([])
+            vm.push_temp_root(JsValue.from_obj(out_obj))
+            for i in 0..len {
+                if !array_like_has(mut vm, this_val, i) { continue }
+                let e = array_like_get(mut vm, this_val, i)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(i.to_f64()), this_val])
+                match r {
+                    .Ok(v) => if vm.to_bool(v) {
+                        if vm.heap.objects[out_obj.raw.to_u64()].obj.kind is .Array(oai) {
+                            vm.heap.arrays[oai.to_u64()].elems.push(e)
+                            vm.heap.arrays[oai.to_u64()].length += 1
+                        }
+                    }
+                    .Err(err) => {
+                        vm.pop_temp_root()
+                        return .Err(err)
+                    }
+                }
+            }
+            vm.pop_temp_root()
+            .Ok(JsValue.from_obj(out_obj))
+        }
+        126 => {
+            // reduce(cb, init?)
+            let cb = arg_at(args, 0)
+            let len = array_like_len(vm, this_val)
+            let acc = JS_UNDEFINED
+            let has_acc = false
+            let start: u64 = 0
+            if args.len() >= 2 {
+                acc = args[1]
+                has_acc = true
+            } else {
+                while start < len && !has_acc {
+                    if array_like_has(mut vm, this_val, start) {
+                        acc = array_like_get(mut vm, this_val, start)
+                        has_acc = true
+                    }
+                    start += 1
+                }
+                if !has_acc {
+                    return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Reduce of empty array with no initial value")))
+                }
+            }
+            for i in start..len {
+                if !array_like_has(mut vm, this_val, i) { continue }
+                let e = array_like_get(mut vm, this_val, i)
+                let r = vm.call_sync(cb, JS_UNDEFINED, [acc, e, JsValue.from_number(i.to_f64()), this_val])
+                match r {
+                    .Ok(v) => acc = v
+                    .Err(err) => return .Err(err)
+                }
+            }
+            .Ok(acc)
+        }
+        127 => {
+            // reduceRight(cb, init?)
+            let cb = arg_at(args, 0)
+            let len = array_like_len(vm, this_val)
+            let acc = JS_UNDEFINED
+            let has_acc = false
+            let pos = len.to_i64() - 1
+            if args.len() >= 2 {
+                acc = args[1]
+                has_acc = true
+            } else {
+                while pos >= 0 && !has_acc {
+                    let u = pos.to_u64()
+                    if array_like_has(mut vm, this_val, u) {
+                        acc = array_like_get(mut vm, this_val, u)
+                        has_acc = true
+                    }
+                    pos -= 1
+                }
+                if !has_acc {
+                    return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Reduce of empty array with no initial value")))
+                }
+            }
+            while pos >= 0 {
+                let u = pos.to_u64()
+                if array_like_has(mut vm, this_val, u) {
+                    let e = array_like_get(mut vm, this_val, u)
+                    let r = vm.call_sync(cb, JS_UNDEFINED, [acc, e, JsValue.from_number(u.to_f64()), this_val])
+                    match r {
+                        .Ok(v) => acc = v
+                        .Err(err) => return .Err(err)
+                    }
+                }
+                pos -= 1
+            }
+            .Ok(acc)
+        }
+        128 => {
+            // find(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            for i in 0..len {
+                let e = array_like_get(mut vm, this_val, i)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(i.to_f64()), this_val])
+                match r {
+                    .Ok(v) => if vm.to_bool(v) { return .Ok(e) }
+                    .Err(err) => return .Err(err)
+                }
+            }
+            .Ok(JS_UNDEFINED)
+        }
+        129 => {
+            // findIndex(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            for i in 0..len {
+                let e = array_like_get(mut vm, this_val, i)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(i.to_f64()), this_val])
+                match r {
+                    .Ok(v) => if vm.to_bool(v) { return .Ok(JsValue.from_number(i.to_f64())) }
+                    .Err(err) => return .Err(err)
+                }
+            }
+            .Ok(JsValue.from_i32(-1))
+        }
+        130 => {
+            // findLast(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            let pos = len.to_i64() - 1
+            while pos >= 0 {
+                let u = pos.to_u64()
+                let e = array_like_get(mut vm, this_val, u)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(u.to_f64()), this_val])
+                match r {
+                    .Ok(v) => if vm.to_bool(v) { return .Ok(e) }
+                    .Err(err) => return .Err(err)
+                }
+                pos -= 1
+            }
+            .Ok(JS_UNDEFINED)
+        }
+        131 => {
+            // findLastIndex(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            let pos = len.to_i64() - 1
+            while pos >= 0 {
+                let u = pos.to_u64()
+                let e = array_like_get(mut vm, this_val, u)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(u.to_f64()), this_val])
+                match r {
+                    .Ok(v) => if vm.to_bool(v) { return .Ok(JsValue.from_number(u.to_f64())) }
+                    .Err(err) => return .Err(err)
+                }
+                pos -= 1
+            }
+            .Ok(JsValue.from_i32(-1))
+        }
+        132 => {
+            // some(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            for i in 0..len {
+                if !array_like_has(mut vm, this_val, i) { continue }
+                let e = array_like_get(mut vm, this_val, i)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(i.to_f64()), this_val])
+                match r {
+                    .Ok(v) => if vm.to_bool(v) { return .Ok(JS_TRUE) }
+                    .Err(err) => return .Err(err)
+                }
+            }
+            .Ok(JS_FALSE)
+        }
+        133 => {
+            // every(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            for i in 0..len {
+                if !array_like_has(mut vm, this_val, i) { continue }
+                let e = array_like_get(mut vm, this_val, i)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(i.to_f64()), this_val])
+                match r {
+                    .Ok(v) => if !vm.to_bool(v) { return .Ok(JS_FALSE) }
+                    .Err(err) => return .Err(err)
+                }
+            }
+            .Ok(JS_TRUE)
+        }
+        134 => {
+            // flat(depth = 1)
+            let d = if args.len() == 0 || args[0].is_undefined() { 1i64 } else { to_int_or_inf(vm, args[0], 1) }
+            let out: Vec<JsValue> = []
+            flatten_into(mut vm, this_val, d, mut out)
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        135 => {
+            // flatMap(cb, thisArg?)
+            let cb = arg_at(args, 0)
+            let cb_this = arg_at(args, 1)
+            let len = array_like_len(vm, this_val)
+            let out: Vec<JsValue> = []
+            for i in 0..len {
+                if !array_like_has(mut vm, this_val, i) { continue }
+                let e = array_like_get(mut vm, this_val, i)
+                let r = vm.call_sync(cb, cb_this, [e, JsValue.from_number(i.to_f64()), this_val])
+                match r {
+                    .Ok(mv) => {
+                        if is_real_array(vm, mv) is .Some(_) {
+                            flatten_into(mut vm, mv, 0, mut out)
+                        } else {
+                            out.push(mv)
+                        }
+                    }
+                    .Err(err) => return .Err(err)
+                }
+            }
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        136 => {
+            // fill(val, start?, end?)
+            let val = arg_at(args, 0)
+            let len = array_like_len(vm, this_val)
+            let s = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 1), 0), len)
+            let e = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 2), len.to_i64()), len)
+            if e > s {
+                for i in s..e {
+                    let _ = vm.set_elem(this_val, JsValue.from_number(i.to_f64()), val)
+                }
+            }
+            .Ok(this_val)
+        }
+        137 => {
+            // copyWithin(target, start, end?)
+            let len = array_like_len(vm, this_val)
+            let to = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 0), 0), len)
+            let from = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 1), 0), len)
+            let final = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 2), len.to_i64()), len)
+            if final > from && to < len {
+                let count = if final - from < len - to { final - from } else { len - to }
+                let snap: Vec<JsValue> = Vec.with_capacity(count)
+                for i in 0..count { snap.push(array_like_get(mut vm, this_val, from + i)) }
+                for i in 0..count {
+                    let _ = vm.set_elem(this_val, JsValue.from_number((to + i).to_f64()), snap[i])
+                }
+            }
+            .Ok(this_val)
+        }
+        138 => {
+            // at(index)
+            let len = array_like_len(vm, this_val)
+            let idx = to_int_or_inf(vm, arg_at(args, 0), 0)
+            let pos = if idx < 0 { len.to_i64() + idx } else { idx }
+            if pos < 0 || pos >= len.to_i64() { return .Ok(JS_UNDEFINED) }
+            .Ok(array_like_get(mut vm, this_val, pos.to_u64()))
+        }
+        139 => {
+            // entries() -> array of [i, val]
+            let len = array_like_len(vm, this_val)
+            let out: Vec<JsValue> = Vec.with_capacity(len)
+            for i in 0..len {
+                let v = array_like_get(mut vm, this_val, i)
+                let pair = vm.alloc_array([JsValue.from_number(i.to_f64()), v])
+                out.push(JsValue.from_obj(pair))
+            }
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        140 => {
+            // keys()
+            let len = array_like_len(vm, this_val)
+            let out: Vec<JsValue> = Vec.with_capacity(len)
+            for i in 0..len { out.push(JsValue.from_number(i.to_f64())) }
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        141 => {
+            // values()
+            let len = array_like_len(vm, this_val)
+            let out: Vec<JsValue> = Vec.with_capacity(len)
+            for i in 0..len { out.push(array_like_get(mut vm, this_val, i)) }
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        142 => {
+            // toReversed()
+            let len = array_like_len(vm, this_val)
+            let out: Vec<JsValue> = Vec.with_capacity(len)
+            let i = len.to_i64() - 1
+            while i >= 0 {
+                out.push(array_like_get(mut vm, this_val, i.to_u64()))
+                i -= 1
+            }
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        143 => {
+            // toSorted(compareFn?)
+            let len = array_like_len(vm, this_val)
+            let items: Vec<JsValue> = Vec.with_capacity(len)
+            for i in 0..len { items.push(array_like_get(mut vm, this_val, i)) }
+            match stable_sort_values(mut vm, move items, arg_at(args, 0)) {
+                .Ok(sorted) => .Ok(JsValue.from_obj(vm.alloc_array(move sorted)))
+                .Err(e) => .Err(e)
+            }
+        }
+        144 => {
+            // toSpliced(start, deleteCount?, ...items)
+            let len = array_like_len(vm, this_val)
+            let start = clamp_rel_index(to_int_or_inf(vm, arg_at(args, 0), 0), len)
+            let del_count: u64 = if args.len() <= 1 {
+                len - start
+            } else {
+                let dc = to_int_or_inf(vm, arg_at(args, 1), 0)
+                if dc <= 0 { 0 } else if dc.to_u64() > len - start { len - start } else { dc.to_u64() }
+            }
+            let out: Vec<JsValue> = []
+            for i in 0..start { out.push(array_like_get(mut vm, this_val, i)) }
+            for i in 2..args.len() { out.push(args[i]) }
+            for i in (start + del_count)..len { out.push(array_like_get(mut vm, this_val, i)) }
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        145 => {
+            // with(index, value)
+            let len = array_like_len(vm, this_val)
+            let idx = to_int_or_inf(vm, arg_at(args, 0), 0)
+            let pos = if idx < 0 { len.to_i64() + idx } else { idx }
+            if pos < 0 || pos >= len.to_i64() {
+                return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "Invalid index in Array.prototype.with")))
+            }
+            let out: Vec<JsValue> = Vec.with_capacity(len)
+            for i in 0..len { out.push(array_like_get(mut vm, this_val, i)) }
+            out[pos.to_u64()] = arg_at(args, 1)
+            .Ok(JsValue.from_obj(vm.alloc_array(move out)))
+        }
+        146 => {
+            // toString() -> join(",")
+            dispatch_array_fn(mut vm, FN_ARRAY_JOIN, this_val, [])
+        }
+        _ => .Err(JsValue.from_obj(vm.alloc_error("TypeError", "unknown Array builtin")))
+    }
+}

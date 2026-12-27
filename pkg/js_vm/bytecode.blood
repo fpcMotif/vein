@@ -1,0 +1,274 @@
+/// Register-based bytecode (`Op`, `Chunk`, `FunctionProto`) and 4-entry inline caches (`IcSlot`).
+namespace vein_js_vm
+
+@derive(Copy, Eq, Show)
+pub struct UpvalueDesc {
+    /// `true` = capture register `index` from immediate enclosing frame;
+    /// `false` = capture upvalue `index` from enclosing closure.
+    pub is_local: bool
+    pub index: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExceptionHandler {
+    pub try_start: u32
+    pub try_end: u32
+    pub catch_pc: Option<u32>
+    pub catch_reg: u16
+    pub finally_pc: Option<u32>
+}
+
+pub const IC_MAX_ENTRIES: u8 = 4
+pub const IC_NO_PROTO: u32 = 0xffff_ffffu32
+
+@derive(Copy, Eq, Show)
+pub struct IcEntry {
+    pub shape: ShapeId
+    pub offset: u32
+    pub attrs: u8
+    pub is_transition: bool
+    pub target_shape: ShapeId
+    /// `IC_NO_PROTO` if receiver has `proto == None`; otherwise receiver's `proto.raw` (BUG-JS-1 guard).
+    pub receiver_proto: u32
+    /// `IC_NO_PROTO` for own property; otherwise prototype `ObjId.raw` where prop was found.
+    pub proto_holder: u32
+    pub proto_epoch: u64
+}
+
+pub fn IcEntry.empty() -> IcEntry {
+    IcEntry {
+        shape: ROOT_SHAPE_ID
+        offset: 0
+        attrs: 0
+        is_transition: false
+        target_shape: ROOT_SHAPE_ID
+        receiver_proto: IC_NO_PROTO
+        proto_holder: IC_NO_PROTO
+        proto_epoch: 0
+    }
+}
+
+/// Fixed inline 4-entry Monomorphic -> Polymorphic -> Megamorphic inline cache slot.
+@derive(Eq, Show)
+pub struct IcSlot {
+    pub len: u8
+    pub megamorphic: bool
+    pub entries: [IcEntry; 4]
+}
+
+pub fn IcSlot.new() -> IcSlot {
+    let e = IcEntry.empty()
+    IcSlot { len: 0, megamorphic: false, entries: [e, e, e, e] }
+}
+
+/// Inserts an entry into `slot`, transitioning to `megamorphic` once > 4 distinct (shape, proto) pairs occur.
+@inline
+pub fn IcSlot.record(mut slot: IcSlot, entry: IcEntry) {
+    if slot.megamorphic {
+        return
+    }
+    let n = slot.len.to_u64()
+    for i in 0..n {
+        if slot.entries[i].shape == entry.shape && slot.entries[i].receiver_proto == entry.receiver_proto {
+            slot.entries[i] = entry
+            return
+        }
+    }
+    if slot.len >= IC_MAX_ENTRIES {
+        slot.megamorphic = true
+        return
+    }
+    slot.entries[n] = entry
+    slot.len += 1
+}
+
+/// Compact register-based bytecode instruction set with fused superinstructions and IC slots.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    // Constants & Moves
+    LoadConst { dst: u16, idx: u32 }
+    LoadInt { dst: u16, val: i32 }
+    LoadUndef { dst: u16 }
+    LoadNull { dst: u16 }
+    LoadTrue { dst: u16 }
+    LoadFalse { dst: u16 }
+    Move { dst: u16, src: u16 }
+
+    // Arithmetic & Bitwise
+    Add { dst: u16, lhs: u16, rhs: u16 }
+    Sub { dst: u16, lhs: u16, rhs: u16 }
+    Mul { dst: u16, lhs: u16, rhs: u16 }
+    Div { dst: u16, lhs: u16, rhs: u16 }
+    Mod { dst: u16, lhs: u16, rhs: u16 }
+    Pow { dst: u16, lhs: u16, rhs: u16 }
+    Neg { dst: u16, src: u16 }
+    BitAnd { dst: u16, lhs: u16, rhs: u16 }
+    BitOr { dst: u16, lhs: u16, rhs: u16 }
+    BitXor { dst: u16, lhs: u16, rhs: u16 }
+    BitNot { dst: u16, src: u16 }
+    Shl { dst: u16, lhs: u16, rhs: u16 }
+    Shr { dst: u16, lhs: u16, rhs: u16 }
+    Ushr { dst: u16, lhs: u16, rhs: u16 }
+    Inc { reg: u16 }
+    Dec { reg: u16 }
+    Not { dst: u16, src: u16 }
+
+    // Comparisons & Unary/Relational
+    Eq { dst: u16, lhs: u16, rhs: u16 }
+    StrictEq { dst: u16, lhs: u16, rhs: u16 }
+    Neq { dst: u16, lhs: u16, rhs: u16 }
+    StrictNeq { dst: u16, lhs: u16, rhs: u16 }
+    Lt { dst: u16, lhs: u16, rhs: u16 }
+    Le { dst: u16, lhs: u16, rhs: u16 }
+    Gt { dst: u16, lhs: u16, rhs: u16 }
+    Ge { dst: u16, lhs: u16, rhs: u16 }
+    TypeOf { dst: u16, src: u16 }
+    InstanceOf { dst: u16, lhs: u16, rhs: u16 }
+    In { dst: u16, prop: u16, obj: u16 }
+
+    // Control Flow & Fused Compare+Branch Superinstructions
+    Jump { target: u32 }
+    JumpIfFalse { cond: u16, target: u32 }
+    JumpIfTrue { cond: u16, target: u32 }
+    JumpIfNullish { cond: u16, target: u32 }
+    /// Jumps to `target` if `regs[lhs] < regs[rhs]` (fast i32 Smi path).
+    LtJump { lhs: u16, rhs: u16, target: u32 }
+    /// Jumps to `target` if `regs[lhs] <= regs[rhs]` (fast i32 Smi path).
+    LeJump { lhs: u16, rhs: u16, target: u32 }
+
+    // Properties & Elements
+    GetPropIC { dst: u16, obj: u16, atom: vein_core.AtomId, ic: u32 }
+    SetPropIC { obj: u16, atom: vein_core.AtomId, val: u16, ic: u32 }
+    GetElem { dst: u16, obj: u16, key: u16 }
+    SetElem { obj: u16, key: u16, val: u16 }
+    DelProp { dst: u16, obj: u16, atom: vein_core.AtomId }
+    DelElem { dst: u16, obj: u16, key: u16 }
+
+    // Allocation, Closures, Upvalues & Globals
+    NewObj { dst: u16 }
+    NewArr { dst: u16, start: u16, count: u16 }
+    NewClosure { dst: u16, proto: ProtoId }
+    GetUpval { dst: u16, idx: u16 }
+    SetUpval { idx: u16, val: u16 }
+    CloseUpval { from_reg: u16 }
+    GetGlobal { dst: u16, atom: vein_core.AtomId }
+    SetGlobal { atom: vein_core.AtomId, val: u16 }
+    DefGlobal { atom: vein_core.AtomId, val: u16 }
+    LoadThis { dst: u16 }
+    LoadNewTarget { dst: u16 }
+    LoadArgs { dst: u16 }
+    LoadRest { dst: u16, start_idx: u16 }
+    DefineAccessor { obj: u16, atom: vein_core.AtomId, fn_reg: u16, is_setter: bool }
+
+    // Calls, Constructors, Returns & Exceptions
+    Call { dst: u16, callee: u16, arg_base: u16, argc: u16 }
+    CallMethod { dst: u16, obj: u16, atom: vein_core.AtomId, arg_base: u16, argc: u16, ic: u32 }
+    CallSpread { dst: u16, callee: u16, this_reg: u16, args_arr: u16 }
+    Construct { dst: u16, callee: u16, arg_base: u16, argc: u16 }
+    ConstructSpread { dst: u16, callee: u16, args_arr: u16 }
+    Return { src: u16 }
+    Throw { src: u16 }
+    EnterTry { handler_idx: u32 }
+    LeaveTry
+    EndFinally
+
+    // Iteration, Generators, Async, Spread, Classes, Super & Direct Eval
+    ForInInit { dst: u16, obj: u16 }
+    ForInNext { dst: u16, iter: u16, done_target: u32 }
+    IterInit { dst: u16, obj: u16 }
+    IterNext { dst: u16, iter: u16, done_target: u32 }
+    Yield { dst: u16, val: u16 }
+    Await { dst: u16, val: u16 }
+    Spread { dst_arr: u16, src: u16 }
+    ObjectCopyDataProps { dst: u16, src: u16 }
+    NewClass { dst: u16, ctor: u16, super_cls: u16, has_super: bool }
+    GetSuper { dst: u16, obj: u16, atom: vein_core.AtomId }
+    EvalDirect { dst: u16, src: u16 }
+    Nop
+}
+
+pub struct Chunk {
+    pub code: Vec<Op>
+    pub consts: Vec<JsValue>
+    pub lines: Vec<u32>
+    pub handlers: Vec<ExceptionHandler>
+    pub ic_slots: Vec<IcSlot>
+}
+
+pub fn Chunk.new() -> Chunk {
+    Chunk {
+        code: []
+        consts: []
+        lines: []
+        handlers: []
+        ic_slots: []
+    }
+}
+
+pub fn Chunk.emit(mut c: Chunk, op: Op, line: u32) -> u32 {
+    let pc = c.code.len().to_u32()
+    c.code.push(op)
+    c.lines.push(line)
+    pc
+}
+
+pub fn Chunk.add_const(mut c: Chunk, val: JsValue) -> u32 {
+    let idx = c.consts.len().to_u32()
+    c.consts.push(val)
+    idx
+}
+
+pub fn Chunk.alloc_ic(mut c: Chunk) -> u32 {
+    let idx = c.ic_slots.len().to_u32()
+    c.ic_slots.push(IcSlot.new())
+    idx
+}
+
+pub fn Chunk.add_handler(mut c: Chunk, h: ExceptionHandler) -> u32 {
+    let idx = c.handlers.len().to_u32()
+    c.handlers.push(h)
+    idx
+}
+
+pub fn Chunk.patch_jump(mut c: Chunk, pc: u32, target: u32) {
+    let idx = pc.to_u64()
+    c.code[idx] = match c.code[idx] {
+        .Jump { .. } => .Jump { target }
+        .JumpIfFalse { cond, .. } => .JumpIfFalse { cond, target }
+        .JumpIfTrue { cond, .. } => .JumpIfTrue { cond, target }
+        .JumpIfNullish { cond, .. } => .JumpIfNullish { cond, target }
+        .LtJump { lhs, rhs, .. } => .LtJump { lhs, rhs, target }
+        .LeJump { lhs, rhs, .. } => .LeJump { lhs, rhs, target }
+        .ForInNext { dst, iter, .. } => .ForInNext { dst, iter, done_target: target }
+        .IterNext { dst, iter, .. } => .IterNext { dst, iter, done_target: target }
+        other => other
+    }
+}
+
+pub struct FunctionProto {
+    pub name: vein_core.AtomId
+    pub param_count: u16
+    pub reg_count: u16
+    pub is_strict: bool
+    pub is_async: bool
+    pub is_generator: bool
+    pub is_arrow: bool
+    pub uses_passed_args: bool
+    pub upvalues: Vec<UpvalueDesc>
+    pub chunk: Chunk
+}
+
+pub fn FunctionProto.new(name: vein_core.AtomId, param_count: u16, reg_count: u16) -> FunctionProto {
+    FunctionProto {
+        name
+        param_count
+        reg_count
+        is_strict: false
+        is_async: false
+        is_generator: false
+        is_arrow: false
+        uses_passed_args: false
+        upvalues: []
+        chunk: Chunk.new()
+    }
+}

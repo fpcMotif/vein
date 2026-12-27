@@ -1,0 +1,5 @@
+namespace vein_node_rt
+
+pub fn version() -> str {
+    "0.1.0"
+}

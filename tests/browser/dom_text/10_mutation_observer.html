@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>MutationObserver Microtask Delivery</title>
+
+</head>
+<body>
+<div id="target" data-a="1">hello</div>
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+const target = document.getElementById("target");
+const events = [];
+const mo = new MutationObserver((records) => {
+  for (const r of records) {
+    events.push(r.type + ":" + (r.attributeName || r.addedNodes.length));
+    if (r.type === "attributes") {
+      assertEq("attributeOldValue", r.oldValue, "1");
+    }
+  }
+});
+mo.observe(target, { childList: true, attributes: true, attributeOldValue: true, attributeFilter: ["data-a"], characterData: true, subtree: true });
+
+target.setAttribute("data-a", "2");
+target.setAttribute("data-ignored", "x");
+const span = document.createElement("span");
+target.appendChild(span);
+target.firstChild.data = "world";
+
+assertEq("sync before microtask empty", events.length, 0);
+Promise.resolve().then(() => {
+  assertEq("microtask delivered", events.join(","), "attributes:data-a,childList:1,characterData:0");
+  target.setAttribute("data-a", "3");
+  const taken = mo.takeRecords();
+  assertEq("takeRecords count", taken.length, 1);
+  mo.disconnect();
+  target.setAttribute("data-a", "4");
+  Promise.resolve().then(() => {
+    assertEq("disconnected no new records", events.length, 3);
+    console.log("DONE");
+  });
+});
+
+</script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Percentage width, height, padding, margin</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .outer { width: 400px; height: 200px; }
+        .inner { width: 50%; height: 50%; padding-top: 10%; margin-left: 10%; box-sizing: content-box; }
+        .leaf { width: 50%; height: 50%; }
+        
+</style>
+</head>
+<body>
+
+        <div class="outer" data-t="outer">
+          <div class="inner" data-t="inner">
+            <div class="leaf" data-t="leaf"></div>
+          </div>
+        </div>
+        
+</body>
+</html>

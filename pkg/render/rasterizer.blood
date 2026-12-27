@@ -1,0 +1,490 @@
+/// Software Rasterizer executing `DisplayList` items into an RGBA8 `Framebuffer`.
+namespace vein_render
+
+priv struct SavedLayer {
+    fb: Framebuffer
+    opacity: f32
+}
+
+priv fn clone_clips(src: Vec<ClipEntry>) -> Vec<ClipEntry> {
+    let out: Vec<ClipEntry> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn stroke_border(
+    mut fb: Framebuffer,
+    rect: vein_core.Rect,
+    widths: vein_core.Edges,
+    colors: [vein_core.Color; 4],
+    radii: [f32; 4],
+) {
+    if rect.is_empty() {
+        return
+    }
+    let wt = std.f32.max(0.0, widths.top)
+    let wr = std.f32.max(0.0, widths.right)
+    let wb = std.f32.max(0.0, widths.bottom)
+    let wl = std.f32.max(0.0, widths.left)
+    if wt <= 0.0 && wr <= 0.0 && wb <= 0.0 && wl <= 0.0 {
+        return
+    }
+    let norm = normalize_radii(rect, radii)
+    let has_r = norm[0] > 0.0 || norm[1] > 0.0 || norm[2] > 0.0 || norm[3] > 0.0
+    let uniform_color = colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3]
+
+    // Fast SIMD rect-bar path for sharp uniform-color borders
+    if !has_r && uniform_color {
+        let c = colors[0]
+        if c.a == 0u8 {
+            return
+        }
+        let clamp_t = std.f32.min(wt, rect.h)
+        let clamp_b = std.f32.min(wb, std.f32.max(0.0, rect.h - clamp_t))
+        let mid_h = std.f32.max(0.0, rect.h - clamp_t - clamp_b)
+        let clamp_l = std.f32.min(wl, rect.w)
+        let clamp_r = std.f32.min(wr, std.f32.max(0.0, rect.w - clamp_l))
+        if clamp_t > 0.0 {
+            fb.fill_rect(vein_core.Rect.new(rect.x, rect.y, rect.w, clamp_t), c)
+        }
+        if clamp_b > 0.0 {
+            fb.fill_rect(vein_core.Rect.new(rect.x, rect.y + rect.h - clamp_b, rect.w, clamp_b), c)
+        }
+        if mid_h > 0.0 {
+            if clamp_l > 0.0 {
+                fb.fill_rect(vein_core.Rect.new(rect.x, rect.y + clamp_t, clamp_l, mid_h), c)
+            }
+            if clamp_r > 0.0 {
+                fb.fill_rect(vein_core.Rect.new(rect.x + rect.w - clamp_r, rect.y + clamp_t, clamp_r, mid_h), c)
+            }
+        }
+        return
+    }
+
+    let (x0, y0, x1, y1) = fb.clipped_bounds(rect)
+    if x1 <= x0 || y1 <= y0 {
+        return
+    }
+    let inner = rect.inset(vein_core.Edges.new(wt, wr, wb, wl))
+    let inner_radii: [f32; 4] = [
+        std.f32.max(0.0, norm[0] - std.f32.max(wt, wl))
+        std.f32.max(0.0, norm[1] - std.f32.max(wt, wr))
+        std.f32.max(0.0, norm[2] - std.f32.max(wb, wr))
+        std.f32.max(0.0, norm[3] - std.f32.max(wb, wl))
+    ]
+    let norm_inner = normalize_radii(inner, inner_radii)
+    let has_rclip = fb.has_rounded_clip()
+
+    let y = y0
+    while y < y1 {
+        let py = y.to_f32() + 0.5
+        let x = x0
+        while x < x1 {
+            let px = x.to_f32() + 0.5
+            let outer_cov = if has_r {
+                sdf_to_coverage(rounded_rect_sdf(px, py, rect, norm))
+            } else {
+                1.0
+            }
+            if outer_cov > 0.0 {
+                let inner_cov = if inner.is_empty() {
+                    0.0
+                } else if has_r {
+                    sdf_to_coverage(rounded_rect_sdf(px, py, inner, norm_inner))
+                } else {
+                    if inner.contains(px, py) { 1.0 } else { 0.0 }
+                }
+                let ring_cov = outer_cov * (1.0 - inner_cov)
+                if ring_cov > 0.0 {
+                    // Pick owning border side by normalized distance (exact CSS miter join)
+                    let best_side: u64 = 0u64
+                    let best_ratio: f32 = 1e9
+                    if wt > 0.0 {
+                        let r = (py - rect.y) / wt
+                        if r < best_ratio {
+                            best_ratio = r
+                            best_side = 0u64
+                        }
+                    }
+                    if wr > 0.0 {
+                        let r = (rect.x + rect.w - px) / wr
+                        if r < best_ratio {
+                            best_ratio = r
+                            best_side = 1u64
+                        }
+                    }
+                    if wb > 0.0 {
+                        let r = (rect.y + rect.h - py) / wb
+                        if r < best_ratio {
+                            best_ratio = r
+                            best_side = 2u64
+                        }
+                    }
+                    if wl > 0.0 {
+                        let r = (px - rect.x) / wl
+                        if r < best_ratio {
+                            best_ratio = r
+                            best_side = 3u64
+                        }
+                    }
+                    let c = colors[best_side]
+                    if c.a > 0u8 {
+                        let final_cov = if has_rclip {
+                            ring_cov * fb.rounded_clip_coverage(px, py)
+                        } else {
+                            ring_cov
+                        }
+                        if final_cov > 0.0 {
+                            fb.blend_pixel_cov(x, y, c, final_cov)
+                        }
+                    }
+                }
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+priv fn sample_gradient(stops: Vec<GradientStop>, t: f32) -> vein_core.Color {
+    let n = stops.len()
+    if n == 0u64 {
+        return vein_core.Color.transparent()
+    }
+    if n == 1u64 || t <= stops[0].offset {
+        return stops[0].color
+    }
+    if t >= stops[n - 1u64].offset {
+        return stops[n - 1u64].color
+    }
+    let i: u64 = 0
+    while i + 1u64 < n {
+        let s0 = stops[i]
+        let s1 = stops[i + 1u64]
+        if t >= s0.offset && t <= s1.offset {
+            let span = s1.offset - s0.offset
+            let f = if span <= 0.00001 { 0.0 } else { (t - s0.offset) / span }
+            let r = std.f32.round(s0.color.r.to_f32() + (s1.color.r.to_f32() - s0.color.r.to_f32()) * f)
+            let g = std.f32.round(s0.color.g.to_f32() + (s1.color.g.to_f32() - s0.color.g.to_f32()) * f)
+            let b = std.f32.round(s0.color.b.to_f32() + (s1.color.b.to_f32() - s0.color.b.to_f32()) * f)
+            let a = std.f32.round(s0.color.a.to_f32() + (s1.color.a.to_f32() - s0.color.a.to_f32()) * f)
+            return vein_core.Color.rgba(
+                std.f32.clamp(r, 0.0, 255.0).to_u8()
+                std.f32.clamp(g, 0.0, 255.0).to_u8()
+                std.f32.clamp(b, 0.0, 255.0).to_u8()
+                std.f32.clamp(a, 0.0, 255.0).to_u8()
+            )
+        }
+        i += 1u64
+    }
+    stops[n - 1u64].color
+}
+
+priv fn draw_linear_gradient(
+    mut fb: Framebuffer,
+    rect: vein_core.Rect,
+    angle_deg: f32,
+    stops: Vec<GradientStop>,
+) {
+    if rect.is_empty() || stops.len() == 0u64 {
+        return
+    }
+    let (x0, y0, x1, y1) = fb.clipped_bounds(rect)
+    if x1 <= x0 || y1 <= y0 {
+        return
+    }
+    // CSS gradient angle: 0deg = to top (0, -1), 90deg = to right (1, 0), 180deg = to bottom (0, 1)
+    let rad = angle_deg * (std.f32.PI / 180.0)
+    let dx = std.f32.sin(rad)
+    let dy = 0.0 - std.f32.cos(rad)
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    let half_len = (std.f32.abs(dx) * rect.w + std.f32.abs(dy) * rect.h) * 0.5
+    let inv_len = if half_len > 0.0001 { 0.5 / half_len } else { 0.0 }
+    let has_rclip = fb.has_rounded_clip()
+
+    let y = y0
+    while y < y1 {
+        let py = y.to_f32() + 0.5
+        let x = x0
+        while x < x1 {
+            let px = x.to_f32() + 0.5
+            let proj = (px - cx) * dx + (py - cy) * dy
+            let t = std.f32.clamp(proj * inv_len + 0.5, 0.0, 1.0)
+            let c = sample_gradient(stops, t)
+            if c.a > 0u8 {
+                if has_rclip {
+                    let cov = fb.rounded_clip_coverage(px, py)
+                    fb.blend_pixel_cov(x, y, c, cov)
+                } else {
+                    fb.blend_pixel(x, y, c)
+                }
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+/// 1D box blur pass along horizontal rows (alpha channel 0..255 in `src` -> `dst`).
+priv fn box_blur_h(src: [u8], mut dst: [u8], w: u32, h: u32, radius: u32) {
+    if radius == 0u32 || w == 0u32 || h == 0u32 {
+        for i in 0u64..src.len() {
+            dst[i] = src[i]
+        }
+        return
+    }
+    let wi = w.to_i32()
+    let ri = radius.to_i32()
+    let diam = (radius * 2u32 + 1u32)
+    let y: u32 = 0
+    while y < h {
+        let row = y.to_u64() * w.to_u64()
+        let acc: u32 = 0
+        // Initial window centered at x = 0: [-ri .. +ri] clamped to [0, wi-1]
+        let k = 0i32 - ri
+        while k <= ri {
+            let sx = std.num.clamp(k, 0i32, wi - 1i32).to_u64()
+            acc += src[row + sx].to_u32()
+            k += 1i32
+        }
+        let x: i32 = 0
+        while x < wi {
+            dst[row + x.to_u64()] = ((acc + diam / 2u32) / diam).to_u8()
+            let rem_x = std.num.clamp(x - ri, 0i32, wi - 1i32).to_u64()
+            let add_x = std.num.clamp(x + ri + 1i32, 0i32, wi - 1i32).to_u64()
+            acc = acc + src[row + add_x].to_u32() - src[row + rem_x].to_u32()
+            x += 1i32
+        }
+        y += 1u32
+    }
+}
+
+/// 1D box blur pass along vertical columns (alpha channel 0..255 in `src` -> `dst`).
+priv fn box_blur_v(src: [u8], mut dst: [u8], w: u32, h: u32, radius: u32) {
+    if radius == 0u32 || w == 0u32 || h == 0u32 {
+        for i in 0u64..src.len() {
+            dst[i] = src[i]
+        }
+        return
+    }
+    let wu = w.to_u64()
+    let hi = h.to_i32()
+    let ri = radius.to_i32()
+    let diam = (radius * 2u32 + 1u32)
+    let x: u32 = 0
+    while x < w {
+        let xu = x.to_u64()
+        let acc: u32 = 0
+        let k = 0i32 - ri
+        while k <= ri {
+            let sy = std.num.clamp(k, 0i32, hi - 1i32).to_u64()
+            acc += src[sy * wu + xu].to_u32()
+            k += 1i32
+        }
+        let y: i32 = 0
+        while y < hi {
+            dst[y.to_u64() * wu + xu] = ((acc + diam / 2u32) / diam).to_u8()
+            let rem_y = std.num.clamp(y - ri, 0i32, hi - 1i32).to_u64()
+            let add_y = std.num.clamp(y + ri + 1i32, 0i32, hi - 1i32).to_u64()
+            acc = acc + src[add_y * wu + xu].to_u32() - src[rem_y * wu + xu].to_u32()
+            y += 1i32
+        }
+        x += 1u32
+    }
+}
+
+priv fn draw_box_shadow(
+    mut fb: Framebuffer,
+    rect: vein_core.Rect,
+    offset_x: f32,
+    offset_y: f32,
+    blur: f32,
+    spread: f32,
+    color: vein_core.Color,
+    inset: bool,
+) {
+    if color.a == 0u8 || rect.is_empty() {
+        return
+    }
+    let blur_r = std.f32.max(0.0, blur)
+    let pad = std.f32.ceil(blur_r * 1.5)
+    let shadow_rect = if inset {
+        vein_core.Rect.new(
+            rect.x + offset_x + spread
+            rect.y + offset_y + spread
+            std.f32.max(0.0, rect.w - spread * 2.0)
+            std.f32.max(0.0, rect.h - spread * 2.0)
+        )
+    } else {
+        vein_core.Rect.new(
+            rect.x + offset_x - spread
+            rect.y + offset_y - spread
+            std.f32.max(0.0, rect.w + spread * 2.0)
+            std.f32.max(0.0, rect.h + spread * 2.0)
+        )
+    }
+
+    let paint_bounds = if inset {
+        rect
+    } else {
+        vein_core.Rect.new(
+            shadow_rect.x - pad
+            shadow_rect.y - pad
+            shadow_rect.w + pad * 2.0
+            shadow_rect.h + pad * 2.0
+        )
+    }
+    let (x0, y0, x1, y1) = fb.clipped_bounds(paint_bounds)
+    if x1 <= x0 || y1 <= y0 {
+        return
+    }
+    let bw = x1 - x0
+    let bh = y1 - y0
+    let count = bw.to_u64() * bh.to_u64()
+    let mask_a: Vec<u8> = Vec.with_capacity(count)
+    let mask_b: Vec<u8> = Vec.with_capacity(count)
+
+    let y = y0
+    while y < y1 {
+        let py = y.to_f32() + 0.5
+        let x = x0
+        while x < x1 {
+            let px = x.to_f32() + 0.5
+            let inside = shadow_rect.contains(px, py)
+            let v = if inset {
+                if inside { 0u8 } else { 255u8 }
+            } else {
+                if inside { 255u8 } else { 0u8 }
+            }
+            mask_a.push(v)
+            mask_b.push(0u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    let box_r = std.f32.round(blur_r * 0.5).to_u32()
+    if box_r > 0u32 {
+        // 3-pass separable box blur closely approximates Gaussian blur
+        let pass: u32 = 0
+        while pass < 3u32 {
+            box_blur_h(mask_a, mut mask_b, bw, bh, box_r)
+            box_blur_v(mask_b, mut mask_a, bw, bh, box_r)
+            pass += 1u32
+        }
+    }
+
+    let has_rclip = fb.has_rounded_clip()
+    let row_y = y0
+    while row_y < y1 {
+        let py = row_y.to_f32() + 0.5
+        let ly = (row_y - y0).to_u64()
+        let row_x = x0
+        while row_x < x1 {
+            let px = row_x.to_f32() + 0.5
+            let skip = if inset { !rect.contains(px, py) } else { rect.contains(px, py) }
+            if !skip {
+                let lx = (row_x - x0).to_u64()
+                let alpha = mask_a[ly * bw.to_u64() + lx]
+                if alpha > 0u8 {
+                    let cov = alpha.to_f32() / 255.0
+                    let final_cov = if has_rclip {
+                        cov * fb.rounded_clip_coverage(px, py)
+                    } else {
+                        cov
+                    }
+                    if final_cov > 0.0 {
+                        fb.blend_pixel_cov(row_x, row_y, color, final_cov)
+                    }
+                }
+            }
+            row_x += 1u32
+        }
+        row_y += 1u32
+    }
+}
+
+/// Rasterizes all commands in `dl` into an existing `Framebuffer`.
+pub fn rasterize_into(dl: DisplayList, mut fb: Framebuffer) {
+    let w = fb.width
+    let h = fb.height
+    let layers: Vec<SavedLayer> = []
+
+    for i in 0u64..dl.items.len() {
+        let item_opt = dl.items.get_view(i)
+        let .Some(item) = item_opt else { continue }
+        match item {
+            .FillRect { rect, color } => {
+                fb.fill_rect(rect, color)
+            }
+            .FillRoundedRect { rect, radii, color } => {
+                fb.fill_rounded_rect(rect, radii, color)
+            }
+            .StrokeBorder { rect, widths, colors, radii } => {
+                stroke_border(mut fb, rect, widths, colors, radii)
+            }
+            .LinearGradient { rect, angle_deg, stops } => {
+                // Copy small stop list for sampling
+                let stop_copy: Vec<GradientStop> = Vec.with_capacity(stops.len())
+                for si in 0u64..stops.len() {
+                    stop_copy.push(stops[si])
+                }
+                draw_linear_gradient(mut fb, rect, angle_deg, stop_copy)
+            }
+            .BoxShadow { rect, offset_x, offset_y, blur, spread, color, inset } => {
+                draw_box_shadow(mut fb, rect, offset_x, offset_y, blur, spread, color, inset)
+            }
+            .TextRun { x, y, text, font_size, color, bold, ahem } => {
+                draw_text_run(mut fb, x, y, text, TextStyle { font_size, color, bold, ahem })
+            }
+            .PushClip { rect, radii } => {
+                fb.push_clip(rect, radii)
+            }
+            .PopClip => {
+                fb.pop_clip()
+            }
+            .PushOpacity { opacity } => {
+                let inherited_clips = clone_clips(fb.clips)
+                let layer_fb = Framebuffer {
+                    width: w
+                    height: h
+                    pixels: Framebuffer.new(w, h, vein_core.Color.transparent()).pixels
+                    clips: inherited_clips
+                }
+                let prev_fb = std.mem.replace(mut fb, move layer_fb)
+                layers.push(SavedLayer { fb: move prev_fb, opacity })
+            }
+            .PopOpacity => {
+                let popped: Option<SavedLayer> = try layers.pop()
+                if popped is .Some(saved) {
+                    let parent_fb = saved.fb
+                    let op = saved.opacity
+                    let child_fb = std.mem.replace(mut fb, move parent_fb)
+                    fb.composite_over(child_fb, 0i32, 0i32, op)
+                }
+            }
+            .HitRegion { .. } => {}
+        }
+    }
+
+    // Flush any unbalanced opacity layers safely
+    while layers.len() > 0u64 {
+        let popped: Option<SavedLayer> = try layers.pop()
+        if popped is .Some(saved) {
+            let parent_fb = saved.fb
+            let op = saved.opacity
+            let child_fb = std.mem.replace(mut fb, move parent_fb)
+            fb.composite_over(child_fb, 0i32, 0i32, op)
+        }
+    }
+}
+
+/// Allocates a `width x height` framebuffer filled with `bg` and rasterizes `dl` into it.
+pub fn rasterize(dl: DisplayList, width: u32, height: u32, bg: vein_core.Color) -> Framebuffer {
+    let fb = Framebuffer.new(width, height, bg)
+    rasterize_into(dl, mut fb)
+    fb
+}

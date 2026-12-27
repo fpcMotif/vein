@@ -1,0 +1,464 @@
+/// Exact libuv / Node.js Event Loop scheduler:
+///   1. Microtask checkpoint: drain `process.nextTick` to empty BEFORE Promise/microtask queue;
+///      if a microtask enqueues `nextTick`, drain `nextTick` again before the next microtask.
+///   2. Binary min-heap timers (`setTimeout`/`setInterval`) keyed by `(due_ns, seq)` with `.ref()`/`.unref()`.
+///   3. Check phase (`setImmediate`) firing before timers when scheduled after I/O poll.
+///   4. Close callbacks queue and ref-counted idle exit semantics.
+namespace vein_node_rt
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TimerId {
+    pub raw: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CallbackKind {
+    NextTick
+    Microtask
+    Timer
+    IoPoll
+    Immediate
+    Close
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoopCallback {
+    pub kind: CallbackKind
+    pub id: u64
+    pub cb_handle: u32
+}
+
+@derive(Copy, Eq)
+priv struct TimerEntry {
+    id: u64
+    seq: u64
+    due_ns: u64
+    interval_ns: u64
+    cb_handle: u32
+    repeat: bool
+    refd: bool
+}
+
+@derive(Copy, Eq)
+priv struct ImmediateEntry {
+    id: u64
+    cb_handle: u32
+    refd: bool
+}
+
+pub struct EventLoop {
+    next_id: u64
+    next_seq: u64
+    next_ticks: std.VecDeque<u32>
+    microtasks: std.VecDeque<u32>
+    io_cbs: std.VecDeque<u32>
+    timer_heap: Vec<TimerEntry>
+    cancelled_timers: Set<u64>
+    unrefd_timers: Set<u64>
+    immediates: std.VecDeque<ImmediateEntry>
+    cancelled_immediates: Set<u64>
+    close_cbs: std.VecDeque<u32>
+    active_ref_timers: u64
+    active_ref_immediates: u64
+    active_io_refs: u64
+}
+
+pub fn EventLoop.new() -> EventLoop {
+    EventLoop {
+        next_id: 1
+        next_seq: 1
+        next_ticks: std.VecDeque.new()
+        microtasks: std.VecDeque.new()
+        io_cbs: std.VecDeque.new()
+        timer_heap: Vec.new()
+        cancelled_timers: Set.new()
+        unrefd_timers: Set.new()
+        immediates: std.VecDeque.new()
+        cancelled_immediates: Set.new()
+        close_cbs: std.VecDeque.new()
+        active_ref_timers: 0
+        active_ref_immediates: 0
+        active_io_refs: 0
+    }
+}
+
+priv fn timer_earlier(a: TimerEntry, b: TimerEntry) -> bool {
+    if a.due_ns != b.due_ns {
+        return a.due_ns < b.due_ns
+    }
+    a.seq < b.seq
+}
+
+priv fn heap_push(mut heap: Vec<TimerEntry>, entry: TimerEntry) {
+    heap.push(entry)
+    let idx = heap.len() - 1
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        let cur = heap[idx]
+        let par = heap[parent]
+        if timer_earlier(cur, par) {
+            heap[idx] = par
+            heap[parent] = cur
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<TimerEntry>) -> Option<TimerEntry> {
+    if heap.len() == 0 {
+        return .None
+    }
+    let top = heap[0]
+    let last_opt: Option<TimerEntry> = try heap.pop()
+    let .Some(last) = last_opt else {
+        return .Some(top)
+    }
+    if heap.len() == 0 {
+        return .Some(top)
+    }
+    heap[0] = last
+    let idx: u64 = 0
+    let n = heap.len()
+    loop () {
+        let left = idx * 2 + 1
+        let right = left + 1
+        let smallest = idx
+        if left < n && timer_earlier(heap[left], heap[smallest]) {
+            smallest = left
+        }
+        if right < n && timer_earlier(heap[right], heap[smallest]) {
+            smallest = right
+        }
+        if smallest == idx {
+            break
+        }
+        let tmp = heap[idx]
+        heap[idx] = heap[smallest]
+        heap[smallest] = tmp
+        idx = smallest
+    }
+    .Some(top)
+}
+
+/// Enqueues a `process.nextTick` callback (highest priority in microtask checkpoint).
+pub fn EventLoop.enqueue_next_tick(mut el: EventLoop, cb_handle: u32) {
+    el.next_ticks.push_back(cb_handle)
+}
+
+/// Enqueues a Promise job / `queueMicrotask` callback.
+pub fn EventLoop.enqueue_microtask(mut el: EventLoop, cb_handle: u32) {
+    el.microtasks.push_back(cb_handle)
+}
+
+/// Enqueues a close-phase callback.
+pub fn EventLoop.enqueue_close(mut el: EventLoop, cb_handle: u32) {
+    el.close_cbs.push_back(cb_handle)
+}
+
+/// Registers an active ref'd I/O handle (socket, server, child process, fs stream).
+pub fn EventLoop.add_io_ref(mut el: EventLoop) {
+    el.active_io_refs += 1
+}
+
+/// Releases an active ref'd I/O handle.
+pub fn EventLoop.release_io_ref(mut el: EventLoop) {
+    if el.active_io_refs > 0 {
+        el.active_io_refs -= 1
+    }
+}
+
+priv fn ms_to_ns(ms: u64) -> u64 {
+    let max_ms: u64 = std.u64.MAX / 1_000_000
+    if ms >= max_ms { std.u64.MAX } else { ms * 1_000_000 }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+/// Schedules a one-shot timer (`setTimeout`) using the monotonic `std.sys.Clock`.
+pub fn EventLoop.set_timeout(mut el: EventLoop, cb_handle: u32, delay_ms: u64) -> TimerId needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let id = el.next_id
+    el.next_id += 1
+    let seq = el.next_seq
+    el.next_seq += 1
+    let delay_ns = ms_to_ns(delay_ms)
+    let entry = TimerEntry {
+        id: id
+        seq: seq
+        due_ns: sat_add_u64(now, delay_ns)
+        interval_ns: 0
+        cb_handle: cb_handle
+        repeat: false
+        refd: true
+    }
+    heap_push(mut el.timer_heap, entry)
+    el.active_ref_timers += 1
+    TimerId { raw: id }
+}
+
+/// Schedules a repeating timer (`setInterval`) using the monotonic `std.sys.Clock`.
+pub fn EventLoop.set_interval(mut el: EventLoop, cb_handle: u32, interval_ms: u64) -> TimerId needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let id = el.next_id
+    el.next_id += 1
+    let seq = el.next_seq
+    el.next_seq += 1
+    let eff_ms = if interval_ms == 0 { 1 } else { interval_ms }
+    let interval_ns = ms_to_ns(eff_ms)
+    let entry = TimerEntry {
+        id: id
+        seq: seq
+        due_ns: sat_add_u64(now, interval_ns)
+        interval_ns: interval_ns
+        cb_handle: cb_handle
+        repeat: true
+        refd: true
+    }
+    heap_push(mut el.timer_heap, entry)
+    el.active_ref_timers += 1
+    TimerId { raw: id }
+}
+
+/// Cancels a scheduled timeout or interval (`clearTimeout` / `clearInterval`).
+pub fn EventLoop.clear_timer(mut el: EventLoop, id: TimerId) {
+    if el.cancelled_timers.contains(id.raw) {
+        return
+    }
+    // Check if this timer exists and is still active
+    let found = for i in 0..el.timer_heap.len() {
+        if el.timer_heap[i].id == id.raw { break true }
+    } else { false }
+    if !found {
+        return
+    }
+    el.cancelled_timers.insert(id.raw)
+    if !el.unrefd_timers.contains(id.raw) && el.active_ref_timers > 0 {
+        el.active_ref_timers -= 1
+    }
+}
+
+/// Marks a timer as unref'd so it does not keep the event loop alive.
+pub fn EventLoop.unref_timer(mut el: EventLoop, id: TimerId) {
+    if el.cancelled_timers.contains(id.raw) || el.unrefd_timers.contains(id.raw) {
+        return
+    }
+    let found = for i in 0..el.timer_heap.len() {
+        if el.timer_heap[i].id == id.raw { break true }
+    } else { false }
+    if !found {
+        return
+    }
+    el.unrefd_timers.insert(id.raw)
+    if el.active_ref_timers > 0 {
+        el.active_ref_timers -= 1
+    }
+}
+
+/// Re-refs a previously unref'd timer (only if still pending in the heap).
+pub fn EventLoop.ref_timer(mut el: EventLoop, id: TimerId) {
+    if el.cancelled_timers.contains(id.raw) || !el.unrefd_timers.contains(id.raw) {
+        return
+    }
+    let found = for i in 0..el.timer_heap.len() {
+        if el.timer_heap[i].id == id.raw { break true }
+    } else { false }
+    if !found {
+        let _ = el.unrefd_timers.remove(id.raw)
+        return
+    }
+    let _ = el.unrefd_timers.remove(id.raw)
+    el.active_ref_timers += 1
+}
+
+/// Schedules a `setImmediate` callback in the check phase.
+pub fn EventLoop.set_immediate(mut el: EventLoop, cb_handle: u32) -> TimerId {
+    let id = el.next_id
+    el.next_id += 1
+    el.immediates.push_back(ImmediateEntry { id: id, cb_handle: cb_handle, refd: true })
+    el.active_ref_immediates += 1
+    TimerId { raw: id }
+}
+
+/// Cancels a pending `setImmediate` callback.
+/// Only decrements `active_ref_immediates` if `id` is actually pending (and ref'd) in `el.immediates`
+/// (preserves `EventLoopOrder.tla` `RefCountConsistency` under bogus or double `clearImmediate`).
+pub fn EventLoop.clear_immediate(mut el: EventLoop, id: TimerId) {
+    if el.cancelled_immediates.contains(id.raw) {
+        return
+    }
+    let found_refd = for i in 0..el.immediates.len() {
+        if el.immediates.get(i) is .Some(entry) {
+            if entry.id == id.raw {
+                break entry.refd
+            }
+        }
+    } else { false }
+    let found_any = for i in 0..el.immediates.len() {
+        if el.immediates.get(i) is .Some(entry) {
+            if entry.id == id.raw {
+                break true
+            }
+        }
+    } else { false }
+    if !found_any {
+        return
+    }
+    el.cancelled_immediates.insert(id.raw)
+    if found_refd && el.active_ref_immediates > 0 {
+        el.active_ref_immediates -= 1
+    }
+}
+
+priv fn purge_cancelled_top(mut el: EventLoop) {
+    while el.timer_heap.len() > 0 {
+        let top = el.timer_heap[0]
+        if el.cancelled_timers.contains(top.id) {
+            let _ = heap_pop(mut el.timer_heap)
+            let _ = el.cancelled_timers.remove(top.id)
+            let _ = el.unrefd_timers.remove(top.id)
+        } else {
+            break
+        }
+    }
+}
+
+/// Returns the next microtask-checkpoint callback enforcing Node.js priority:
+/// ALWAYS drains `process.nextTick` completely before popping a Promise/microtask job.
+pub fn EventLoop.pop_microstep(mut el: EventLoop) -> Option<LoopCallback> {
+    if el.next_ticks.pop_front() is .Some(cb) {
+        return .Some(LoopCallback { kind: .NextTick, id: 0, cb_handle: cb })
+    }
+    if el.microtasks.pop_front() is .Some(cb) {
+        return .Some(LoopCallback { kind: .Microtask, id: 0, cb_handle: cb })
+    }
+    .None
+}
+
+/// Pops the earliest due timer at `now_ns`, auto-rescheduling repeating intervals.
+pub fn EventLoop.pop_due_timer(mut el: EventLoop, now_ns: u64) -> Option<LoopCallback> {
+    purge_cancelled_top(mut el)
+    if el.timer_heap.len() == 0 {
+        return .None
+    }
+    if el.timer_heap[0].due_ns > now_ns {
+        return .None
+    }
+    let .Some(entry) = heap_pop(mut el.timer_heap) else {
+        return .None
+    }
+    if entry.repeat {
+        let seq = el.next_seq
+        el.next_seq += 1
+        let next_entry = TimerEntry {
+            id: entry.id
+            seq: seq
+            due_ns: sat_add_u64(now_ns, entry.interval_ns)
+            interval_ns: entry.interval_ns
+            cb_handle: entry.cb_handle
+            repeat: true
+            refd: entry.refd
+        }
+        heap_push(mut el.timer_heap, next_entry)
+    } else {
+        if !el.unrefd_timers.contains(entry.id) && el.active_ref_timers > 0 {
+            el.active_ref_timers -= 1
+        }
+        let _ = el.unrefd_timers.remove(entry.id)
+    }
+    .Some(LoopCallback { kind: .Timer, id: entry.id, cb_handle: entry.cb_handle })
+}
+
+/// Pops the next non-cancelled `setImmediate` callback.
+pub fn EventLoop.pop_immediate(mut el: EventLoop) -> Option<LoopCallback> {
+    while el.immediates.pop_front() is .Some(entry) {
+        if el.cancelled_immediates.contains(entry.id) {
+            let _ = el.cancelled_immediates.remove(entry.id)
+            continue
+        }
+        if entry.refd && el.active_ref_immediates > 0 {
+            el.active_ref_immediates -= 1
+        }
+        return .Some(LoopCallback { kind: .Immediate, id: entry.id, cb_handle: entry.cb_handle })
+    }
+    .None
+}
+
+/// Enqueues an I/O completion callback (runs in the I/O Poll phase right before Check/`setImmediate`).
+pub fn EventLoop.enqueue_io_cb(mut el: EventLoop, cb_handle: u32) {
+    el.io_cbs.push_back(cb_handle)
+}
+
+/// Pops the next ready I/O Poll callback.
+pub fn EventLoop.pop_io_cb(mut el: EventLoop) -> Option<LoopCallback> {
+    if el.io_cbs.pop_front() is .Some(cb) {
+        return .Some(LoopCallback { kind: .IoPoll, id: 0, cb_handle: cb })
+    }
+    .None
+}
+
+/// Pops the next close-phase callback.
+pub fn EventLoop.pop_close(mut el: EventLoop) -> Option<LoopCallback> {
+    if el.close_cbs.pop_front() is .Some(cb) {
+        return .Some(LoopCallback { kind: .Close, id: 0, cb_handle: cb })
+    }
+    .None
+}
+
+/// Returns the monotonic nanosecond deadline of the earliest pending non-cancelled timer, if any.
+pub fn EventLoop.next_timer_due_ns(mut el: EventLoop) -> Option<u64> {
+    purge_cancelled_top(mut el)
+    if el.timer_heap.len() == 0 {
+        return .None
+    }
+    .Some(el.timer_heap[0].due_ns)
+}
+
+/// Returns true iff the event loop has ref'd work keeping the process alive.
+pub fn EventLoop.has_active_work(mut el: EventLoop) -> bool {
+    purge_cancelled_top(mut el)
+    !el.next_ticks.is_empty()
+        || !el.microtasks.is_empty()
+        || !el.io_cbs.is_empty()
+        || !el.close_cbs.is_empty()
+        || el.active_ref_timers > 0
+        || el.active_ref_immediates > 0
+        || el.active_io_refs > 0
+}
+
+/// Selects the next ready callback according to libuv phase order:
+///   1. Microtask checkpoint (`nextTick` strictly before `microtasks`)
+///   2. When `after_io_poll` is true: Check (`setImmediate`) before Timers & I/O
+///      Otherwise: Timers -> I/O Poll -> Check (`setImmediate`)
+///   3. Close callbacks
+pub fn EventLoop.next_ready(mut el: EventLoop, after_io_poll: bool) -> Option<LoopCallback> needs { std.sys.Clock } {
+    if el.pop_microstep() is .Some(cb) {
+        return .Some(cb)
+    }
+    let now = std.sys.Clock.now()
+    if after_io_poll {
+        if el.pop_immediate() is .Some(cb) {
+            return .Some(cb)
+        }
+        if el.pop_due_timer(now) is .Some(cb) {
+            return .Some(cb)
+        }
+        if el.pop_io_cb() is .Some(cb) {
+            return .Some(cb)
+        }
+    } else {
+        if el.pop_due_timer(now) is .Some(cb) {
+            return .Some(cb)
+        }
+        if el.pop_io_cb() is .Some(cb) {
+            return .Some(cb)
+        }
+        if el.pop_immediate() is .Some(cb) {
+            return .Some(cb)
+        }
+    }
+    el.pop_close()
+}

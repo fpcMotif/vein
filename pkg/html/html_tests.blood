@@ -1,0 +1,246 @@
+/// Comprehensive pure unit, property, and conformance tests for `vein_html`
+/// (WHATWG HTML5 tokenizer, character references, tree builder, AAA, foster
+/// parenting, tables, SVG/MathML foreign content, `<template>`, customizable
+/// `<select>`, fragments, and conformance runners).
+namespace vein_html
+
+test "tokenizer states, script escapes, entities, and PI tokens" {
+    // Named entities: multi-codepoint, longest match, semicolonless in data vs attr
+    let res1 = tokenize("<p title=\"a&copy=1&copy;\">&NotEqualTilde;&CounterClockwiseContourIntegral;&#x80;&#0;&copy</p>")
+    let toks = res1.tokens.view_of()
+    // StartTag("p"), Character, EndTag("p"), Eof
+    assert toks.len() == 4
+    if toks[0] is .StartTag { name, attrs, self_closing } {
+        assert name == "p"
+        assert !self_closing
+        assert attrs.len() == 1
+        // `&copy=` blocked in attr; `&copy;` decoded to U+00A9
+        assert attrs[0].name == "title"
+        assert attrs[0].value == "a&copy=1\u{00A9}"
+    } else {
+        assert false
+    }
+    if toks[1] is .Character { data } {
+        // NotEqualTilde = U+2242 U+0338, CounterClockwiseContourIntegral = U+2233,
+        // &#x80; = U+20AC, &#0; = U+FFFD, &copy = U+00A9
+        assert data == "\u{2242}\u{0338}\u{2233}\u{20AC}\u{FFFD}\u{00A9}"
+    } else {
+        assert false
+    }
+
+    // Script data double-escape state
+    let script_opts = TokenizerOptions {
+        initial_state: .ScriptData,
+        last_start_tag: .Some("script"),
+        cdata_allowed: false,
+        coalesce_characters: true,
+        emit_errors: true,
+    }
+    let res_sc = tokenize_with_options("<!--<script></script>still</script>", script_opts)
+    let stoks = res_sc.tokens.view_of()
+    assert stoks.len() == 3
+    if stoks[0] is .Character { data } {
+        assert data == "<!--<script></script>still"
+    } else {
+        assert false
+    }
+    assert stoks[1] is .EndTag { name: "script" }
+
+    // ProcessingInstruction vs <?xml...> bogus comment
+    let res_pi = tokenize("<?foo bar??><?xml version=\"1.0\"?>")
+    let ptoks = res_pi.tokens.view_of()
+    assert ptoks.len() == 3
+    assert ptoks[0] is .ProcessingInstruction { target: "foo", data: "bar?" }
+    assert ptoks[1] is .Comment { data: "?xml version=\"1.0\"?" }
+
+    // Double-escaped surrogate round-trip
+    let surr_json = tokenize_for_html5lib_test("a\\uD800b", true, .Data, .None)
+    assert surr_json == "[[\"Character\",\"a\\\\uD800b\"]]"
+}
+
+test "quirks mode detection and quirks-mode table inside p" {
+    let d_no = parse_document("<!DOCTYPE html><p>a<table></table>", true)
+    assert d_no.quirks_mode() == .NoQuirks
+    let dump_no = vein_dom.serialize_html5lib(d_no, d_no.doc())
+    assert dump_no == "| <!DOCTYPE html>\n| <html>\n|   <head>\n|   <body>\n|     <p>\n|       \"a\"\n|     <table>"
+
+    // Missing DOCTYPE -> Quirks mode: <table> does NOT auto-close <p>
+    let d_q = parse_document("<p>a<table></table>", true)
+    assert d_q.quirks_mode() == .Quirks
+    let dump_q = vein_dom.serialize_html5lib(d_q, d_q.doc())
+    assert dump_q == "| <html>\n|   <head>\n|   <body>\n|     <p>\n|       \"a\"\n|       <table>"
+
+    // HTML 4.01 Transitional without system ID -> Quirks
+    let d_q2 = parse_document("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">", true)
+    assert d_q2.quirks_mode() == .Quirks
+
+    // HTML 4.01 Transitional with system ID -> LimitedQuirks
+    let d_lq = parse_document(
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">",
+        true,
+    )
+    assert d_lq.quirks_mode() == .LimitedQuirks
+}
+
+test "adoption agency algorithm, noah's ark, and bounded adversarial nesting" {
+    // Classic misnested formatting tags
+    let d1 = parse_document("<!DOCTYPE html><p><b>1<i>2</b>3</i></p>", true)
+    let dump1 = vein_dom.serialize_html5lib(d1, d1.doc())
+    assert dump1 == "| <!DOCTYPE html>\n| <html>\n|   <head>\n|   <body>\n|     <p>\n|       <b>\n|         \"1\"\n|         <i>\n|           \"2\"\n|       <i>\n|         \"3\""
+
+    // AAA with furthest block reparenting
+    let d2 = parse_document("<!DOCTYPE html><b>1<div>2</b>3</div>", true)
+    let dump2 = vein_dom.serialize_html5lib(d2, d2.doc())
+    assert dump2 == "| <!DOCTYPE html>\n| <html>\n|   <head>\n|   <body>\n|     <b>\n|       \"1\"\n|     <div>\n|       <b>\n|         \"2\"\n|       \"3\""
+
+    // Noah's Ark: 5 identical <b class="x"> inside <p>; second <p> pops them and reconstructs only 3
+    let d3 = parse_document(
+        "<!DOCTYPE html><p><b class=x><b class=x><b class=x><b class=x><b class=x>a<p>b",
+        true,
+    )
+    let b_nodes = d3.get_elements_by_tag_name("b")
+    // 5 original + 3 reconstructed inside second <p> (capped by NOAH_ARK_LIMIT = 3)
+    assert b_nodes.len() == 8
+
+    // Adversarial deeply-nested AAA stress input (must terminate swiftly within AAA bounds)
+    let adv = std.bytes.Bytes.new()
+    adv.push_str("<!DOCTYPE html>")
+    for _ in 0..16 {
+        adv.push_str("<b><i><u><s><a><div>x")
+    }
+    for _ in 0..16 {
+        adv.push_str("</b></i></u></s></a></div>")
+    }
+    let adv_html = adv.into_str_lossy()
+    let d4 = parse_document(adv_html, true)
+    assert d4.document_element() is .Some(_)
+}
+
+test "foster parenting and HTML5 table construction" {
+    // Text and block element foster-parented before <table>
+    let d1 = parse_document("<!DOCTYPE html><table>foo<div>bar</div><tr><td>cell</td></tr></table>", true)
+    let dump1 = vein_dom.serialize_html5lib(d1, d1.doc())
+    assert dump1 == "| <!DOCTYPE html>\n| <html>\n|   <head>\n|   <body>\n|     \"foo\"\n|     <div>\n|       \"bar\"\n|     <table>\n|       <tbody>\n|         <tr>\n|           <td>\n|             \"cell\""
+
+    // Hidden input stays inside <table>, text input is foster-parented before <table>
+    let d2 = parse_document(
+        "<!DOCTYPE html><table><input type=\"HIDDEN\" name=\"h\"><input type=\"text\" name=\"t\"></table>",
+        true,
+    )
+    let dump2 = vein_dom.serialize_html5lib(d2, d2.doc())
+    assert dump2 == "| <!DOCTYPE html>\n| <html>\n|   <head>\n|   <body>\n|     <input>\n|       name=\"t\"\n|       type=\"text\"\n|     <table>\n|       <input>\n|         name=\"h\"\n|         type=\"HIDDEN\""
+
+    // Implicit colgroup + caption + nested table
+    let d3 = parse_document("<!DOCTYPE html><table><caption>Cap</caption><col><tr><th>H<td><table><tr><td>In</table></table>", true)
+    let tables = d3.get_elements_by_tag_name("table")
+    assert tables.len() == 2
+    let cols = d3.get_elements_by_tag_name("colgroup")
+    assert cols.len() == 1
+}
+
+test "foreign content: SVG & MathML namespaces, adjustments, integration points, CDATA" {
+    let html = "<!DOCTYPE html><svg viewbox=\"0 0 10 10\"><lineargradient><feoffset/><a xlink:href=\"#x\" xml:lang=\"en\"></a></lineargradient><foreignobject><p>hi</p></foreignobject><![CDATA[a<b]]></svg><math><mi definitionurl=\"u\"><span>ok</span><mglyph/></mi><annotation-xml encoding=\"text/html\"><div>h</div></annotation-xml></math>"
+    let d = parse_document(html, true)
+    let dump = vein_dom.serialize_html5lib(d, d.doc())
+    let expected = "| <!DOCTYPE html>\n| <html>\n|   <head>\n|   <body>\n|     <svg svg>\n|       viewBox=\"0 0 10 10\"\n|       <svg linearGradient>\n|         <svg feOffset>\n|         <svg a>\n|           xlink href=\"#x\"\n|           xml lang=\"en\"\n|       <svg foreignObject>\n|         <p>\n|           \"hi\"\n|       \"a<b\"\n|     <math math>\n|       <math mi>\n|         definitionURL=\"u\"\n|         <span>\n|           \"ok\"\n|         <math mglyph>\n|       <math annotation-xml>\n|         encoding=\"text/html\"\n|         <div>\n|           \"h\""
+    assert dump == expected
+}
+
+test "template contents, customizable select, and fragment parsing" {
+    // <template> with table rows inside template_content
+    let d1 = parse_document("<!DOCTYPE html><template><tr><td>T</td></tr></template>", true)
+    let dump1 = vein_dom.serialize_html5lib(d1, d1.doc())
+    assert dump1 == "| <!DOCTYPE html>\n| <html>\n|   <head>\n|     <template>\n|       content\n|         <tr>\n|           <td>\n|             \"T\"\n|   <body>"
+
+    // Customizable <select> with <selectedcontent> + <hr>
+    let d2 = parse_document(
+        "<!DOCTYPE html><select><button><selectedcontent></button><option>A<hr><option selected>B</select>",
+        true,
+    )
+    let dump2 = vein_dom.serialize_html5lib(d2, d2.doc())
+    assert dump2 == "| <!DOCTYPE html>\n| <html>\n|   <head>\n|   <body>\n|     <select>\n|       <button>\n|         <selectedcontent>\n|           \"B\"\n|       <option>\n|         \"A\"\n|       <hr>\n|       <option>\n|         selected=\"\"\n|         \"B\""
+
+    // Fragment parsing across HTML, RCDATA, template, and foreign SVG contexts
+    let dom = vein_dom.DomArena.new()
+    let tr_nodes = parse_fragment(mut dom, "tr", .Html, "<td>1</td><td>2</td>", true)
+    assert tr_nodes.len() == 2
+    let frag_tr = dom.create_fragment()
+    for i in 0..tr_nodes.len() {
+        let _ = dom.append_child(frag_tr, tr_nodes[i])
+    }
+    assert vein_dom.serialize_html5lib(dom, frag_tr) == "| <td>\n|   \"1\"\n| <td>\n|   \"2\""
+
+    let ta_nodes = parse_fragment(mut dom, "textarea", .Html, "<em>raw</em>&amp;", true)
+    assert ta_nodes.len() == 1
+    assert (dom.text_data(ta_nodes[0]) ?? "") == "<em>raw</em>&"
+
+    let svg_nodes = parse_fragment(mut dom, "path", .Svg, "<g></path><nobr>X", true)
+    let frag_svg = dom.create_fragment()
+    for i in 0..svg_nodes.len() {
+        let _ = dom.append_child(frag_svg, svg_nodes[i])
+    }
+    assert vein_dom.serialize_html5lib(dom, frag_svg) == "| <svg g>\n| <nobr>\n|   \"X\""
+
+    // ProcessingInstruction DOM node placement across Initial, InTemplate, and InBody
+    let d_pi = parse_document("<?top a?><template><?tpl?></template><body><?body b??><?xml v?>", true)
+    assert vein_dom.serialize_html5lib(d_pi, d_pi.doc()) == "| <?top a?>\n| <html>\n|   <head>\n|     <template>\n|       content\n|         <?tpl ?>\n|   <body>\n|     <?body b??>\n|     <!-- ?xml v? -->"
+}
+
+test "conformance runners: html5lib tokenizer JSON and WPT tree .dat contracts" {
+    // Representative html5lib-tests tokenizer suite slice (Data, RCDATA, RAWTEXT, doubleEscaped, PI)
+    let tok_json = "{\"tests\":[{\"description\":\"Doctype\",\"input\":\"<!DOCTYPE HtMl>\",\"output\":[[\"DOCTYPE\",\"html\",null,null,true]]},{\"description\":\"RCDATA end tag\",\"initialStates\":[\"RCDATA state\",\"RAWTEXT state\"],\"lastStartTag\":\"xmp\",\"input\":\"foo</xMp>\",\"output\":[[\"Character\",\"foo\"],[\"EndTag\",\"xmp\"]]},{\"description\":\"Double escaped surrogate\",\"doubleEscaped\":true,\"input\":\"a\\\\uD800\",\"output\":[[\"Character\",\"a\\\\uD800\"]]},{\"description\":\"PI\",\"input\":\"<?foo bar??>\",\"output\":[[\"ProcessingInstruction\",\"foo\",\"bar?\"]]}]}"
+    let tok_res_str = run_html5_tok_test_json_named("spot.test", tok_json)
+    let tok_parsed = std.json.Value.parse(tok_res_str)?
+    let .Some(tok_list) = tok_parsed.get_view("results") else {
+        assert false
+        return
+    }
+    assert tok_list.len() == 4
+    for i in 0..tok_list.len() {
+        let .Some(item) = tok_list.at_view(i) else { continue }
+        let ok = match item.get_view("pass") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        assert ok
+    }
+
+    // Representative WPT tree-construction .dat slice (document, #script-off, #script-on, #document-fragment, #description)
+    let dat_text = "#data\n<p>One<p>Two\n#errors\n#document\n| <html>\n|   <head>\n|   <body>\n|     <p>\n|       \"One\"\n|     <p>\n|       \"Two\"\n\n#data\n<noscript><p>Hi</p></noscript>\n#errors\n#script-off\n#document\n| <html>\n|   <head>\n|     <noscript>\n|   <body>\n|     <p>\n|       \"Hi\"\n\n#data\n<noscript><p>Hi</p></noscript>\n#errors\n#script-on\n#document\n| <html>\n|   <head>\n|     <noscript>\n|       \"<p>Hi</p>\"\n|   <body>\n\n#data\n<font color></font>X\n#errors\n#document-fragment\nsvg path\n#document\n| <font>\n|   color=\"\"\n| \"X\"\n\n#description\nLeading newline stripped in pre\n#data\n<pre>\n\nhi</pre>\n#errors\n#document\n| <html>\n|   <head>\n|   <body>\n|     <pre>\n|       \"\nhi\"\n"
+    let tree_res_str = run_html5_tree_test_dat_named("spot.dat", dat_text)
+    let tree_parsed = std.json.Value.parse(tree_res_str)?
+    let .Some(tree_list) = tree_parsed.get_view("results") else {
+        assert false
+        return
+    }
+    assert tree_list.len() == 4
+    for i in 0..tree_list.len() {
+        let .Some(item) = tree_list.at_view(i) else { continue }
+        let ok = match item.get_view("pass") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        assert ok
+    }
+}
+
+test "property: randomized adversarial HTML token streams always terminate with valid html root" (_seed: u64, mut tape: std.Tape) {
+    let pieces: [str; 16] = [
+        "<b>", "</b>", "<i>", "</i>", "<div>", "</div>", "<table>", "</table>",
+        "<tr>", "<td>", "<svg>", "</svg>", "<template>", "</template>", "<select>", "x",
+    ]
+    let buf = std.bytes.Bytes.new()
+    let steps = 1 + tape.pick(48)
+    for _ in 0..steps {
+        let idx = tape.pick(16)
+        buf.push_str(pieces[idx])
+    }
+    let html = buf.into_str_lossy()
+    let dom = parse_document(html, true)
+    let .Some(root_el) = dom.document_element() else {
+        assert false
+        return
+    }
+    assert dom.tag_name(root_el) == .Some("html")
+    assert dom.head_element() is .Some(_)
+}

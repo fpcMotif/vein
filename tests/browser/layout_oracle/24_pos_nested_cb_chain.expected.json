@@ -1,0 +1,129 @@
+{
+  "viewport": {
+    "width": 800,
+    "height": 600
+  },
+  "elements": [
+    {
+      "id": "outer",
+      "tag": "div",
+      "rect": {
+        "x": 30,
+        "y": 40,
+        "width": 400,
+        "height": 250
+      },
+      "style": {
+        "display": "block",
+        "position": "relative",
+        "boxSizing": "content-box",
+        "width": "400px",
+        "height": "250px",
+        "marginTop": "30px",
+        "marginRight": "30px",
+        "marginBottom": "30px",
+        "marginLeft": "30px",
+        "paddingTop": "0px",
+        "paddingRight": "0px",
+        "paddingBottom": "0px",
+        "paddingLeft": "0px",
+        "borderTopWidth": "0px",
+        "borderRightWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderLeftWidth": "0px",
+        "zIndex": "auto",
+        "opacity": "1",
+        "visibility": "visible",
+        "overflowX": "visible",
+        "overflowY": "visible",
+        "flexDirection": "row",
+        "flexWrap": "nowrap",
+        "justifyContent": "normal",
+        "alignItems": "normal",
+        "color": "rgb(0, 0, 0)",
+        "backgroundColor": "rgba(0, 0, 0, 0)"
+      }
+    },
+    {
+      "id": "static",
+      "tag": "div",
+      "rect": {
+        "x": 70,
+        "y": 40,
+        "width": 200,
+        "height": 100
+      },
+      "style": {
+        "display": "block",
+        "position": "static",
+        "boxSizing": "content-box",
+        "width": "200px",
+        "height": "100px",
+        "marginTop": "40px",
+        "marginRight": "40px",
+        "marginBottom": "40px",
+        "marginLeft": "40px",
+        "paddingTop": "0px",
+        "paddingRight": "0px",
+        "paddingBottom": "0px",
+        "paddingLeft": "0px",
+        "borderTopWidth": "0px",
+        "borderRightWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderLeftWidth": "0px",
+        "zIndex": "auto",
+        "opacity": "1",
+        "visibility": "visible",
+        "overflowX": "visible",
+        "overflowY": "visible",
+        "flexDirection": "row",
+        "flexWrap": "nowrap",
+        "justifyContent": "normal",
+        "alignItems": "normal",
+        "color": "rgb(0, 0, 0)",
+        "backgroundColor": "rgba(0, 0, 0, 0)"
+      }
+    },
+    {
+      "id": "abs",
+      "tag": "div",
+      "rect": {
+        "x": 40,
+        "y": 45,
+        "width": 50,
+        "height": 50
+      },
+      "style": {
+        "display": "block",
+        "position": "absolute",
+        "boxSizing": "content-box",
+        "width": "50px",
+        "height": "50px",
+        "marginTop": "0px",
+        "marginRight": "0px",
+        "marginBottom": "0px",
+        "marginLeft": "0px",
+        "paddingTop": "0px",
+        "paddingRight": "0px",
+        "paddingBottom": "0px",
+        "paddingLeft": "0px",
+        "borderTopWidth": "0px",
+        "borderRightWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderLeftWidth": "0px",
+        "zIndex": "auto",
+        "opacity": "1",
+        "visibility": "visible",
+        "overflowX": "visible",
+        "overflowY": "visible",
+        "flexDirection": "row",
+        "flexWrap": "nowrap",
+        "justifyContent": "normal",
+        "alignItems": "normal",
+        "color": "rgb(0, 0, 0)",
+        "backgroundColor": "rgba(0, 0, 0, 0)"
+      }
+    }
+  ],
+  "fixture": "24_pos_nested_cb_chain.html"
+}

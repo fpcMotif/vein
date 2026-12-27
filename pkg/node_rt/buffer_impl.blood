@@ -1,0 +1,459 @@
+/// Node.js `Buffer` binary codecs (utf8, ascii, latin1, hex, base64, base64url)
+/// and LE/BE integer & IEEE-754 float read/write primitives.
+namespace vein_node_rt
+
+@derive(Copy, Eq, Show)
+pub enum BufferEncoding {
+    Utf8
+    Ascii
+    Latin1
+    Hex
+    Base64
+    Base64Url
+}
+
+@derive(Copy, Eq, Show)
+pub enum BufferError {
+    OutOfRange
+    InvalidEncoding
+    InvalidInput
+}
+
+/// Parses a Node.js encoding name (case-insensitive) into `BufferEncoding`.
+pub fn parse_encoding(name: str) -> BufferEncoding fails { BufferError } {
+    if vein_core.ascii_eq_ignore_case(name, "utf8") || vein_core.ascii_eq_ignore_case(name, "utf-8") {
+        return .Utf8
+    }
+    if vein_core.ascii_eq_ignore_case(name, "ascii") {
+        return .Ascii
+    }
+    if vein_core.ascii_eq_ignore_case(name, "latin1") || vein_core.ascii_eq_ignore_case(name, "binary") {
+        return .Latin1
+    }
+    if vein_core.ascii_eq_ignore_case(name, "hex") {
+        return .Hex
+    }
+    if vein_core.ascii_eq_ignore_case(name, "base64") {
+        return .Base64
+    }
+    if vein_core.ascii_eq_ignore_case(name, "base64url") {
+        return .Base64Url
+    }
+    fail .InvalidEncoding
+}
+
+/// Encodes a JS/UTF-8 string into raw bytes using `enc`.
+pub fn buffer_from_str(s: str, enc: BufferEncoding) -> Vec<u8> fails { BufferError } {
+    let b: [u8] = s
+    match enc {
+        .Utf8 => {
+            let out: Vec<u8> = Vec.with_capacity(b.len())
+            for i in 0..b.len() {
+                out.push(b[i])
+            }
+            out
+        }
+        .Ascii => {
+            let out: Vec<u8> = Vec.with_capacity(b.len())
+            let i: u64 = 0
+            while i < b.len() {
+                let (cp, step) = decode_utf8_at(b, i)
+                out.push((cp & 0x7F).to_u8())
+                i += step
+            }
+            out
+        }
+        .Latin1 => {
+            let out: Vec<u8> = Vec.with_capacity(b.len())
+            let i: u64 = 0
+            while i < b.len() {
+                let (cp, step) = decode_utf8_at(b, i)
+                out.push((cp & 0xFF).to_u8())
+                i += step
+            }
+            out
+        }
+        .Hex => {
+            // Node.js hex decoding stops at first invalid pair rather than throwing
+            let out: Vec<u8> = Vec.with_capacity(b.len() / 2)
+            let i: u64 = 0
+            while i + 1 < b.len() {
+                let hi = vein_core.hex_digit_value(b[i])
+                let lo = vein_core.hex_digit_value(b[i + 1])
+                if hi > 15 || lo > 15 {
+                    break
+                }
+                out.push((hi << 4) | lo)
+                i += 2
+            }
+            out
+        }
+        .Base64 | .Base64Url => {
+            let decoded: Option<Vec<u8>> = try vein_core.base64_decode(s)
+            let .Some(vec) = decoded else {
+                fail .InvalidInput
+            }
+            vec
+        }
+    }
+}
+
+priv fn decode_utf8_at(b: [u8], pos: u64) -> (u32, u64) {
+    let b0 = b[pos]
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    if (b0 & 0xE0) == 0xC0 && pos + 1 < b.len() {
+        let cp = ((b0 & 0x1F).to_u32() << 6) | (b[pos + 1] & 0x3F).to_u32()
+        return (cp, 2)
+    }
+    if (b0 & 0xF0) == 0xE0 && pos + 2 < b.len() {
+        let cp = ((b0 & 0x0F).to_u32() << 12)
+            | ((b[pos + 1] & 0x3F).to_u32() << 6)
+            | (b[pos + 2] & 0x3F).to_u32()
+        return (cp, 3)
+    }
+    if (b0 & 0xF8) == 0xF0 && pos + 3 < b.len() {
+        let cp = ((b0 & 0x07).to_u32() << 18)
+            | ((b[pos + 1] & 0x3F).to_u32() << 12)
+            | ((b[pos + 2] & 0x3F).to_u32() << 6)
+            | (b[pos + 3] & 0x3F).to_u32()
+        return (cp, 4)
+    }
+    (0xFFFD, 1)
+}
+
+priv const B64URL_ALPHA: [u8; 64] = [
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+    81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102,
+    103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
+    119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 45, 95,
+]
+
+/// Encodes raw bytes to unpadded RFC 4648 base64url.
+pub fn base64url_encode(data: [u8]) -> str from {} {
+    let n = data.len()
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i + 3 <= n {
+        let triple = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i + 2].to_u32()
+        out.push_byte(B64URL_ALPHA[((triple >> 18) & 63).to_u64()])
+        out.push_byte(B64URL_ALPHA[((triple >> 12) & 63).to_u64()])
+        out.push_byte(B64URL_ALPHA[((triple >> 6) & 63).to_u64()])
+        out.push_byte(B64URL_ALPHA[(triple & 63).to_u64()])
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let v = data[i].to_u32()
+        out.push_byte(B64URL_ALPHA[((v >> 2) & 63).to_u64()])
+        out.push_byte(B64URL_ALPHA[((v << 4) & 63).to_u64()])
+    } else if rem == 2 {
+        let v = (data[i].to_u32() << 8) | data[i + 1].to_u32()
+        out.push_byte(B64URL_ALPHA[((v >> 10) & 63).to_u64()])
+        out.push_byte(B64URL_ALPHA[((v >> 4) & 63).to_u64()])
+        out.push_byte(B64URL_ALPHA[((v << 2) & 63).to_u64()])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Decodes raw bytes into a UTF-8 string using `enc`.
+pub fn buffer_to_str(data: [u8], enc: BufferEncoding) -> str from {} {
+    match enc {
+        .Utf8 => {
+            let out = std.bytes.Bytes.with_capacity(data.len())
+            out.push_bytes(data)
+            std.bytes.Bytes.into_str_lossy(move out)
+        }
+        .Ascii => {
+            let out = std.bytes.Bytes.with_capacity(data.len())
+            for i in 0..data.len() {
+                out.push_byte(data[i] & 0x7F)
+            }
+            std.bytes.Bytes.into_str(move out) ?? ""
+        }
+        .Latin1 => {
+            let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+            for i in 0..data.len() {
+                let c = data[i]
+                if c < 0x80 {
+                    out.push_byte(c)
+                } else {
+                    out.push_byte(0xC0 | (c >> 6))
+                    out.push_byte(0x80 | (c & 0x3F))
+                }
+            }
+            std.bytes.Bytes.into_str(move out) ?? ""
+        }
+        .Hex => vein_core.hex_encode(data)
+        .Base64 => vein_core.base64_encode(data)
+        .Base64Url => base64url_encode(data)
+    }
+}
+
+/// Computes `Buffer.byteLength(s, enc)`.
+pub fn buffer_byte_length(s: str, enc: BufferEncoding) -> u64 {
+    let encoded: Option<Vec<u8>> = try buffer_from_str(s, enc)
+    match encoded {
+        .Some(v) => v.len()
+        .None => 0
+    }
+}
+
+/// Lexicographical unsigned byte comparison returning `-1`, `0`, or `1`.
+pub fn buffer_compare(a: [u8], b: [u8]) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+pub fn buffer_equals(a: [u8], b: [u8]) -> bool {
+    buffer_compare(a, b) == 0
+}
+
+/// Finds the first occurrence of `needle` inside `haystack` starting at `byte_offset`, or `-1`.
+pub fn buffer_index_of(haystack: [u8], needle: [u8], byte_offset: u64) -> i64 {
+    if needle.len() == 0 {
+        return if byte_offset <= haystack.len() { byte_offset.to_i64() } else { haystack.len().to_i64() }
+    }
+    if byte_offset >= haystack.len() || needle.len() > haystack.len() - byte_offset {
+        return -1
+    }
+    let limit = haystack.len() - needle.len()
+    let i = byte_offset
+    while i <= limit {
+        let matched = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] { break false }
+        } else { true }
+        if matched {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Concatenates a list of byte vectors into one contiguous `Vec<u8>`.
+pub fn buffer_concat(chunks: Vec<Vec<u8>>) -> Vec<u8> {
+    let total: u64 = 0
+    for i in 0..chunks.len() {
+        let c = chunks[i]
+        total += c.len()
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for i in 0..chunks.len() {
+        let c = chunks[i]
+        for j in 0..c.len() {
+            out.push(c[j])
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Bounds-checked LE / BE Integer & IEEE-754 Float Read / Write
+// ============================================================================
+
+pub fn read_u8(buf: [u8], off: u64) -> u8 fails { BufferError } {
+    if off >= buf.len() { fail .OutOfRange }
+    buf[off]
+}
+
+pub fn write_u8(mut buf: [u8], val: u8, off: u64) -> u64 fails { BufferError } {
+    if off >= buf.len() { fail .OutOfRange }
+    buf[off] = val
+    off + 1
+}
+
+pub fn read_i8(buf: [u8], off: u64) -> i8 fails { BufferError } {
+    if off >= buf.len() { fail .OutOfRange }
+    buf[off].to_i8()
+}
+
+pub fn write_i8(mut buf: [u8], val: i8, off: u64) -> u64 fails { BufferError } {
+    if off >= buf.len() { fail .OutOfRange }
+    buf[off] = val.to_u8()
+    off + 1
+}
+
+pub fn read_u16_le(buf: [u8], off: u64) -> u16 fails { BufferError } {
+    if off + 2 > buf.len() { fail .OutOfRange }
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+pub fn read_u16_be(buf: [u8], off: u64) -> u16 fails { BufferError } {
+    if off + 2 > buf.len() { fail .OutOfRange }
+    (buf[off].to_u16() << 8) | buf[off + 1].to_u16()
+}
+
+pub fn write_u16_le(mut buf: [u8], val: u16, off: u64) -> u64 fails { BufferError } {
+    if off + 2 > buf.len() { fail .OutOfRange }
+    buf[off] = (val & 0xFF).to_u8()
+    buf[off + 1] = ((val >> 8) & 0xFF).to_u8()
+    off + 2
+}
+
+pub fn write_u16_be(mut buf: [u8], val: u16, off: u64) -> u64 fails { BufferError } {
+    if off + 2 > buf.len() { fail .OutOfRange }
+    buf[off] = ((val >> 8) & 0xFF).to_u8()
+    buf[off + 1] = (val & 0xFF).to_u8()
+    off + 2
+}
+
+pub fn read_i16_le(buf: [u8], off: u64) -> i16 fails { BufferError } {
+    let u = read_u16_le(buf, off)?
+    u.to_i16()
+}
+
+pub fn read_i16_be(buf: [u8], off: u64) -> i16 fails { BufferError } {
+    let u = read_u16_be(buf, off)?
+    u.to_i16()
+}
+
+pub fn write_i16_le(mut buf: [u8], val: i16, off: u64) -> u64 fails { BufferError } {
+    write_u16_le(mut buf, val.to_u16(), off)?
+}
+
+pub fn write_i16_be(mut buf: [u8], val: i16, off: u64) -> u64 fails { BufferError } {
+    write_u16_be(mut buf, val.to_u16(), off)?
+}
+
+pub fn read_u32_le(buf: [u8], off: u64) -> u32 fails { BufferError } {
+    if off + 4 > buf.len() { fail .OutOfRange }
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+pub fn read_u32_be(buf: [u8], off: u64) -> u32 fails { BufferError } {
+    if off + 4 > buf.len() { fail .OutOfRange }
+    (buf[off].to_u32() << 24)
+        | (buf[off + 1].to_u32() << 16)
+        | (buf[off + 2].to_u32() << 8)
+        | buf[off + 3].to_u32()
+}
+
+pub fn write_u32_le(mut buf: [u8], val: u32, off: u64) -> u64 fails { BufferError } {
+    if off + 4 > buf.len() { fail .OutOfRange }
+    buf[off] = (val & 0xFF).to_u8()
+    buf[off + 1] = ((val >> 8) & 0xFF).to_u8()
+    buf[off + 2] = ((val >> 16) & 0xFF).to_u8()
+    buf[off + 3] = ((val >> 24) & 0xFF).to_u8()
+    off + 4
+}
+
+pub fn write_u32_be(mut buf: [u8], val: u32, off: u64) -> u64 fails { BufferError } {
+    if off + 4 > buf.len() { fail .OutOfRange }
+    buf[off] = ((val >> 24) & 0xFF).to_u8()
+    buf[off + 1] = ((val >> 16) & 0xFF).to_u8()
+    buf[off + 2] = ((val >> 8) & 0xFF).to_u8()
+    buf[off + 3] = (val & 0xFF).to_u8()
+    off + 4
+}
+
+pub fn read_i32_le(buf: [u8], off: u64) -> i32 fails { BufferError } {
+    let u = read_u32_le(buf, off)?
+    u.to_i32()
+}
+
+pub fn read_i32_be(buf: [u8], off: u64) -> i32 fails { BufferError } {
+    let u = read_u32_be(buf, off)?
+    u.to_i32()
+}
+
+pub fn write_i32_le(mut buf: [u8], val: i32, off: u64) -> u64 fails { BufferError } {
+    write_u32_le(mut buf, val.to_u32(), off)?
+}
+
+pub fn write_i32_be(mut buf: [u8], val: i32, off: u64) -> u64 fails { BufferError } {
+    write_u32_be(mut buf, val.to_u32(), off)?
+}
+
+pub fn read_u64_le(buf: [u8], off: u64) -> u64 fails { BufferError } {
+    if off + 8 > buf.len() { fail .OutOfRange }
+    let lo = read_u32_le(buf, off)?.to_u64()
+    let hi = read_u32_le(buf, off + 4)?.to_u64()
+    lo | (hi << 32)
+}
+
+pub fn read_u64_be(buf: [u8], off: u64) -> u64 fails { BufferError } {
+    if off + 8 > buf.len() { fail .OutOfRange }
+    let hi = read_u32_be(buf, off)?.to_u64()
+    let lo = read_u32_be(buf, off + 4)?.to_u64()
+    (hi << 32) | lo
+}
+
+pub fn write_u64_le(mut buf: [u8], val: u64, off: u64) -> u64 fails { BufferError } {
+    if off + 8 > buf.len() { fail .OutOfRange }
+    let _ = write_u32_le(mut buf, (val & 0xFFFF_FFFF).to_u32(), off)?
+    write_u32_le(mut buf, ((val >> 32) & 0xFFFF_FFFF).to_u32(), off + 4)?
+}
+
+pub fn write_u64_be(mut buf: [u8], val: u64, off: u64) -> u64 fails { BufferError } {
+    if off + 8 > buf.len() { fail .OutOfRange }
+    let _ = write_u32_be(mut buf, ((val >> 32) & 0xFFFF_FFFF).to_u32(), off)?
+    write_u32_be(mut buf, (val & 0xFFFF_FFFF).to_u32(), off + 4)?
+}
+
+pub fn read_i64_le(buf: [u8], off: u64) -> i64 fails { BufferError } {
+    let u = read_u64_le(buf, off)?
+    u.to_i64()
+}
+
+pub fn read_i64_be(buf: [u8], off: u64) -> i64 fails { BufferError } {
+    let u = read_u64_be(buf, off)?
+    u.to_i64()
+}
+
+pub fn write_i64_le(mut buf: [u8], val: i64, off: u64) -> u64 fails { BufferError } {
+    write_u64_le(mut buf, val.to_u64(), off)?
+}
+
+pub fn write_i64_be(mut buf: [u8], val: i64, off: u64) -> u64 fails { BufferError } {
+    write_u64_be(mut buf, val.to_u64(), off)?
+}
+
+pub fn read_f32_le(buf: [u8], off: u64) -> f32 fails { BufferError } {
+    let bits = read_u32_le(buf, off)?
+    std.f32.from_bits(bits)
+}
+
+pub fn read_f32_be(buf: [u8], off: u64) -> f32 fails { BufferError } {
+    let bits = read_u32_be(buf, off)?
+    std.f32.from_bits(bits)
+}
+
+pub fn write_f32_le(mut buf: [u8], val: f32, off: u64) -> u64 fails { BufferError } {
+    write_u32_le(mut buf, std.f32.to_bits(val), off)?
+}
+
+pub fn write_f32_be(mut buf: [u8], val: f32, off: u64) -> u64 fails { BufferError } {
+    write_u32_be(mut buf, std.f32.to_bits(val), off)?
+}
+
+pub fn read_f64_le(buf: [u8], off: u64) -> f64 fails { BufferError } {
+    let bits = read_u64_le(buf, off)?
+    std.f64.from_bits(bits)
+}
+
+pub fn read_f64_be(buf: [u8], off: u64) -> f64 fails { BufferError } {
+    let bits = read_u64_be(buf, off)?
+    std.f64.from_bits(bits)
+}
+
+pub fn write_f64_le(mut buf: [u8], val: f64, off: u64) -> u64 fails { BufferError } {
+    write_u64_le(mut buf, std.f64.to_bits(val), off)?
+}
+
+pub fn write_f64_be(mut buf: [u8], val: f64, off: u64) -> u64 fails { BufferError } {
+    write_u64_be(mut buf, std.f64.to_bits(val), off)?
+}

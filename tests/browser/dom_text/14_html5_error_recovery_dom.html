@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>HTML5 Error Recovery (AAA, Foster Parenting, Template, SVG)</title>
+
+</head>
+<body>
+
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+function frag(html) {
+  const d = document.createElement("div");
+  d.innerHTML = html;
+  return d;
+}
+assertEq("adoption agency b/i", frag("<b>1<i>2</b>3</i>").innerHTML, "<b>1<i>2</i></b><i>3</i>");
+assertEq("implicit p before div", frag("<p>a<div>b</div></p>").innerHTML, "<p>a</p><div>b</div><p></p>");
+assertEq("implicit li close", frag("<ul><li>1<li>2</ul>").innerHTML, "<ul><li>1</li><li>2</li></ul>");
+assertEq("table implicit tbody", frag("<table><tr><td>x</table>").innerHTML, "<table><tbody><tr><td>x</td></tr></tbody></table>");
+assertEq("foster parenting", frag("<table><div>foster</div><tr><td>c</td></tr></table>").innerHTML, "<div>foster</div><table><tbody><tr><td>c</td></tr></tbody></table>");
+const tplHost = frag("<template><p>inside</p></template>");
+const tpl = tplHost.firstChild;
+assertEq("template childNodes empty", tpl.childNodes.length, 0);
+assertEq("template content p", tpl.content.firstChild.tagName, "P");
+const svgHost = frag('<svg viewBox="0 0 10 10"><circle r="5"/></svg>');
+assertEq("svg namespace", svgHost.querySelector("circle").namespaceURI, "http://www.w3.org/2000/svg");
+assertEq("svg viewBox case", svgHost.firstChild.getAttribute("viewBox"), "0 0 10 10");
+console.log("DONE");
+
+</script>
+</body>
+</html>

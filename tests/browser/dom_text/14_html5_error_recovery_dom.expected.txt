@@ -1,0 +1,10 @@
+PASS: adoption agency b/i
+PASS: implicit p before div
+PASS: implicit li close
+PASS: table implicit tbody
+PASS: foster parenting
+PASS: template childNodes empty
+PASS: template content p
+PASS: svg namespace
+PASS: svg viewBox case
+DONE

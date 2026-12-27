@@ -1,0 +1,106 @@
+/// Interactive pure-Blood JavaScript REPL (`vein repl`).
+namespace vein
+
+priv fn repl_help_text() -> str {
+    "Vein REPL commands:\n  .help        Show this help message\n  .gc          Trigger mark-and-sweep garbage collection\n  .stats       Print VM heap and IC statistics\n  .exit/.quit  Exit the REPL\n"
+}
+
+/// Rewrites leading top-level `let `/`const ` declarations to `var ` so bindings persist across REPL lines.
+priv fn repl_rewrite_decl(line: str) -> str {
+    if line.starts_with("const ") {
+        let rest: view str = line[6..line.len()]
+        let rb: [u8] = rest
+        let tail = std.text.from_utf8_slice(rb) ?? ""
+        return "var $tail"
+    }
+    if line.starts_with("let ") {
+        let rest: view str = line[4..line.len()]
+        let rb: [u8] = rest
+        let tail = std.text.from_utf8_slice(rb) ?? ""
+        return "var $tail"
+    }
+    line.clone()
+}
+
+/// Processes a single REPL input line; returns `false` when the user requests exit.
+priv fn handle_repl_line(mut vm: vein_js_vm.Vm, raw_line: str) -> bool needs { std.sys.Stdio } {
+    let line = raw_line.trim()
+    if line.len() == 0 {
+        return true
+    }
+    if line == ".exit" || line == ".quit" {
+        return false
+    }
+    if line == ".help" {
+        write_stdout(repl_help_text())
+        return true
+    }
+    if line == ".gc" {
+        let before = vm.heap.live_objects
+        vm.gc_collect()
+        let after = vm.heap.live_objects
+        write_stdout("gc complete: live objects $before -> $after (total collections: ${vm.heap.gc_count})\n")
+        return true
+    }
+    if line == ".stats" {
+        write_stdout("heap: live_objects=${vm.heap.live_objects} live_strings=${vm.heap.live_strings} alloc_bytes=${vm.heap.alloc_bytes} gc_count=${vm.heap.gc_count} ic_hits=${vm.ic_hits} ic_misses=${vm.ic_misses}\n")
+        return true
+    }
+    let eval_src = repl_rewrite_decl(line)
+    match eval_repl_line(mut vm, eval_src) {
+        .Ok(formatted) => {
+            write_stdout(formatted)
+            write_stdout("\n")
+        }
+        .Err(err_msg) => {
+            write_stderr("Uncaught $err_msg\n")
+        }
+    }
+    true
+}
+
+/// Runs the interactive line-buffered REPL loop over `std.sys.Stdio`.
+priv fn run_repl() -> u8 needs { std.sys.Stdio } {
+    let vm = vein_js_vm.Vm.new()
+    vm.init_core_builtins()
+
+    write_stdout("vein 0.1.0 (pure blood) — type .help for commands, .exit to quit\n")
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let running = true
+
+    while running {
+        write_stdout("vein> ")
+        // Drain any already-buffered full line first (supports piped multi-line stdin cleanly!)
+        let buf_slice = pending.view_of()
+        let nl = std.bytes.find_byte(buf_slice, 0, buf_slice.len(), 10)
+        if nl < buf_slice.len() {
+            let line_bytes = buf_slice[0..nl]
+            let line = std.text.from_utf8_lossy(line_bytes)
+            let rest_len = buf_slice.len() - (nl + 1)
+            let next_pending = std.bytes.Bytes.with_capacity(rest_len)
+            if rest_len > 0 {
+                next_pending.push_bytes(buf_slice[(nl + 1)..buf_slice.len()])
+            }
+            pending = move next_pending
+            running = handle_repl_line(mut vm, line)
+            continue
+        }
+
+        // Read next chunk from stdin
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0 {
+            if pending.len() > 0 {
+                let tail = std.text.from_utf8_lossy(pending.view_of())
+                let _ = handle_repl_line(mut vm, tail)
+            }
+            write_stdout("\n")
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+    }
+    0u8
+}

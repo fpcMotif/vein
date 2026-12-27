@@ -1,0 +1,1097 @@
+/// Registers `globalThis.__vein_host` methods (`0x10000..0x1FFFF`) on `vein_js_vm.Vm`
+/// and dispatches every `VmYield.HostCall` to real Blood host services.
+namespace vein_node_rt
+
+priv fn reg_host_method(mut vm: vein_js_vm.Vm, host_obj: vein_js_vm.ObjId, name: str, fn_id: u32) {
+    let fn_obj = vm.alloc_host_fn(fn_id)
+    let atom = vm.atoms.intern(name)
+    vm.define_prop(host_obj, atom, vein_js_vm.JsValue.from_obj(fn_obj), vein_js_vm.ATTR_DEFAULT)
+}
+
+/// Installs the `globalThis.__vein_host` native bridge object onto `vm`.
+pub fn install_node_host_bindings(mut vm: vein_js_vm.Vm) {
+    let h = vm.alloc_object()
+
+    // Stdio & Print
+    reg_host_method(mut vm, h, "stdoutWrite", HOST_STDOUT_WRITE)
+    reg_host_method(mut vm, h, "stderrWrite", HOST_STDERR_WRITE)
+    reg_host_method(mut vm, h, "print", HOST_PRINT)
+
+    // Process, Env, Clock
+    reg_host_method(mut vm, h, "cwd", HOST_PROCESS_CWD)
+    reg_host_method(mut vm, h, "chdir", HOST_PROCESS_CHDIR)
+    reg_host_method(mut vm, h, "exit", HOST_PROCESS_EXIT)
+    reg_host_method(mut vm, h, "envKeys", HOST_PROCESS_ENV_KEYS)
+    reg_host_method(mut vm, h, "envGet", HOST_PROCESS_ENV_GET)
+    reg_host_method(mut vm, h, "envSet", HOST_PROCESS_ENV_SET)
+    reg_host_method(mut vm, h, "envDel", HOST_PROCESS_ENV_DEL)
+    reg_host_method(mut vm, h, "hrtimeNs", HOST_PROCESS_HRTIME_NS)
+    reg_host_method(mut vm, h, "clockNowMs", HOST_CLOCK_NOW_MS)
+    reg_host_method(mut vm, h, "clockWallMs", HOST_CLOCK_WALL_MS)
+    reg_host_method(mut vm, h, "nextTick", HOST_PROCESS_NEXT_TICK)
+    reg_host_method(mut vm, h, "argv", HOST_PROCESS_ARGV)
+
+    // Filesystem
+    reg_host_method(mut vm, h, "fsReadFile", HOST_FS_READ_FILE)
+    reg_host_method(mut vm, h, "fsReadText", HOST_FS_READ_TEXT)
+    reg_host_method(mut vm, h, "fsWriteFile", HOST_FS_WRITE_FILE)
+    reg_host_method(mut vm, h, "fsAppendFile", HOST_FS_APPEND_FILE)
+    reg_host_method(mut vm, h, "fsExists", HOST_FS_EXISTS)
+    reg_host_method(mut vm, h, "fsStat", HOST_FS_STAT)
+    reg_host_method(mut vm, h, "fsLstat", HOST_FS_LSTAT)
+    reg_host_method(mut vm, h, "fsReaddir", HOST_FS_READDIR)
+    reg_host_method(mut vm, h, "fsMkdir", HOST_FS_MKDIR)
+    reg_host_method(mut vm, h, "fsRm", HOST_FS_RM)
+    reg_host_method(mut vm, h, "fsUnlink", HOST_FS_UNLINK)
+    reg_host_method(mut vm, h, "fsRename", HOST_FS_RENAME)
+    reg_host_method(mut vm, h, "fsCopyFile", HOST_FS_COPY_FILE)
+    reg_host_method(mut vm, h, "fsRealpath", HOST_FS_REALPATH)
+    reg_host_method(mut vm, h, "fsMkdtemp", HOST_FS_MKDTEMP)
+    reg_host_method(mut vm, h, "fsWriteText", HOST_FS_WRITE_TEXT)
+    reg_host_method(mut vm, h, "fsAppendText", HOST_FS_APPEND_TEXT)
+
+    // Path
+    reg_host_method(mut vm, h, "pathPosixJoin", HOST_PATH_POSIX_JOIN)
+    reg_host_method(mut vm, h, "pathPosixResolve", HOST_PATH_POSIX_RESOLVE)
+    reg_host_method(mut vm, h, "pathPosixNorm", HOST_PATH_POSIX_NORMALIZE)
+    reg_host_method(mut vm, h, "pathPosixDirname", HOST_PATH_POSIX_DIRNAME)
+    reg_host_method(mut vm, h, "pathPosixBasename", HOST_PATH_POSIX_BASENAME)
+    reg_host_method(mut vm, h, "pathPosixExtname", HOST_PATH_POSIX_EXTNAME)
+    reg_host_method(mut vm, h, "pathPosixRelative", HOST_PATH_POSIX_RELATIVE)
+    reg_host_method(mut vm, h, "pathPosixIsAbs", HOST_PATH_POSIX_IS_ABS)
+    reg_host_method(mut vm, h, "pathWin32Join", HOST_PATH_WIN32_JOIN)
+    reg_host_method(mut vm, h, "pathWin32Norm", HOST_PATH_WIN32_NORMALIZE)
+    reg_host_method(mut vm, h, "pathWin32Dirname", HOST_PATH_WIN32_DIRNAME)
+    reg_host_method(mut vm, h, "pathWin32Basename", HOST_PATH_WIN32_BASENAME)
+    reg_host_method(mut vm, h, "pathWin32Extname", HOST_PATH_WIN32_EXTNAME)
+    reg_host_method(mut vm, h, "pathWin32IsAbs", HOST_PATH_WIN32_IS_ABS)
+
+    // Buffer & Base64
+    reg_host_method(mut vm, h, "bufFromStr", HOST_BUF_FROM_STR)
+    reg_host_method(mut vm, h, "bufToStr", HOST_BUF_TO_STR)
+    reg_host_method(mut vm, h, "bufByteLen", HOST_BUF_BYTE_LEN)
+    reg_host_method(mut vm, h, "b64Encode", HOST_B64_ENCODE)
+    reg_host_method(mut vm, h, "b64Decode", HOST_B64_DECODE)
+
+    // Timers & Microtasks
+    reg_host_method(mut vm, h, "setTimeout", HOST_SET_TIMEOUT)
+    reg_host_method(mut vm, h, "setInterval", HOST_SET_INTERVAL)
+    reg_host_method(mut vm, h, "clearTimer", HOST_CLEAR_TIMER)
+    reg_host_method(mut vm, h, "refTimer", HOST_REF_TIMER)
+    reg_host_method(mut vm, h, "unrefTimer", HOST_UNREF_TIMER)
+    reg_host_method(mut vm, h, "setImmediate", HOST_SET_IMMEDIATE)
+    reg_host_method(mut vm, h, "clearImmediate", HOST_CLEAR_IMMEDIATE)
+    reg_host_method(mut vm, h, "queueMicrotask", HOST_QUEUE_MICROTASK)
+    reg_host_method(mut vm, h, "scheduleIoCb", HOST_SCHEDULE_IO_CB)
+
+    // Crypto
+    reg_host_method(mut vm, h, "cryptoHash", HOST_CRYPTO_HASH)
+    reg_host_method(mut vm, h, "cryptoHmac", HOST_CRYPTO_HMAC)
+    reg_host_method(mut vm, h, "cryptoRandomBytes", HOST_CRYPTO_RANDOM_BYTES)
+    reg_host_method(mut vm, h, "cryptoRandomUuid", HOST_CRYPTO_RANDOM_UUID)
+    reg_host_method(mut vm, h, "cryptoTimingSafeEq", HOST_CRYPTO_TIMING_SAFE_EQ)
+
+    // Zlib
+    reg_host_method(mut vm, h, "zlibGzip", HOST_ZLIB_GZIP)
+    reg_host_method(mut vm, h, "zlibGunzip", HOST_ZLIB_GUNZIP)
+    reg_host_method(mut vm, h, "zlibDeflate", HOST_ZLIB_DEFLATE)
+    reg_host_method(mut vm, h, "zlibInflate", HOST_ZLIB_INFLATE)
+    reg_host_method(mut vm, h, "zlibDeflateRaw", HOST_ZLIB_DEFLATE_RAW)
+    reg_host_method(mut vm, h, "zlibInflateRaw", HOST_ZLIB_INFLATE_RAW)
+
+    // OS, Child Process, Net & HTTP
+    reg_host_method(mut vm, h, "osHomedir", HOST_OS_HOMEDIR)
+    reg_host_method(mut vm, h, "osTmpdir", HOST_OS_TMPDIR)
+    reg_host_method(mut vm, h, "osHostname", HOST_OS_HOSTNAME)
+    reg_host_method(mut vm, h, "childSpawnSync", HOST_CHILD_SPAWN_SYNC)
+    reg_host_method(mut vm, h, "netListen", HOST_NET_LISTEN)
+    reg_host_method(mut vm, h, "netLocalPort", HOST_NET_LOCAL_PORT)
+    reg_host_method(mut vm, h, "netAcceptNb", HOST_NET_ACCEPT_NB)
+    reg_host_method(mut vm, h, "netConnect", HOST_NET_CONNECT)
+    reg_host_method(mut vm, h, "netSend", HOST_NET_SEND)
+    reg_host_method(mut vm, h, "netRecvNb", HOST_NET_RECV)
+    reg_host_method(mut vm, h, "netShutdownWrite", HOST_NET_SHUTDOWN_WRITE)
+    reg_host_method(mut vm, h, "netClose", HOST_NET_CLOSE)
+    reg_host_method(mut vm, h, "httpFetchSync", HOST_HTTP_FETCH_SYNC)
+
+    // Modules & URL
+    reg_host_method(mut vm, h, "modResolve", HOST_MOD_RESOLVE)
+    reg_host_method(mut vm, h, "urlFileToPath", HOST_URL_FILE_TO_PATH)
+    reg_host_method(mut vm, h, "urlPathToFile", HOST_URL_PATH_TO_FILE)
+    reg_host_method(mut vm, h, "evalModuleSrc", HOST_EVAL_MODULE_SRC)
+    reg_host_method(mut vm, h, "esmLower", HOST_ESM_IMPORT)
+
+    vm.set_global("__vein_host", vein_js_vm.JsValue.from_obj(h))
+}
+
+// ============================================================================
+// JS <-> Blood Value Conversion Helpers
+// ============================================================================
+
+priv fn arg_at(args: Vec<vein_js_vm.JsValue>, idx: u64) -> vein_js_vm.JsValue {
+    if idx < args.len() { args[idx] } else { vein_js_vm.JS_UNDEFINED }
+}
+
+priv fn arg_str(vm: vein_js_vm.Vm, args: Vec<vein_js_vm.JsValue>, idx: u64) -> str {
+    if idx < args.len() { vm.to_utf8(args[idx]) } else { "" }
+}
+
+priv fn make_str_val(mut vm: vein_js_vm.Vm, s: str) -> vein_js_vm.JsValue {
+    vein_js_vm.JsValue.from_str(vm.alloc_string(s))
+}
+
+priv fn make_js_error(mut vm: vein_js_vm.Vm, name: str, msg: str, code: str) -> HostCallOutcome {
+    let err = vm.alloc_error(name, msg)
+    let cb: [u8] = code
+    if cb.len() > 0 {
+        let code_atom = vm.atoms.intern("code")
+        let code_val = make_str_val(mut vm, code)
+        vm.define_prop(err, code_atom, code_val, vein_js_vm.ATTR_DEFAULT)
+    }
+    .Throw(vein_js_vm.JsValue.from_obj(err))
+}
+
+priv fn make_io_error(mut vm: vein_js_vm.Vm, err: std.sys.IoError) -> HostCallOutcome {
+    let code = io_error_code(err)
+    make_js_error(mut vm, "Error", "$code: ${err.path}", code)
+}
+
+priv fn bytes_to_uint8_array(mut vm: vein_js_vm.Vm, move bytes: Vec<u8>) -> vein_js_vm.JsValue {
+    let n = bytes.len().to_u32()
+    let n_val = vein_js_vm.JsValue.from_number(n.to_f64())
+    let ab = vm.heap.alloc_array_buffer(move bytes, .Some(vm.array_buffer_proto))
+    let byte_len_atom = vm.atoms.intern("byteLength")
+    vm.define_prop(ab, byte_len_atom, n_val, vein_js_vm.ATTR_CONFIGURABLE)
+    let u8_ctor = vm.get_global("Uint8Array")
+    let proto: Option<vein_js_vm.ObjId> = if u8_ctor.is_obj() {
+        let pv = vm.get_prop(u8_ctor.as_obj(), vein_core.ATOM_PROTOTYPE)
+        if pv.is_obj() { .Some(pv.as_obj()) } else { .Some(vm.typed_array_proto) }
+    } else {
+        .Some(vm.typed_array_proto)
+    }
+    let ta = vm.heap.alloc_typed_array(.Uint8, ab, 0u32, n, proto)
+    let buf_atom = vm.atoms.intern("buffer")
+    let off_atom = vm.atoms.intern("byteOffset")
+    vm.define_prop(ta, buf_atom, vein_js_vm.JsValue.from_obj(ab), vein_js_vm.ATTR_CONFIGURABLE)
+    vm.define_prop(ta, off_atom, vein_js_vm.JS_ZERO, vein_js_vm.ATTR_CONFIGURABLE)
+    vm.define_prop(ta, byte_len_atom, n_val, vein_js_vm.ATTR_CONFIGURABLE)
+    vm.define_prop(ta, vein_core.ATOM_LENGTH, n_val, vein_js_vm.ATTR_CONFIGURABLE)
+    vein_js_vm.JsValue.from_obj(ta)
+}
+
+priv fn js_array_to_bytes(mut vm: vein_js_vm.Vm, val: vein_js_vm.JsValue) -> Vec<u8> {
+    if !val.is_obj() {
+        return Vec.new()
+    }
+    let obj_id = val.as_obj()
+    let kind = vm.heap.objects[obj_id.raw.to_u64()].obj.kind
+    match kind {
+        .TypedArray(ti) => {
+            let ta = vm.heap.typed_arrays[ti.to_u64()]
+            let ab_id = ta.buffer
+            let ab_kind = vm.heap.objects[ab_id.raw.to_u64()].obj.kind
+            if ab_kind is .ArrayBuffer(abi) {
+                let ab = vm.heap.buffers[abi.to_u64()]
+                if ab.detached { return Vec.new() }
+                let elem_sz: u64 = match ta.kind {
+                    .Int8 | .Uint8 | .Uint8Clamped => 1
+                    .Int16 | .Uint16 => 2
+                    .Int32 | .Uint32 | .Float32 => 4
+                    .Float64 | .BigInt64 | .BigUint64 => 8
+                }
+                let start = ta.byte_offset.to_u64()
+                let end = start + ta.length.to_u64() * elem_sz
+                let clamped_end = if end > ab.bytes.len() { ab.bytes.len() } else { end }
+                let out: Vec<u8> = Vec.with_capacity(if clamped_end > start { clamped_end - start } else { 0 })
+                let i = start
+                while i < clamped_end {
+                    out.push(ab.bytes[i])
+                    i += 1
+                }
+                return out
+            }
+            Vec.new()
+        }
+        .Array(ai) => {
+            let elems = vm.heap.arrays[ai.to_u64()].elems
+            let out: Vec<u8> = Vec.with_capacity(elems.len())
+            for i in 0..elems.len() {
+                out.push((vm.to_i32(elems[i]) & 0xFF).to_u8())
+            }
+            out
+        }
+        _ => {
+            let out: Vec<u8> = Vec.new()
+            let len_atom = vm.atoms.intern("length")
+            let len_v = vm.get_prop(obj_id, len_atom)
+            let n = vm.to_u32(len_v).to_u64()
+            for i in 0..n {
+                let elem = vm.get_elem(val, vein_js_vm.JsValue.from_i32(i.to_i32()))
+                out.push((vm.to_i32(elem) & 0xFF).to_u8())
+            }
+            out
+        }
+    }
+}
+
+priv fn js_array_to_strings(mut vm: vein_js_vm.Vm, val: vein_js_vm.JsValue) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !val.is_obj() {
+        return out
+    }
+    let obj_id = val.as_obj()
+    let len_atom = vm.atoms.intern("length")
+    let len_v = vm.get_prop(obj_id, len_atom)
+    let n = vm.to_u32(len_v).to_u64()
+    for i in 0..n {
+        let elem = vm.get_elem(val, vein_js_vm.JsValue.from_i32(i.to_i32()))
+        out.push(vm.to_utf8(elem))
+    }
+    out
+}
+
+priv fn strings_to_js_array(mut vm: vein_js_vm.Vm, items: Vec<str>) -> vein_js_vm.JsValue {
+    let elems: Vec<vein_js_vm.JsValue> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        elems.push(make_str_val(mut vm, items[i]))
+    }
+    vein_js_vm.JsValue.from_obj(vm.alloc_array(move elems))
+}
+
+priv fn resolve_against_cwd(rt: NodeRuntime, p: str) -> str {
+    if posix_is_absolute(p) {
+        return p.clone()
+    }
+    let parts: Vec<str> = Vec.new()
+    parts.push(p.clone())
+    posix_resolve(parts, rt.cwd)
+}
+
+priv fn make_stat_js_obj(mut vm: vein_js_vm.Vm, st: std.sys.Stat) -> vein_js_vm.JsValue {
+    let obj = vm.alloc_object()
+    let size_a = vm.atoms.intern("size")
+    let is_file_a = vm.atoms.intern("isFile")
+    let is_dir_a = vm.atoms.intern("isDirectory")
+    let is_sym_a = vm.atoms.intern("isSymlink")
+    vm.define_prop(obj, size_a, vein_js_vm.JsValue.from_number(st.len.to_f64()), vein_js_vm.ATTR_DEFAULT)
+    vm.define_prop(obj, is_file_a, vein_js_vm.JsValue.from_bool(st.kind == .File), vein_js_vm.ATTR_DEFAULT)
+    vm.define_prop(obj, is_dir_a, vein_js_vm.JsValue.from_bool(st.kind == .Dir), vein_js_vm.ATTR_DEFAULT)
+    vm.define_prop(obj, is_sym_a, vein_js_vm.JsValue.from_bool(st.kind == .Symlink), vein_js_vm.ATTR_DEFAULT)
+    vein_js_vm.JsValue.from_obj(obj)
+}
+
+// ============================================================================
+// Master Host-Call Dispatcher (`0x10000..0x1FFFF`)
+// ============================================================================
+
+/// Convenience dispatcher when caller does not maintain a persistent `NodeNetTable`.
+pub fn dispatch_node_host_call(
+    mut rt: NodeRuntime,
+    host_fn_id: u32,
+    this_val: vein_js_vm.JsValue,
+    args: Vec<vein_js_vm.JsValue>,
+) -> HostCallOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let net = NodeNetTable.new()
+    defer { net.close_all() }
+    dispatch_node_host_call_with_net(mut rt, mut net, host_fn_id, this_val, args)
+}
+
+/// Dispatches a `vein_node_rt` host function call (`host_fn_id` in `0x10000..0x1FFFF`) with live TCP sockets.
+pub fn dispatch_node_host_call_with_net(
+    mut rt: NodeRuntime,
+    mut net: NodeNetTable,
+    host_fn_id: u32,
+    _this_val: vein_js_vm.JsValue,
+    args: Vec<vein_js_vm.JsValue>,
+) -> HostCallOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    match host_fn_id {
+        // --- Stdio & Print ---
+        HOST_STDOUT_WRITE => {
+            let s = arg_str(rt.vm, args, 0)
+            let b: [u8] = s
+            let _ = try { std.sys.Stdio.write_out(b)?; true } catch { std.sys.IoError { .. } => false }
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_STDERR_WRITE => {
+            let s = arg_str(rt.vm, args, 0)
+            let b: [u8] = s
+            let _ = try { std.sys.Stdio.write_err_bytes(b)?; true } catch { std.sys.IoError { .. } => false }
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_PRINT => {
+            let s = arg_str(rt.vm, args, 0)
+            rt.captured_prints.push(s.clone())
+            let line = std.bytes.Bytes.new()
+            line.push_str(s)
+            line.push_byte(10)
+            let _ = try { std.sys.Stdio.write_out(line.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+
+        // --- Process, Env, Clock ---
+        HOST_PROCESS_CWD => .Return(make_str_val(mut rt.vm, rt.cwd)),
+        HOST_PROCESS_CHDIR => {
+            let target = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let exists_res = try {
+                let st = std.sys.Fs.stat(target)?
+                st.kind == .Dir
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    return make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+                }
+            }
+            if !exists_res {
+                return make_js_error(mut rt.vm, "Error", "ENOTDIR: $target", "ENOTDIR")
+            }
+            rt.cwd = move target
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_PROCESS_EXIT => {
+            let code = if args.len() > 0 { rt.vm.to_i32(args[0]) } else { 0 }
+            rt.exit_code = code
+            rt.exited = true
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_PROCESS_ARGV => .Return(strings_to_js_array(mut rt.vm, rt.argv)),
+        HOST_PROCESS_ENV_KEYS => {
+            let pairs = std.sys.Env.vars()
+            let keys: Vec<str> = Vec.with_capacity(pairs.len())
+            for i in 0..pairs.len() {
+                let (k, _v) = pairs[i]
+                keys.push(k.clone())
+            }
+            .Return(strings_to_js_array(mut rt.vm, keys))
+        }
+        HOST_PROCESS_ENV_GET => {
+            let k = arg_str(rt.vm, args, 0)
+            let ov_opt: Option<Option<str>> = try rt.env_overrides.get(k)
+            if ov_opt is .Some(ov) {
+                return match ov {
+                    .Some(val) => .Return(make_str_val(mut rt.vm, val))
+                    .None => .Return(vein_js_vm.JS_UNDEFINED)
+                }
+            }
+            match std.sys.Env.var(k) {
+                .Some(v) => .Return(make_str_val(mut rt.vm, v))
+                .None => .Return(vein_js_vm.JS_UNDEFINED)
+            }
+        }
+        HOST_PROCESS_ENV_SET => {
+            let k = arg_str(rt.vm, args, 0)
+            let v = arg_str(rt.vm, args, 1)
+            rt.env_overrides.insert(move k, .Some(move v))
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_PROCESS_ENV_DEL => {
+            let k = arg_str(rt.vm, args, 0)
+            rt.env_overrides.insert(move k, .None)
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_PROCESS_HRTIME_NS => {
+            let ns = std.sys.Clock.now()
+            .Return(vein_js_vm.JsValue.from_number(ns.to_f64()))
+        }
+        HOST_CLOCK_NOW_MS => {
+            let ns = std.sys.Clock.now()
+            .Return(vein_js_vm.JsValue.from_number(ns.to_f64() / 1_000_000.0))
+        }
+        HOST_CLOCK_WALL_MS => {
+            let ts = std.sys.Clock.wall()
+            .Return(vein_js_vm.JsValue.from_number(ts.ns.to_f64() / 1_000_000.0))
+        }
+        HOST_PROCESS_NEXT_TICK => {
+            let cb = arg_at(args, 0)
+            let h = rt.register_callback(cb)
+            rt.event_loop.enqueue_next_tick(h)
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+
+        // --- Filesystem ---
+        HOST_FS_READ_FILE => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            try {
+                let data = std.sys.Fs.read(p)?
+                .Return(bytes_to_uint8_array(mut rt.vm, move data))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_READ_TEXT => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            try {
+                let data = std.sys.Fs.read(p)?
+                let s = buffer_to_str(data.view_of(), .Utf8)
+                .Return(make_str_val(mut rt.vm, s))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_WRITE_FILE => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let bytes = js_array_to_bytes(mut rt.vm, arg_at(args, 1))
+            try {
+                fs_write_bytes(p, bytes.view_of())?
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_WRITE_TEXT => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let txt = arg_str(rt.vm, args, 1)
+            let b: [u8] = txt
+            try {
+                fs_write_bytes(p, b)?
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_APPEND_FILE => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let bytes = js_array_to_bytes(mut rt.vm, arg_at(args, 1))
+            try {
+                fs_append_bytes(p, bytes.view_of())?
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_APPEND_TEXT => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let txt = arg_str(rt.vm, args, 1)
+            let b: [u8] = txt
+            try {
+                fs_append_bytes(p, b)?
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_EXISTS => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let ex = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+            .Return(vein_js_vm.JsValue.from_bool(ex))
+        }
+        HOST_FS_STAT => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            try {
+                let st = std.sys.Fs.stat(p)?
+                .Return(make_stat_js_obj(mut rt.vm, st))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_LSTAT => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            try {
+                let st = std.sys.Fs.lstat(p)?
+                .Return(make_stat_js_obj(mut rt.vm, st))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_READDIR => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            try {
+                let entries = std.sys.Fs.list(p)?
+                let names: Vec<str> = Vec.with_capacity(entries.len())
+                for i in 0..entries.len() {
+                    names.push(entries[i].name.clone())
+                }
+                .Return(strings_to_js_array(mut rt.vm, names))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_MKDIR => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let recursive = rt.vm.to_bool(arg_at(args, 1))
+            try {
+                if recursive {
+                    std.sys.Fs.make_dir_all(p)?
+                } else {
+                    std.sys.Fs.create_dir(p)?
+                }
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_RM => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let recursive = rt.vm.to_bool(arg_at(args, 1))
+            let force = rt.vm.to_bool(arg_at(args, 2))
+            try {
+                if recursive {
+                    std.sys.Fs.remove_tree(p)?
+                } else {
+                    std.sys.Fs.remove(p)?
+                }
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    if force && kind == .NotFound {
+                        return .Return(vein_js_vm.JS_UNDEFINED)
+                    }
+                    make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+                }
+            }
+        }
+        HOST_FS_UNLINK => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            try {
+                std.sys.Fs.remove(p)?
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_RENAME => {
+            let from = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let to = resolve_against_cwd(rt, arg_str(rt.vm, args, 1))
+            try {
+                std.sys.Fs.rename(from, to)?
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_COPY_FILE => {
+            let from = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            let to = resolve_against_cwd(rt, arg_str(rt.vm, args, 1))
+            try {
+                let _ = std.sys.Fs.copy_file(from, to)?
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_REALPATH => {
+            let p = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            try {
+                let resolved = std.sys.Fs.resolve(p)?
+                .Return(make_str_val(mut rt.vm, resolved))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_FS_MKDTEMP => {
+            let pref = resolve_against_cwd(rt, arg_str(rt.vm, args, 0))
+            try {
+                let created = fs_mkdtemp(pref)?
+                .Return(make_str_val(mut rt.vm, created))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+
+        // --- Path ---
+        HOST_PATH_POSIX_JOIN => {
+            let parts = js_array_to_strings(mut rt.vm, arg_at(args, 0))
+            .Return(make_str_val(mut rt.vm, posix_join(parts)))
+        }
+        HOST_PATH_POSIX_RESOLVE => {
+            let parts = js_array_to_strings(mut rt.vm, arg_at(args, 0))
+            .Return(make_str_val(mut rt.vm, posix_resolve(parts, rt.cwd)))
+        }
+        HOST_PATH_POSIX_NORMALIZE => .Return(make_str_val(mut rt.vm, posix_normalize(arg_str(rt.vm, args, 0)))),
+        HOST_PATH_POSIX_DIRNAME => .Return(make_str_val(mut rt.vm, posix_dirname(arg_str(rt.vm, args, 0)))),
+        HOST_PATH_POSIX_BASENAME => .Return(make_str_val(mut rt.vm, posix_basename(arg_str(rt.vm, args, 0), arg_str(rt.vm, args, 1)))),
+        HOST_PATH_POSIX_EXTNAME => .Return(make_str_val(mut rt.vm, posix_extname(arg_str(rt.vm, args, 0)))),
+        HOST_PATH_POSIX_RELATIVE => .Return(make_str_val(mut rt.vm, posix_relative(arg_str(rt.vm, args, 0), arg_str(rt.vm, args, 1), rt.cwd))),
+        HOST_PATH_POSIX_IS_ABS => .Return(vein_js_vm.JsValue.from_bool(posix_is_absolute(arg_str(rt.vm, args, 0)))),
+        HOST_PATH_WIN32_JOIN => {
+            let parts = js_array_to_strings(mut rt.vm, arg_at(args, 0))
+            .Return(make_str_val(mut rt.vm, win32_join(parts)))
+        }
+        HOST_PATH_WIN32_NORMALIZE => .Return(make_str_val(mut rt.vm, win32_normalize(arg_str(rt.vm, args, 0)))),
+        HOST_PATH_WIN32_DIRNAME => .Return(make_str_val(mut rt.vm, win32_dirname(arg_str(rt.vm, args, 0)))),
+        HOST_PATH_WIN32_BASENAME => .Return(make_str_val(mut rt.vm, win32_basename(arg_str(rt.vm, args, 0), arg_str(rt.vm, args, 1)))),
+        HOST_PATH_WIN32_EXTNAME => .Return(make_str_val(mut rt.vm, win32_extname(arg_str(rt.vm, args, 0)))),
+        HOST_PATH_WIN32_IS_ABS => .Return(vein_js_vm.JsValue.from_bool(win32_is_absolute(arg_str(rt.vm, args, 0)))),
+
+        // --- Buffer & Base64 ---
+        HOST_BUF_FROM_STR => {
+            let s = arg_str(rt.vm, args, 0)
+            let enc_s = arg_str(rt.vm, args, 1)
+            try {
+                let enc = parse_encoding(enc_s)?
+                let bytes = buffer_from_str(s, enc)?
+                .Return(bytes_to_uint8_array(mut rt.vm, move bytes))
+            } catch {
+                BufferError.OutOfRange | BufferError.InvalidEncoding | BufferError.InvalidInput => make_js_error(mut rt.vm, "TypeError", "Invalid encoding or input", "ERR_INVALID_ARG_VALUE")
+            }
+        }
+        HOST_BUF_TO_STR => {
+            let bytes = js_array_to_bytes(mut rt.vm, arg_at(args, 0))
+            let enc_s = arg_str(rt.vm, args, 1)
+            try {
+                let enc = parse_encoding(enc_s)?
+                let out = buffer_to_str(bytes.view_of(), enc)
+                .Return(make_str_val(mut rt.vm, out))
+            } catch {
+                BufferError.OutOfRange | BufferError.InvalidEncoding | BufferError.InvalidInput => make_js_error(mut rt.vm, "TypeError", "Unknown encoding", "ERR_UNKNOWN_ENCODING")
+            }
+        }
+        HOST_BUF_BYTE_LEN => {
+            let s = arg_str(rt.vm, args, 0)
+            let enc_s = arg_str(rt.vm, args, 1)
+            try {
+                let enc = parse_encoding(enc_s)?
+                let n = buffer_byte_length(s, enc)
+                .Return(vein_js_vm.JsValue.from_number(n.to_f64()))
+            } catch {
+                BufferError.OutOfRange | BufferError.InvalidEncoding | BufferError.InvalidInput => make_js_error(mut rt.vm, "TypeError", "Unknown encoding", "ERR_UNKNOWN_ENCODING")
+            }
+        }
+        HOST_B64_ENCODE => {
+            let s = arg_str(rt.vm, args, 0)
+            let bytes = try { buffer_from_str(s, .Latin1)? } catch { BufferError.OutOfRange | BufferError.InvalidEncoding | BufferError.InvalidInput => Vec.new() }
+            .Return(make_str_val(mut rt.vm, vein_core.base64_encode(bytes.view_of())))
+        }
+        HOST_B64_DECODE => {
+            let s = arg_str(rt.vm, args, 0)
+            try {
+                let bytes = vein_core.base64_decode(s)?
+                .Return(make_str_val(mut rt.vm, buffer_to_str(bytes.view_of(), .Latin1)))
+            } catch {
+                vein_core.DecodeError.InvalidLength | vein_core.DecodeError.InvalidChar | vein_core.DecodeError.InvalidPadding => make_js_error(mut rt.vm, "DOMException", "Invalid base64 string", "InvalidCharacterError")
+            }
+        }
+
+        // --- Timers & Microtasks ---
+        HOST_SET_TIMEOUT => {
+            let cb = arg_at(args, 0)
+            let delay = rt.vm.to_number(arg_at(args, 1))
+            let ms = if delay > 0.0 { delay.to_u64() } else { 0 }
+            let h = rt.register_callback(cb)
+            let id = rt.event_loop.set_timeout(h, ms)
+            .Return(vein_js_vm.JsValue.from_number(id.raw.to_f64()))
+        }
+        HOST_SET_INTERVAL => {
+            let cb = arg_at(args, 0)
+            let delay = rt.vm.to_number(arg_at(args, 1))
+            let ms = if delay >= 1.0 { delay.to_u64() } else { 1 }
+            let h = rt.register_callback(cb)
+            let id = rt.event_loop.set_interval(h, ms)
+            .Return(vein_js_vm.JsValue.from_number(id.raw.to_f64()))
+        }
+        HOST_CLEAR_TIMER => {
+            let id_n = rt.vm.to_number(arg_at(args, 0))
+            if id_n > 0.0 {
+                rt.event_loop.clear_timer(TimerId { raw: id_n.to_u64() })
+            }
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_REF_TIMER => {
+            let id_n = rt.vm.to_number(arg_at(args, 0))
+            if id_n > 0.0 {
+                rt.event_loop.ref_timer(TimerId { raw: id_n.to_u64() })
+            }
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_UNREF_TIMER => {
+            let id_n = rt.vm.to_number(arg_at(args, 0))
+            if id_n > 0.0 {
+                rt.event_loop.unref_timer(TimerId { raw: id_n.to_u64() })
+            }
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_SET_IMMEDIATE => {
+            let cb = arg_at(args, 0)
+            let h = rt.register_callback(cb)
+            let id = rt.event_loop.set_immediate(h)
+            .Return(vein_js_vm.JsValue.from_number(id.raw.to_f64()))
+        }
+        HOST_CLEAR_IMMEDIATE => {
+            let id_n = rt.vm.to_number(arg_at(args, 0))
+            if id_n > 0.0 {
+                rt.event_loop.clear_immediate(TimerId { raw: id_n.to_u64() })
+            }
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_QUEUE_MICROTASK => {
+            let cb = arg_at(args, 0)
+            rt.vm.enqueue_microtask(cb, vein_js_vm.JS_UNDEFINED, Vec.new())
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_SCHEDULE_IO_CB => {
+            let cb = arg_at(args, 0)
+            let h = rt.register_callback(cb)
+            rt.event_loop.enqueue_io_cb(h)
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+
+        // --- Crypto ---
+        HOST_CRYPTO_HASH => {
+            let alg = vein_core.ascii_lower(arg_str(rt.vm, args, 0))
+            let data = js_array_to_bytes(mut rt.vm, arg_at(args, 1))
+            if alg == "sha256" || alg == "sha-256" {
+                return .Return(make_str_val(mut rt.vm, sha256_hex(data.view_of())))
+            }
+            if alg == "sha512" || alg == "sha-512" {
+                return .Return(make_str_val(mut rt.vm, sha512_hex(data.view_of())))
+            }
+            if alg == "sha1" || alg == "sha-1" {
+                return .Return(make_str_val(mut rt.vm, sha1_hex(data.view_of())))
+            }
+            if alg == "md5" {
+                return .Return(make_str_val(mut rt.vm, md5_hex(data.view_of())))
+            }
+            make_js_error(mut rt.vm, "TypeError", "Unsupported hash algorithm: $alg", "ERR_CRYPTO_HASH_UNKNOWN")
+        }
+        HOST_CRYPTO_HMAC => {
+            let alg = vein_core.ascii_lower(arg_str(rt.vm, args, 0))
+            let key = js_array_to_bytes(mut rt.vm, arg_at(args, 1))
+            let msg = js_array_to_bytes(mut rt.vm, arg_at(args, 2))
+            if alg == "sha256" || alg == "sha-256" {
+                return .Return(make_str_val(mut rt.vm, hmac_sha256_hex(key.view_of(), msg.view_of())))
+            }
+            if alg == "sha512" || alg == "sha-512" {
+                return .Return(make_str_val(mut rt.vm, hmac_sha512_hex(key.view_of(), msg.view_of())))
+            }
+            if alg == "sha1" || alg == "sha-1" {
+                return .Return(make_str_val(mut rt.vm, hmac_sha1_hex(key.view_of(), msg.view_of())))
+            }
+            make_js_error(mut rt.vm, "TypeError", "Unsupported HMAC algorithm: $alg", "ERR_CRYPTO_HASH_UNKNOWN")
+        }
+        HOST_CRYPTO_RANDOM_BYTES => {
+            let n = rt.vm.to_u32(arg_at(args, 0)).to_u64()
+            try {
+                let bytes = std.sys.Random.bytes(n)?
+                .Return(bytes_to_uint8_array(mut rt.vm, move bytes))
+            } catch {
+                std.os.Errno { .. } => make_js_error(mut rt.vm, "Error", "Random bytes failed", "ERR_CRYPTO")
+            }
+        }
+        HOST_CRYPTO_RANDOM_UUID => {
+            try {
+                let u = random_uuid()?
+                .Return(make_str_val(mut rt.vm, u))
+            } catch {
+                std.os.Errno { .. } => make_js_error(mut rt.vm, "Error", "UUID generation failed", "ERR_CRYPTO")
+            }
+        }
+        HOST_CRYPTO_TIMING_SAFE_EQ => {
+            let a = js_array_to_bytes(mut rt.vm, arg_at(args, 0))
+            let b = js_array_to_bytes(mut rt.vm, arg_at(args, 1))
+            if a.len() != b.len() {
+                return make_js_error(mut rt.vm, "RangeError", "Input buffers must have the same byte length", "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH")
+            }
+            .Return(vein_js_vm.JsValue.from_bool(timing_safe_equal(a.view_of(), b.view_of())))
+        }
+
+        // --- Zlib ---
+        HOST_ZLIB_GZIP => {
+            let data = js_array_to_bytes(mut rt.vm, arg_at(args, 0))
+            let out = zlib_gzip(data.view_of())
+            .Return(bytes_to_uint8_array(mut rt.vm, move out))
+        }
+        HOST_ZLIB_GUNZIP => {
+            let data = js_array_to_bytes(mut rt.vm, arg_at(args, 0))
+            try {
+                let out = zlib_gunzip(data.view_of())?
+                .Return(bytes_to_uint8_array(mut rt.vm, move out))
+            } catch {
+                ZlibError.DecompressFailed => make_js_error(mut rt.vm, "Error", "gunzip failed", "Z_DATA_ERROR")
+            }
+        }
+        HOST_ZLIB_DEFLATE => {
+            let data = js_array_to_bytes(mut rt.vm, arg_at(args, 0))
+            let out = zlib_deflate(data.view_of())
+            .Return(bytes_to_uint8_array(mut rt.vm, move out))
+        }
+        HOST_ZLIB_INFLATE => {
+            let data = js_array_to_bytes(mut rt.vm, arg_at(args, 0))
+            try {
+                let out = zlib_inflate(data.view_of())?
+                .Return(bytes_to_uint8_array(mut rt.vm, move out))
+            } catch {
+                ZlibError.DecompressFailed => make_js_error(mut rt.vm, "Error", "inflate failed", "Z_DATA_ERROR")
+            }
+        }
+        HOST_ZLIB_DEFLATE_RAW => {
+            let data = js_array_to_bytes(mut rt.vm, arg_at(args, 0))
+            let out = zlib_deflate_raw(data.view_of())
+            .Return(bytes_to_uint8_array(mut rt.vm, move out))
+        }
+        HOST_ZLIB_INFLATE_RAW => {
+            let data = js_array_to_bytes(mut rt.vm, arg_at(args, 0))
+            try {
+                let out = zlib_inflate_raw(data.view_of())?
+                .Return(bytes_to_uint8_array(mut rt.vm, move out))
+            } catch {
+                ZlibError.DecompressFailed => make_js_error(mut rt.vm, "Error", "inflateRaw failed", "Z_DATA_ERROR")
+            }
+        }
+
+        // --- OS ---
+        HOST_OS_HOMEDIR => .Return(make_str_val(mut rt.vm, os_homedir())),
+        HOST_OS_TMPDIR => .Return(make_str_val(mut rt.vm, os_tmpdir())),
+        HOST_OS_HOSTNAME => .Return(make_str_val(mut rt.vm, os_hostname())),
+
+        // --- Child Process ---
+        HOST_CHILD_SPAWN_SYNC => {
+            let prog = arg_str(rt.vm, args, 0)
+            let c_args = js_array_to_strings(mut rt.vm, arg_at(args, 1))
+            let cwd_arg = arg_str(rt.vm, args, 2)
+            let eff_cwd = if cwd_arg == "" { rt.cwd.clone() } else { cwd_arg }
+            let env_val = arg_at(args, 3)
+            let env_opt: Option<Vec<str>> = if env_val.is_obj() {
+                .Some(js_array_to_strings(mut rt.vm, env_val))
+            } else {
+                .None
+            }
+            try {
+                let r = child_spawn_sync(prog, c_args, eff_cwd, move env_opt)?
+                let obj = rt.vm.alloc_object()
+                let st_a = rt.vm.atoms.intern("status")
+                let out_a = rt.vm.atoms.intern("stdout")
+                let err_a = rt.vm.atoms.intern("stderr")
+                rt.vm.define_prop(obj, st_a, vein_js_vm.JsValue.from_i32(r.status), vein_js_vm.ATTR_DEFAULT)
+                rt.vm.define_prop(obj, out_a, make_str_val(mut rt.vm, r.stdout), vein_js_vm.ATTR_DEFAULT)
+                rt.vm.define_prop(obj, err_a, make_str_val(mut rt.vm, r.stderr), vein_js_vm.ATTR_DEFAULT)
+                .Return(vein_js_vm.JsValue.from_obj(obj))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+
+        // --- Non-blocking TCP Sockets (`node:net` & `node:http`) ---
+        HOST_NET_LISTEN => {
+            let host = arg_str(rt.vm, args, 0)
+            let port = rt.vm.to_u32(arg_at(args, 1)).to_u16()
+            try {
+                let h = net.listen(host, port)?
+                rt.event_loop.add_io_ref()
+                .Return(vein_js_vm.JsValue.from_i32(h.to_i32()))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_NET_LOCAL_PORT => {
+            let h = rt.vm.to_u32(arg_at(args, 0))
+            try {
+                let p = net.local_port(h)?
+                .Return(vein_js_vm.JsValue.from_i32(p.to_i32()))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_NET_ACCEPT_NB => {
+            let h = rt.vm.to_u32(arg_at(args, 0))
+            match net.accept_nonblocking(h) {
+                .Some(cid) => .Return(vein_js_vm.JsValue.from_i32(cid.to_i32()))
+                .None => .Return(vein_js_vm.JsValue.from_i32(-1))
+            }
+        }
+        HOST_NET_CONNECT => {
+            let host = arg_str(rt.vm, args, 0)
+            let port = rt.vm.to_u32(arg_at(args, 1)).to_u16()
+            try {
+                let h = net.connect(host, port)?
+                .Return(vein_js_vm.JsValue.from_i32(h.to_i32()))
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_NET_SEND => {
+            let h = rt.vm.to_u32(arg_at(args, 0))
+            let data = js_array_to_bytes(mut rt.vm, arg_at(args, 1))
+            try {
+                net.send(h, data.view_of())?
+                .Return(vein_js_vm.JS_TRUE)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_NET_RECV => {
+            let h = rt.vm.to_u32(arg_at(args, 0))
+            let max_b = rt.vm.to_u32(arg_at(args, 1)).to_u64()
+            let obj = rt.vm.alloc_object()
+            let st_a = rt.vm.atoms.intern("status")
+            let by_a = rt.vm.atoms.intern("bytes")
+            match net.recv_nonblocking(h, max_b) {
+                .Data(bytes) => {
+                    rt.vm.define_prop(obj, st_a, make_str_val(mut rt.vm, "data"), vein_js_vm.ATTR_DEFAULT)
+                    rt.vm.define_prop(obj, by_a, bytes_to_uint8_array(mut rt.vm, move bytes), vein_js_vm.ATTR_DEFAULT)
+                    .Return(vein_js_vm.JsValue.from_obj(obj))
+                }
+                .Eof => {
+                    rt.vm.define_prop(obj, st_a, make_str_val(mut rt.vm, "eof"), vein_js_vm.ATTR_DEFAULT)
+                    .Return(vein_js_vm.JsValue.from_obj(obj))
+                }
+                .WouldBlock => {
+                    rt.vm.define_prop(obj, st_a, make_str_val(mut rt.vm, "again"), vein_js_vm.ATTR_DEFAULT)
+                    .Return(vein_js_vm.JsValue.from_obj(obj))
+                }
+                .Err(e) => make_io_error(mut rt.vm, e)
+            }
+        }
+        HOST_NET_SHUTDOWN_WRITE => {
+            let h = rt.vm.to_u32(arg_at(args, 0))
+            try {
+                net.shutdown_write(h)?
+                .Return(vein_js_vm.JS_UNDEFINED)
+            } catch {
+                std.sys.IoError { kind, path } => make_io_error(mut rt.vm, std.sys.IoError { kind, path })
+            }
+        }
+        HOST_NET_CLOSE => {
+            let h = rt.vm.to_u32(arg_at(args, 0))
+            let is_server = rt.vm.to_bool(arg_at(args, 1))
+            net.close(h)
+            if is_server {
+                rt.event_loop.release_io_ref()
+            }
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+
+        // --- HTTP Fetch Sync ---
+        HOST_HTTP_FETCH_SYNC => {
+            let host = arg_str(rt.vm, args, 0)
+            let port = rt.vm.to_u32(arg_at(args, 1)).to_u16()
+            let method = arg_str(rt.vm, args, 2)
+            let target = arg_str(rt.vm, args, 3)
+            let hdrs_val = arg_at(args, 4)
+            let body_s = arg_str(rt.vm, args, 5)
+            let hdrs: Vec<HttpHeader> = Vec.new()
+            if hdrs_val.is_obj() {
+                let len_a = rt.vm.atoms.intern("length")
+                let hn = rt.vm.to_u32(rt.vm.get_prop(hdrs_val.as_obj(), len_a)).to_u64()
+                for i in 0..hn {
+                    let pair = rt.vm.get_elem(hdrs_val, vein_js_vm.JsValue.from_i32(i.to_i32()))
+                    let k = rt.vm.to_utf8(rt.vm.get_elem(pair, vein_js_vm.JsValue.from_i32(0)))
+                    let v = rt.vm.to_utf8(rt.vm.get_elem(pair, vein_js_vm.JsValue.from_i32(1)))
+                    hdrs.push(HttpHeader { name: move k, value: move v })
+                }
+            }
+            let body_bytes = try { buffer_from_str(body_s, .Utf8)? } catch { BufferError.OutOfRange | BufferError.InvalidEncoding | BufferError.InvalidInput => Vec.new() }
+            let resp_opt: Option<HttpResponse> = try http_fetch_tcp(host, port, method, target, hdrs, move body_bytes)
+            let .Some(resp) = resp_opt else {
+                return make_js_error(mut rt.vm, "TypeError", "fetch failed", "ERR_FETCH")
+            }
+            let obj = rt.vm.alloc_object()
+            let s_a = rt.vm.atoms.intern("status")
+            let r_a = rt.vm.atoms.intern("reason")
+            let b_a = rt.vm.atoms.intern("body")
+            let h_a = rt.vm.atoms.intern("headers")
+            rt.vm.define_prop(obj, s_a, vein_js_vm.JsValue.from_i32(resp.status.to_i32()), vein_js_vm.ATTR_DEFAULT)
+            rt.vm.define_prop(obj, r_a, make_str_val(mut rt.vm, resp.reason), vein_js_vm.ATTR_DEFAULT)
+            rt.vm.define_prop(obj, b_a, make_str_val(mut rt.vm, buffer_to_str(resp.body.view_of(), .Utf8)), vein_js_vm.ATTR_DEFAULT)
+            let h_elems: Vec<vein_js_vm.JsValue> = Vec.with_capacity(resp.headers.len())
+            for i in 0..resp.headers.len() {
+                let pair_elems: Vec<vein_js_vm.JsValue> = Vec.with_capacity(2)
+                pair_elems.push(make_str_val(mut rt.vm, resp.headers[i].name))
+                pair_elems.push(make_str_val(mut rt.vm, resp.headers[i].value))
+                h_elems.push(vein_js_vm.JsValue.from_obj(rt.vm.alloc_array(move pair_elems)))
+            }
+            rt.vm.define_prop(obj, h_a, vein_js_vm.JsValue.from_obj(rt.vm.alloc_array(move h_elems)), vein_js_vm.ATTR_DEFAULT)
+            .Return(vein_js_vm.JsValue.from_obj(obj))
+        }
+
+        // --- Modules & URL ---
+        HOST_MOD_RESOLVE => {
+            let spec = arg_str(rt.vm, args, 0)
+            let from_dir = arg_str(rt.vm, args, 1)
+            let is_esm = rt.vm.to_bool(arg_at(args, 2))
+            try {
+                let res = resolve_module(spec, from_dir, is_esm)?
+                let kind_s = match res.kind {
+                    .Builtin => "builtin"
+                    .CommonJs => "cjs"
+                    .Esm => "esm"
+                    .Json => "json"
+                }
+                let obj = rt.vm.alloc_object()
+                let k_a = rt.vm.atoms.intern("kind")
+                let r_a = rt.vm.atoms.intern("resolved")
+                rt.vm.define_prop(obj, k_a, make_str_val(mut rt.vm, kind_s), vein_js_vm.ATTR_DEFAULT)
+                rt.vm.define_prop(obj, r_a, make_str_val(mut rt.vm, res.resolved), vein_js_vm.ATTR_DEFAULT)
+                .Return(vein_js_vm.JsValue.from_obj(obj))
+            } catch {
+                ResolveError.NotFound(_) | ResolveError.InvalidSpecifier(_) => make_js_error(mut rt.vm, "Error", "Cannot find module '$spec'", "MODULE_NOT_FOUND")
+            }
+        }
+        HOST_URL_FILE_TO_PATH => {
+            let u = arg_str(rt.vm, args, 0)
+            try {
+                let p = file_url_to_path(u)?
+                .Return(make_str_val(mut rt.vm, p))
+            } catch {
+                ResolveError.NotFound(_) | ResolveError.InvalidSpecifier(_) => make_js_error(mut rt.vm, "TypeError", "Invalid file URL: $u", "ERR_INVALID_URL")
+            }
+        }
+        HOST_URL_PATH_TO_FILE => {
+            let p = arg_str(rt.vm, args, 0)
+            .Return(make_str_val(mut rt.vm, path_to_file_url(p, rt.cwd)))
+        }
+        HOST_EVAL_MODULE_SRC => {
+            let src = arg_str(rt.vm, args, 0)
+            match vein_js_vm.compile_script(mut rt.vm, src, false) {
+                .Ok(proto) => {
+                    match rt.run_proto_with_net(mut net, proto) {
+                        .Ok(val) => .Return(val)
+                        .UncaughtError(err) => .Throw(err)
+                        .Exited(_) => .Return(vein_js_vm.JS_UNDEFINED)
+                    }
+                }
+                .Err(cerr) => make_js_error(mut rt.vm, "SyntaxError", cerr.message, "ERR_SYNTAX")
+            }
+        }
+        HOST_ESM_IMPORT => {
+            let src = arg_str(rt.vm, args, 0)
+            match lower_esm_module_to_js(src) {
+                .Ok(lowered) => .Return(make_str_val(mut rt.vm, lowered))
+                .Err(msg) => make_js_error(mut rt.vm, "SyntaxError", msg, "ERR_SYNTAX")
+            }
+        }
+
+        // --- Test262 Host ---
+        HOST_T262_GC => {
+            rt.vm.gc_collect()
+            .Return(vein_js_vm.JS_UNDEFINED)
+        }
+        HOST_T262_DETACH_AB => {
+            let v = arg_at(args, 0)
+            if v.is_obj() {
+                match vein_js_vm.detach_array_buffer(mut rt.vm, v.as_obj()) {
+                    .Ok(_) => .Return(vein_js_vm.JS_UNDEFINED)
+                    .Err(err) => .Throw(err)
+                }
+            } else {
+                make_js_error(mut rt.vm, "TypeError", "Expected ArrayBuffer", "ERR_INVALID_ARG_TYPE")
+            }
+        }
+        HOST_T262_EVAL_SCRIPT => {
+            let src = arg_str(rt.vm, args, 0)
+            match vein_js_vm.compile_script(mut rt.vm, src, false) {
+                .Ok(proto) => {
+                    match rt.run_proto_with_net(mut net, proto) {
+                        .Ok(val) => .Return(val)
+                        .UncaughtError(err) => .Throw(err)
+                        .Exited(_) => .Return(vein_js_vm.JS_UNDEFINED)
+                    }
+                }
+                .Err(cerr) => make_js_error(mut rt.vm, "SyntaxError", cerr.message, "ERR_SYNTAX")
+            }
+        }
+        HOST_T262_CREATE_REALM => {
+            // Returns a lightweight realm descriptor bound to the current global
+            let r_obj = rt.vm.alloc_object()
+            let g_a = rt.vm.atoms.intern("global")
+            let e_a = rt.vm.atoms.intern("evalScript")
+            let g_fn = rt.vm.alloc_host_fn(HOST_T262_EVAL_SCRIPT)
+            rt.vm.define_prop(r_obj, g_a, vein_js_vm.JsValue.from_obj(rt.vm.global_obj), vein_js_vm.ATTR_DEFAULT)
+            rt.vm.define_prop(r_obj, e_a, vein_js_vm.JsValue.from_obj(g_fn), vein_js_vm.ATTR_DEFAULT)
+            .Return(vein_js_vm.JsValue.from_obj(r_obj))
+        }
+
+        _ => .Unhandled(host_fn_id)
+    }
+}

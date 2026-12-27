@@ -1,0 +1,747 @@
+/// CSS Grid Layout Level 1 (§11) engine:
+/// `grid-template-columns`/`rows` (`px`, `%`, `fr`, `auto`, `min-content`, `max-content`,
+/// `minmax()`), `grid-template-areas` & `grid-area`, explicit & negative line numbers,
+/// `span N`, `row`/`column`/`dense` auto-placement, track sizing, `row-gap`/`column-gap`,
+/// and `justify-items`/`align-items`/`justify-self`/`align-self`.
+namespace vein_layout
+
+@derive(Copy, Eq, Show)
+priv struct GridItemPlacement {
+    box_id: BoxId
+    col_start: u64 // 0-based inclusive
+    col_end: u64   // 0-based exclusive
+    row_start: u64 // 0-based inclusive
+    row_end: u64   // 0-based exclusive
+    col_definite: bool
+    row_definite: bool
+    col_span: u64
+    row_span: u64
+}
+
+priv fn grid_line_to_idx(line: i32, lines_total: i32) -> u64 {
+    let resolved = if line > 0 {
+        line - 1
+    } else if line < 0 {
+        lines_total + line
+    } else {
+        0
+    }
+    if resolved < 0 { 0u64 } else { resolved.to_u64() }
+}
+
+/// Resolves a CSS Grid line pair `(start, end)` against `explicit_count` tracks into
+/// `(is_definite, start_0based, span)`.
+priv fn resolve_grid_axis_lines(
+    start_gl: vein_css.GridLine,
+    end_gl: vein_css.GridLine,
+    explicit_count: u64,
+) -> (bool, u64, u64) {
+    let lines_total = explicit_count.to_i32() + 1
+
+    match start_gl {
+        .Line(s) => {
+            let s0 = grid_line_to_idx(s, lines_total)
+            match end_gl {
+                .Line(e) => {
+                    let e0 = grid_line_to_idx(e, lines_total)
+                    if e0 > s0 {
+                        (true, s0, e0 - s0)
+                    } else if s0 > e0 {
+                        (true, e0, s0 - e0)
+                    } else {
+                        (true, s0, 1)
+                    }
+                }
+                .Span(sp) => {
+                    let sp_u = if sp < 1 { 1u64 } else { sp.to_u64() }
+                    (true, s0, sp_u)
+                }
+                .Auto => (true, s0, 1)
+            }
+        }
+        .Span(sp) => {
+            let sp_u = if sp < 1 { 1u64 } else { sp.to_u64() }
+            match end_gl {
+                .Line(e) => {
+                    let e0 = grid_line_to_idx(e, lines_total)
+                    let s0 = if e0 >= sp_u { e0 - sp_u } else { 0 }
+                    (true, s0, sp_u)
+                }
+                _ => (false, 0, sp_u)
+            }
+        }
+        .Auto => {
+            match end_gl {
+                .Line(e) => {
+                    let e0 = grid_line_to_idx(e, lines_total)
+                    let s0 = if e0 > 0 { e0 - 1 } else { 0 }
+                    (true, s0, 1)
+                }
+                .Span(sp) => {
+                    let sp_u = if sp < 1 { 1u64 } else { sp.to_u64() }
+                    (false, 0, sp_u)
+                }
+                .Auto => (false, 0, 1)
+            }
+        }
+    }
+}
+
+priv struct OccupancyGrid {
+    cols: u64
+    rows: u64
+    cells: Vec<bool>
+}
+
+priv fn occ_new(cols: u64, rows: u64) -> OccupancyGrid {
+    let c = if cols < 1 { 1u64 } else { cols }
+    let r = if rows < 1 { 1u64 } else { rows }
+    let cells: Vec<bool> = Vec.with_capacity(c * r)
+    for _ in 0..(c * r) {
+        cells.push(false)
+    }
+    OccupancyGrid { cols: c, rows: r, cells: move cells }
+}
+
+priv fn occ_grow(mut g: OccupancyGrid, want_cols: u64, want_rows: u64) {
+    let nc = if want_cols > g.cols { want_cols } else { g.cols }
+    let nr = if want_rows > g.rows { want_rows } else { g.rows }
+    if nc == g.cols && nr == g.rows {
+        return
+    }
+    let next: Vec<bool> = Vec.with_capacity(nc * nr)
+    for r in 0..nr {
+        for c in 0..nc {
+            let val = if r < g.rows && c < g.cols { g.cells[r * g.cols + c] } else { false }
+            next.push(val)
+        }
+    }
+    g.cols = nc
+    g.rows = nr
+    g.cells = move next
+}
+
+priv fn occ_is_free(g: OccupancyGrid, col: u64, row: u64, cspan: u64, rspan: u64) -> bool {
+    for r in row..(row + rspan) {
+        for c in col..(col + cspan) {
+            if r < g.rows && c < g.cols && g.cells[r * g.cols + c] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn occ_mark(mut g: OccupancyGrid, col: u64, row: u64, cspan: u64, rspan: u64) {
+    occ_grow(mut g, col + cspan, row + rspan)
+    for r in row..(row + rspan) {
+        for c in col..(col + cspan) {
+            g.cells[r * g.cols + c] = true
+        }
+    }
+}
+
+/// Resolves a list of `GridTrackSize` definitions (expanding implicit tracks via `auto_defs`
+/// or `Auto` up to `count`) into final track pixel sizes given `avail_px`, `gap`, and `auto_mins`.
+priv fn solve_grid_tracks(
+    defs: [vein_css.GridTrackSize],
+    auto_defs: [vein_css.GridTrackSize],
+    count: u64,
+    avail_px: Option<f32>,
+    gap: f32,
+    auto_mins: [f32],
+) -> Vec<f32> {
+    let sizes: Vec<f32> = Vec.with_capacity(count)
+    let frs: Vec<f32> = Vec.with_capacity(count)
+    let max_caps: Vec<Option<f32>> = Vec.with_capacity(count)
+    let is_auto_track: Vec<bool> = Vec.with_capacity(count)
+
+    let ref_px = avail_px ?? 0.0
+    let total_gaps = if count > 1 { gap * (count - 1).to_f32() } else { 0.0 }
+    let inner_avail = if avail_px is .Some(a) { f32_max(0.0, a - total_gaps) } else { 0.0 }
+
+    for i in 0..count {
+        let def: vein_css.GridTrackSize = if i < defs.len() {
+            defs[i]
+        } else if auto_defs.len() > 0 {
+            auto_defs[(i - defs.len()) % auto_defs.len()]
+        } else {
+            .Auto
+        }
+        let auto_floor = if i < auto_mins.len() { auto_mins[i] } else { 0.0 }
+        match def {
+            .Px(px) => {
+                sizes.push(f32_max(0.0, px))
+                frs.push(0.0)
+                max_caps.push(.Some(f32_max(0.0, px)))
+                is_auto_track.push(false)
+            }
+            .Percent(pct) => {
+                let px = if avail_px is .Some(_) { f32_max(0.0, (pct / 100.0) * ref_px) } else { auto_floor }
+                sizes.push(px)
+                frs.push(0.0)
+                max_caps.push(.Some(px))
+                is_auto_track.push(false)
+            }
+            .Fr(f) => {
+                sizes.push(auto_floor)
+                frs.push(f32_max(0.0, f))
+                max_caps.push(.None)
+                is_auto_track.push(false)
+            }
+            .Auto | .MinContent | .MaxContent => {
+                sizes.push(auto_floor)
+                frs.push(0.0)
+                max_caps.push(.None)
+                is_auto_track.push(true)
+            }
+            .MinMax { min_px, max_val, max_is_fr, max_is_percent, max_is_auto } => {
+                let floor = f32_max(min_px, auto_floor)
+                if max_is_fr {
+                    sizes.push(floor)
+                    frs.push(f32_max(0.0, max_val))
+                    max_caps.push(.None)
+                    is_auto_track.push(false)
+                } else if max_is_percent {
+                    let cap = if avail_px is .Some(_) { f32_max(floor, (max_val / 100.0) * ref_px) } else { floor }
+                    sizes.push(cap)
+                    frs.push(0.0)
+                    max_caps.push(.Some(cap))
+                    is_auto_track.push(false)
+                } else if max_is_auto {
+                    sizes.push(floor)
+                    frs.push(0.0)
+                    max_caps.push(.None)
+                    is_auto_track.push(true)
+                } else {
+                    let cap = f32_max(floor, max_val)
+                    sizes.push(f32_clamp(floor, min_px, cap))
+                    frs.push(0.0)
+                    max_caps.push(.Some(cap))
+                    is_auto_track.push(false)
+                }
+            }
+        }
+    }
+
+    // Distribute free space to `fr` tracks (iterative floor-clamping per CSS Grid §11.7.1).
+    let total_fr: f32 = 0.0
+    for i in 0..count {
+        total_fr += frs[i]
+    }
+    if total_fr > 0.0 && avail_px is .Some(_) {
+        let locked: Vec<bool> = Vec.with_capacity(count)
+        for i in 0..count {
+            locked.push(frs[i] <= 0.0)
+        }
+        for _ in 0..(count + 1) {
+            let used: f32 = 0.0
+            let active_fr: f32 = 0.0
+            for i in 0..count {
+                if locked[i] {
+                    used += sizes[i]
+                } else {
+                    active_fr += frs[i]
+                }
+            }
+            if active_fr <= 0.0 {
+                break
+            }
+            let free = f32_max(0.0, inner_avail - used)
+            let denom = if active_fr < 1.0 { 1.0 } else { active_fr }
+            let unit = free / denom
+            let clamped_any = false
+            for i in 0..count {
+                if !locked[i] {
+                    let share = unit * frs[i]
+                    if share < sizes[i] {
+                        locked[i] = true
+                        clamped_any = true
+                    }
+                }
+            }
+            if !clamped_any {
+                for i in 0..count {
+                    if !locked[i] {
+                        sizes[i] = unit * frs[i]
+                    }
+                }
+                break
+            }
+        }
+    } else if avail_px is .Some(_) {
+        // Stretch flexible `auto` tracks if no `fr` tracks exist and free space remains.
+        let auto_count: u64 = 0
+        let used: f32 = 0.0
+        for i in 0..count {
+            used += sizes[i]
+            if is_auto_track[i] { auto_count += 1 }
+        }
+        if auto_count > 0 && inner_avail > used {
+            let add = (inner_avail - used) / auto_count.to_f32()
+            for i in 0..count {
+                if is_auto_track[i] {
+                    sizes[i] += add
+                }
+            }
+        }
+    }
+
+    sizes
+}
+
+/// Runs CSS Grid Layout Level 1 on `box_id` and returns its `BlockOutcome`.
+priv fn layout_grid_container(
+    mut tree: LayoutTree,
+    box_id: BoxId,
+    ctx: LayoutCtx,
+    mut parent_abs: Vec<PendingAbsPos>,
+) -> BlockOutcome {
+    let idx = box_id.raw.to_u64()
+    let css = tree.boxes[idx].style.css.clone()
+    let areas = tree.boxes[idx].style.grid_template_areas.clone()
+    let pad = resolve_padding_edges(css.padding, ctx.cb_w)
+    let border = resolve_border_edges(css)
+    let margin = resolve_margin_edges(css.margin, ctx.cb_w)
+
+    // 1. Resolve container width & height.
+    let ml_auto = css.margin.left.is_auto()
+    let mr_auto = css.margin.right.is_auto()
+    let content_w: f32 = 0.0
+    if ctx.forced_content_w is .Some(fw) {
+        content_w = f32_max(0.0, fw)
+    } else if resolve_len_checked(css.width, ctx.cb_w, true) is .Some(sw) {
+        content_w = clamp_content_width(specified_to_content_w(sw, css.box_sizing, pad, border), css, ctx.cb_w, pad, border)
+        let rem = ctx.cb_w - (content_w + pad.horizontal() + border.horizontal() + margin.horizontal())
+        if !ctx.shrink_to_fit {
+            if ml_auto && mr_auto {
+                let half = f32_max(0.0, rem) * 0.5
+                margin.left = half
+                margin.right = half
+            } else if ml_auto {
+                margin.left = f32_max(0.0, rem)
+            } else if mr_auto {
+                margin.right = f32_max(0.0, rem)
+            }
+        }
+    } else {
+        content_w = clamp_content_width(
+            f32_max(0.0, ctx.cb_w - margin.horizontal() - pad.horizontal() - border.horizontal()),
+            css,
+            ctx.cb_w,
+            pad,
+            border,
+        )
+    }
+
+    let definite_h: Option<f32> = if ctx.forced_content_h is .Some(fh) {
+        .Some(f32_max(0.0, fh))
+    } else if resolve_len_checked(css.height, ctx.cb_h, ctx.cb_h_definite) is .Some(sh) {
+        .Some(clamp_content_height(specified_to_content_h(sh, css.box_sizing, pad, border), css, ctx.cb_h, ctx.cb_h_definite, pad, border))
+    } else {
+        .None
+    }
+
+    let border_x = ctx.origin_x + margin.left
+    let border_y = ctx.origin_y
+    let content_x = border_x + border.left + pad.left
+    let content_y = border_y + border.top + pad.top
+
+    tree.boxes[idx].padding = pad
+    tree.boxes[idx].border = border
+    tree.boxes[idx].margin = margin
+    tree.boxes[idx].content_rect = vein_core.Rect.new(content_x, content_y, content_w, definite_h ?? 0.0)
+
+    let is_pos_cb = !(css.position is .Static)
+    let my_pos_cb = if is_pos_cb {
+        vein_core.Rect.new(border_x + border.left, border_y + border.top, content_w + pad.horizontal(), (definite_h ?? 0.0) + pad.vertical())
+    } else {
+        ctx.pos_cb
+    }
+
+    let col_gap = f32_max(0.0, css.column_gap.resolve_or(content_w, 0.0))
+    let row_gap = f32_max(0.0, css.row_gap.resolve_or(definite_h ?? ctx.cb_h, 0.0))
+
+    let explicit_cols = css.grid_template_columns.len()
+    let explicit_rows = css.grid_template_rows.len()
+    for ai in 0..areas.len() {
+        let ac = (areas[ai].col_end - 1).to_u64()
+        let ar = (areas[ai].row_end - 1).to_u64()
+        if ac > explicit_cols { explicit_cols = ac }
+        if ar > explicit_rows { explicit_rows = ar }
+    }
+    let init_cols = if explicit_cols > 0 { explicit_cols } else { 1 }
+    let init_rows = if explicit_rows > 0 { explicit_rows } else { 1 }
+
+    // 2. Collect grid items & initial explicit placements (checking `grid-area` first).
+    let placements: Vec<GridItemPlacement> = []
+    let local_abs: Vec<PendingAbsPos> = []
+    let children = tree.boxes[idx].children.clone()
+
+    for ci in 0..children.len() {
+        let cid = children[ci]
+        let c_idx = cid.raw.to_u64()
+        if tree.boxes[c_idx].is_out_of_flow() {
+            let rec = PendingAbsPos {
+                box_id: cid,
+                static_x: content_x,
+                static_y: content_y,
+                is_fixed: tree.boxes[c_idx].style.css.position is .Fixed,
+            }
+            if is_pos_cb && !rec.is_fixed { local_abs.push(rec) } else { parent_abs.push(rec) }
+            continue
+        }
+        if tree.boxes[c_idx].fc is .None {
+            tree.boxes[c_idx].fc = .Bfc
+        }
+
+        let icss = tree.boxes[c_idx].style.css.clone()
+        let col_def = false
+        let col_s: u64 = 0
+        let col_sp: u64 = 1
+        let row_def = false
+        let row_s: u64 = 0
+        let row_sp: u64 = 1
+
+        // Check named `grid-area` against `grid-template-areas`.
+        let matched_area = false
+        if tree.boxes[c_idx].style.grid_area is .Some(area_name) {
+            for ai in 0..areas.len() {
+                if areas[ai].name == area_name {
+                    col_def = true
+                    col_s = (areas[ai].col_start - 1).to_u64()
+                    col_sp = (areas[ai].col_end - areas[ai].col_start).to_u64()
+                    row_def = true
+                    row_s = (areas[ai].row_start - 1).to_u64()
+                    row_sp = (areas[ai].row_end - areas[ai].row_start).to_u64()
+                    matched_area = true
+                    break
+                }
+            }
+        }
+        if !matched_area {
+            let cr = resolve_grid_axis_lines(icss.grid_column_start, icss.grid_column_end, init_cols)
+            col_def = cr.0
+            col_s = cr.1
+            col_sp = cr.2
+            let rr = resolve_grid_axis_lines(icss.grid_row_start, icss.grid_row_end, init_rows)
+            row_def = rr.0
+            row_s = rr.1
+            row_sp = rr.2
+        }
+
+        placements.push(GridItemPlacement {
+            box_id: cid,
+            col_start: col_s,
+            col_end: col_s + col_sp,
+            row_start: row_s,
+            row_end: row_s + row_sp,
+            col_definite: col_def,
+            row_definite: row_def,
+            col_span: col_sp,
+            row_span: row_sp,
+        })
+    }
+
+    // 3. CSS Grid §8.5 Auto-Placement Algorithm (explicit -> fixed-row/col -> auto sparse/dense).
+    let occ = occ_new(init_cols, init_rows)
+    let is_col_flow = css.grid_auto_flow is .Column | .ColumnDense
+    let is_dense = css.grid_auto_flow is .RowDense | .ColumnDense
+
+    // Pass A: Place items with definite row AND definite column.
+    for i in 0..placements.len() {
+        if placements[i].col_definite && placements[i].row_definite {
+            occ_mark(mut occ, placements[i].col_start, placements[i].row_start, placements[i].col_span, placements[i].row_span)
+        }
+    }
+
+    // Pass B: Place items locked to one axis.
+    for i in 0..placements.len() {
+        if placements[i].row_definite && !placements[i].col_definite {
+            let c: u64 = 0
+            while !occ_is_free(occ, c, placements[i].row_start, placements[i].col_span, placements[i].row_span) {
+                c += 1
+            }
+            placements[i].col_start = c
+            placements[i].col_end = c + placements[i].col_span
+            placements[i].col_definite = true
+            occ_mark(mut occ, c, placements[i].row_start, placements[i].col_span, placements[i].row_span)
+        } else if placements[i].col_definite && !placements[i].row_definite {
+            let r: u64 = 0
+            while !occ_is_free(occ, placements[i].col_start, r, placements[i].col_span, placements[i].row_span) {
+                r += 1
+            }
+            placements[i].row_start = r
+            placements[i].row_end = r + placements[i].row_span
+            placements[i].row_definite = true
+            occ_mark(mut occ, placements[i].col_start, r, placements[i].col_span, placements[i].row_span)
+        }
+    }
+
+    // Pass C: Auto-place remaining items (sparse cursor or dense scan from (0, 0)).
+    let cursor_r: u64 = 0
+    let cursor_c: u64 = 0
+    let grid_cols = occ.cols
+    let grid_rows = occ.rows
+
+    for i in 0..placements.len() {
+        if placements[i].col_definite && placements[i].row_definite {
+            continue
+        }
+        let cs = placements[i].col_span
+        let rs = placements[i].row_span
+        if is_dense {
+            cursor_r = 0
+            cursor_c = 0
+        }
+        if !is_col_flow {
+            let placed = false
+            while !placed {
+                let max_c = if cs >= grid_cols { 1 } else { grid_cols - cs + 1 }
+                while cursor_c < max_c {
+                    if occ_is_free(occ, cursor_c, cursor_r, cs, rs) {
+                        placements[i].col_start = cursor_c
+                        placements[i].col_end = cursor_c + cs
+                        placements[i].row_start = cursor_r
+                        placements[i].row_end = cursor_r + rs
+                        placements[i].col_definite = true
+                        placements[i].row_definite = true
+                        occ_mark(mut occ, cursor_c, cursor_r, cs, rs)
+                        cursor_c += cs
+                        placed = true
+                        break
+                    }
+                    cursor_c += 1
+                }
+                if !placed {
+                    cursor_c = 0
+                    cursor_r += 1
+                }
+            }
+        } else {
+            let placed = false
+            while !placed {
+                let max_r = if rs >= grid_rows { 1 } else { grid_rows - rs + 1 }
+                while cursor_r < max_r {
+                    if occ_is_free(occ, cursor_c, cursor_r, cs, rs) {
+                        placements[i].col_start = cursor_c
+                        placements[i].col_end = cursor_c + cs
+                        placements[i].row_start = cursor_r
+                        placements[i].row_end = cursor_r + rs
+                        placements[i].col_definite = true
+                        placements[i].row_definite = true
+                        occ_mark(mut occ, cursor_c, cursor_r, cs, rs)
+                        cursor_r += rs
+                        placed = true
+                        break
+                    }
+                    cursor_r += 1
+                }
+                if !placed {
+                    cursor_r = 0
+                    cursor_c += 1
+                }
+            }
+        }
+    }
+
+    let num_cols = occ.cols
+    let num_rows = occ.rows
+
+    // 4. Solve column track widths (measuring intrinsic widths for auto columns).
+    let col_mins: Vec<f32> = Vec.with_capacity(num_cols)
+    for _ in 0..num_cols { col_mins.push(0.0) }
+    for i in 0..placements.len() {
+        if placements[i].col_span == 1 {
+            let cid = placements[i].box_id
+            let icss = tree.boxes[cid.raw.to_u64()].style.css.clone()
+            let im = resolve_margin_edges(icss.margin, content_w)
+            let intr = measure_intrinsic_width(tree, cid, content_w)
+            let want = intr.1 + im.horizontal()
+            let col = placements[i].col_start
+            if want > col_mins[col] {
+                col_mins[col] = want
+            }
+        }
+    }
+    let col_widths = solve_grid_tracks(css.grid_template_columns.view_of(), css.grid_auto_columns.view_of(), num_cols, .Some(content_w), col_gap, col_mins.view_of())
+
+    // Compute column start offsets.
+    let col_offsets: Vec<f32> = Vec.with_capacity(num_cols)
+    let cx: f32 = 0.0
+    for c in 0..num_cols {
+        col_offsets.push(cx)
+        cx += col_widths[c] + col_gap
+    }
+
+    // 5. Provisionally lay out items at their column span width to determine intrinsic row heights.
+    let row_mins: Vec<f32> = Vec.with_capacity(num_rows)
+    for _ in 0..num_rows { row_mins.push(0.0) }
+    for i in 0..placements.len() {
+        let p = placements[i]
+        let cell_w = span_extent(col_widths.view_of(), p.col_start, p.col_end, col_gap)
+        let cid = p.box_id
+        let c_idx = cid.raw.to_u64()
+        let icss = tree.boxes[c_idx].style.css.clone()
+        let ipad = resolve_padding_edges(icss.padding, cell_w)
+        let iborder = resolve_border_edges(icss)
+        let imargin = resolve_margin_edges(icss.margin, cell_w)
+        let j_align = effective_align(css.justify_items, icss.justify_self)
+        let stretch_w = (j_align is .Stretch) && icss.width.is_auto() && !icss.margin.left.is_auto() && !icss.margin.right.is_auto()
+        let forced_w: Option<f32> = if stretch_w {
+            let sw = f32_max(0.0, cell_w - imargin.horizontal() - ipad.horizontal() - iborder.horizontal())
+            .Some(clamp_content_width(sw, icss, cell_w, ipad, iborder))
+        } else {
+            .None
+        }
+        let probe_ctx = LayoutCtx {
+            cb_w: cell_w,
+            cb_h: definite_h ?? ctx.cb_h,
+            cb_h_definite: definite_h is .Some(_),
+            origin_x: content_x,
+            origin_y: content_y,
+            pos_cb: my_pos_cb,
+            fixed_cb: ctx.fixed_cb,
+            forced_content_w: forced_w,
+            forced_content_h: .None,
+            shrink_to_fit: !stretch_w && icss.width.is_auto(),
+            suppress_parent_margin_collapse: true,
+        }
+        let dummy_f = FloatContext.new()
+        let dummy_a: Vec<PendingAbsPos> = []
+        let _ = layout_box_dispatch(mut tree, cid, probe_ctx, mut dummy_f, mut dummy_a)
+        let item_h = tree.boxes[c_idx].margin_box().h
+        if p.row_span == 1 {
+            if item_h > row_mins[p.row_start] {
+                row_mins[p.row_start] = item_h
+            }
+        }
+    }
+
+    let row_heights = solve_grid_tracks(css.grid_template_rows.view_of(), css.grid_auto_rows.view_of(), num_rows, definite_h, row_gap, row_mins.view_of())
+    let row_offsets: Vec<f32> = Vec.with_capacity(num_rows)
+    let ry: f32 = 0.0
+    for r in 0..num_rows {
+        row_offsets.push(ry)
+        ry += row_heights[r] + row_gap
+    }
+    let total_rows_h = if num_rows > 0 { ry - row_gap } else { 0.0 }
+
+    let final_h = if definite_h is .Some(dh) {
+        dh
+    } else {
+        clamp_content_height(total_rows_h, css, ctx.cb_h, ctx.cb_h_definite, pad, border)
+    }
+    tree.boxes[idx].content_rect.h = final_h
+
+    // 6. Final placement & alignment of every grid item inside its spanned cell area.
+    for i in 0..placements.len() {
+        let p = placements[i]
+        let cell_x = content_x + col_offsets[p.col_start]
+        let cell_y = content_y + row_offsets[p.row_start]
+        let cell_w = span_extent(col_widths.view_of(), p.col_start, p.col_end, col_gap)
+        let cell_h = span_extent(row_heights.view_of(), p.row_start, p.row_end, row_gap)
+
+        let cid = p.box_id
+        let c_idx = cid.raw.to_u64()
+        let icss = tree.boxes[c_idx].style.css.clone()
+        let ipad = resolve_padding_edges(icss.padding, cell_w)
+        let iborder = resolve_border_edges(icss)
+        let imargin = resolve_margin_edges(icss.margin, cell_w)
+        let j_align = effective_align(css.justify_items, icss.justify_self)
+        let a_align = effective_align(css.align_items, icss.align_self)
+
+        let stretch_w = (j_align is .Stretch) && icss.width.is_auto() && !icss.margin.left.is_auto() && !icss.margin.right.is_auto()
+        let stretch_h = (a_align is .Stretch) && icss.height.is_auto() && !icss.margin.top.is_auto() && !icss.margin.bottom.is_auto()
+
+        let forced_w: Option<f32> = if stretch_w {
+            let sw = f32_max(0.0, cell_w - imargin.horizontal() - ipad.horizontal() - iborder.horizontal())
+            .Some(clamp_content_width(sw, icss, cell_w, ipad, iborder))
+        } else {
+            .None
+        }
+        let forced_h: Option<f32> = if stretch_h {
+            let sh = f32_max(0.0, cell_h - imargin.vertical() - ipad.vertical() - iborder.vertical())
+            .Some(clamp_content_height(sh, icss, cell_h, true, ipad, iborder))
+        } else {
+            .None
+        }
+
+        let item_ctx = LayoutCtx {
+            cb_w: cell_w,
+            cb_h: cell_h,
+            cb_h_definite: true,
+            origin_x: cell_x,
+            origin_y: cell_y,
+            pos_cb: my_pos_cb,
+            fixed_cb: ctx.fixed_cb,
+            forced_content_w: forced_w,
+            forced_content_h: forced_h,
+            shrink_to_fit: !stretch_w && icss.width.is_auto(),
+            suppress_parent_margin_collapse: true,
+        }
+        let dummy_f = FloatContext.new()
+        let _ = layout_box_dispatch(mut tree, cid, item_ctx, mut dummy_f, mut parent_abs)
+
+        let bb = tree.boxes[c_idx].border_box()
+        let free_w = cell_w - bb.w - imargin.horizontal()
+        let free_h = cell_h - bb.h - imargin.vertical()
+
+        let target_x = cell_x + imargin.left
+        if icss.margin.left.is_auto() && icss.margin.right.is_auto() {
+            target_x = cell_x + f32_max(0.0, free_w) * 0.5
+        } else if icss.margin.left.is_auto() {
+            target_x = cell_x + f32_max(0.0, free_w)
+        } else if !icss.margin.right.is_auto() {
+            match j_align {
+                .Center => target_x = cell_x + imargin.left + free_w * 0.5
+                .End | .FlexEnd => target_x = cell_x + imargin.left + free_w
+                _ => {}
+            }
+        }
+
+        let target_y = cell_y + imargin.top
+        if icss.margin.top.is_auto() && icss.margin.bottom.is_auto() {
+            target_y = cell_y + f32_max(0.0, free_h) * 0.5
+        } else if icss.margin.top.is_auto() {
+            target_y = cell_y + f32_max(0.0, free_h)
+        } else if !icss.margin.bottom.is_auto() {
+            match a_align {
+                .Center => target_y = cell_y + imargin.top + free_h * 0.5
+                .End | .FlexEnd => target_y = cell_y + imargin.top + free_h
+                _ => {}
+            }
+        }
+
+        shift_subtree(mut tree, cid, target_x - bb.x, target_y - bb.y)
+    }
+
+    if is_pos_cb && local_abs.len() > 0 {
+        let final_pos_cb = tree.boxes[idx].padding_box()
+        resolve_deferred_abs(mut tree, local_abs, final_pos_cb, ctx.fixed_cb)
+    }
+
+    if css.position is .Relative | .Sticky {
+        tree.boxes[idx].rel_dx = resolve_relative_dx(css, ctx.cb_w)
+        tree.boxes[idx].rel_dy = resolve_relative_dy(css, ctx.cb_h, ctx.cb_h_definite)
+    }
+
+    BlockOutcome {
+        top_margin: mc_from(margin.top),
+        bottom_margin: mc_from(margin.bottom),
+        self_collapsed: false,
+    }
+}
+
+priv fn span_extent(tracks: [f32], start: u64, end: u64, gap: f32) -> f32 {
+    let total: f32 = 0.0
+    for i in start..end {
+        if i < tracks.len() {
+            total += tracks[i]
+        }
+    }
+    if end > start + 1 {
+        total += gap * (end - start - 1).to_f32()
+    }
+    total
+}

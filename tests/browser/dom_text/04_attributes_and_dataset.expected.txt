@@ -1,0 +1,9 @@
+PASS: getAttribute case-insensitive
+PASS: hasAttribute true
+PASS: dataset read
+PASS: dataset write
+PASS: setAttribute
+PASS: removeAttribute
+PASS: getAttribute missing
+PASS: attributes length
+DONE

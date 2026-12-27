@@ -1,0 +1,723 @@
+/// WHATWG HTML5 Tree Builder table, select, and template insertion modes:
+/// `InTable`, `InTableText`, `InCaption`, `InColumnGroup`, `InTableBody`,
+/// `InRow`, `InCell`, `InSelect`, `InSelectInTable`, `InTemplate`.
+namespace vein_html
+
+priv fn clear_stack_back_to_table_context(mut tb: TreeBuilder) {
+    while current_node(tb) is .Some(cur) {
+        if is_node_html_tag(tb.dom, cur, "table")
+            || is_node_html_tag(tb.dom, cur, "template")
+            || is_node_html_tag(tb.dom, cur, "html")
+        {
+            break
+        }
+        let _ = pop_open_element(mut tb)
+    }
+}
+
+priv fn clear_stack_back_to_table_body_context(mut tb: TreeBuilder) {
+    while current_node(tb) is .Some(cur) {
+        if is_node_html_tag(tb.dom, cur, "tbody")
+            || is_node_html_tag(tb.dom, cur, "tfoot")
+            || is_node_html_tag(tb.dom, cur, "thead")
+            || is_node_html_tag(tb.dom, cur, "template")
+            || is_node_html_tag(tb.dom, cur, "html")
+        {
+            break
+        }
+        let _ = pop_open_element(mut tb)
+    }
+}
+
+priv fn clear_stack_back_to_table_row_context(mut tb: TreeBuilder) {
+    while current_node(tb) is .Some(cur) {
+        if is_node_html_tag(tb.dom, cur, "tr")
+            || is_node_html_tag(tb.dom, cur, "template")
+            || is_node_html_tag(tb.dom, cur, "html")
+        {
+            break
+        }
+        let _ = pop_open_element(mut tb)
+    }
+}
+
+priv fn close_table_cell(mut tb: TreeBuilder) {
+    generate_implied_end_tags(mut tb, "")
+    pop_until_table_cell(mut tb)
+    clear_active_formatting_to_marker(mut tb)
+    tb.insertion_mode = .InRow
+}
+
+priv fn is_in_table_char_node(dom: vein_dom.DomArena, id: vein_dom.NodeId) -> bool {
+    is_node_html_tag(dom, id, "table")
+        || is_node_html_tag(dom, id, "tbody")
+        || is_node_html_tag(dom, id, "template")
+        || is_node_html_tag(dom, id, "tfoot")
+        || is_node_html_tag(dom, id, "thead")
+        || is_node_html_tag(dom, id, "tr")
+}
+
+/// Processes `tok` using `InBody` rules with `foster_parenting = true`, including any
+/// immediate HTML-mode reprocess (e.g. `<image>` -> `<img>`).
+priv fn process_in_body_foster(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    let prev = tb.foster_parenting
+    tb.foster_parenting = true
+    let res = process_in_body(mut tb, move tok)
+    let out = match move res {
+        .ReprocessHtml { tok: inner } => process_in_body(mut tb, move inner)
+        other => move other
+    }
+    tb.foster_parenting = prev
+    out
+}
+
+// ============================================================================
+// 13.2.6.4.9 InTable
+// ============================================================================
+
+priv fn process_in_table(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .Character { data } => {
+            let use_table_text = match current_node(tb) {
+                .Some(cur) => is_in_table_char_node(tb.dom, cur)
+                .None => false
+            }
+            if use_table_text {
+                tb.pending_table_chars.clear()
+                tb.pending_table_has_non_ws = false
+                tb.original_insertion_mode = tb.insertion_mode
+                tb.insertion_mode = .InTableText
+                .Reprocess { tok: .Character { data: move data } }
+            } else {
+                process_in_body_foster(mut tb, .Character { data: move data })
+            }
+        }
+        .Comment { data } => {
+            insert_comment(mut tb, data, .None)
+            .Done
+        }
+        .Doctype { .. } => .Done
+        .ProcessingInstruction { target, data } => {
+            insert_processing_instruction(mut tb, target, data, .None)
+            .Done
+        }
+        .StartTag { name, attrs, self_closing } => {
+            if name == "caption" {
+                clear_stack_back_to_table_context(mut tb)
+                push_active_formatting_marker(mut tb)
+                let _ = insert_html_element(mut tb, "caption", attrs)
+                tb.insertion_mode = .InCaption
+                .Done
+            } else if name == "colgroup" {
+                clear_stack_back_to_table_context(mut tb)
+                let _ = insert_html_element(mut tb, "colgroup", attrs)
+                tb.insertion_mode = .InColumnGroup
+                .Done
+            } else if name == "col" {
+                clear_stack_back_to_table_context(mut tb)
+                let _ = insert_html_element_no_attrs(mut tb, "colgroup")
+                tb.insertion_mode = .InColumnGroup
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else if name == "tbody" || name == "tfoot" || name == "thead" {
+                clear_stack_back_to_table_context(mut tb)
+                let _ = insert_html_element(mut tb, name, attrs)
+                tb.insertion_mode = .InTableBody
+                .Done
+            } else if name == "td" || name == "th" || name == "tr" {
+                clear_stack_back_to_table_context(mut tb)
+                let _ = insert_html_element_no_attrs(mut tb, "tbody")
+                tb.insertion_mode = .InTableBody
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else if name == "table" {
+                if !tb.has_in_table_scope("table") {
+                    return .Done
+                }
+                pop_until_html(mut tb, "table")
+                reset_insertion_mode(mut tb)
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else if name == "style" || name == "script" || name == "template" {
+                process_in_head(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            } else if name == "input" {
+                let is_hidden = match token_attr_value(attrs, "type") {
+                    .Some(v) => vein_core.ascii_eq_ignore_case(v, "hidden")
+                    .None => false
+                }
+                if !is_hidden {
+                    process_in_body_foster(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+                } else {
+                    let _ = insert_html_void_element(mut tb, "input", attrs)
+                    if self_closing { tb.ack_self_closing = true }
+                    .Done
+                }
+            } else if name == "form" {
+                let in_tmpl = in_template_context(tb)
+                if !in_tmpl && tb.form_element is .Some(_) {
+                    return .Done
+                }
+                let el = insert_html_void_element(mut tb, "form", attrs)
+                if !in_tmpl {
+                    tb.form_element = .Some(el)
+                }
+                .Done
+            } else {
+                process_in_body_foster(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            }
+        }
+        .EndTag { name } => {
+            if name == "table" {
+                if !tb.has_in_table_scope("table") { return .Done }
+                pop_until_html(mut tb, "table")
+                reset_insertion_mode(mut tb)
+                .Done
+            } else if name == "body" || name == "caption" || name == "col" || name == "colgroup"
+                || name == "html" || name == "tbody" || name == "td" || name == "tfoot"
+                || name == "th" || name == "thead" || name == "tr"
+            {
+                .Done
+            } else if name == "template" {
+                process_in_head(mut tb, .EndTag { name: move name })
+            } else {
+                process_in_body_foster(mut tb, .EndTag { name: move name })
+            }
+        }
+        .Eof => {
+            process_in_body(mut tb, .Eof)
+        }
+    }
+}
+
+// ============================================================================
+// 13.2.6.4.10 InTableText
+// ============================================================================
+
+priv fn process_in_table_text(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .Character { data } => {
+            let (cleaned, has_non_ws) = strip_nuls_and_check_non_ws(data)
+            if cleaned != "" {
+                tb.pending_table_chars.push_str(cleaned)
+                if has_non_ws {
+                    tb.pending_table_has_non_ws = true
+                }
+            }
+            .Done
+        }
+        other => {
+            if !tb.pending_table_chars.is_empty() {
+                let s = bytes_to_owned_str(tb.pending_table_chars)
+                let has_non_ws = tb.pending_table_has_non_ws
+                tb.pending_table_chars.clear()
+                tb.pending_table_has_non_ws = false
+                if has_non_ws {
+                    let _ = process_in_body_foster(mut tb, .Character { data: move s })
+                } else {
+                    insert_character_str(mut tb, s)
+                }
+            }
+            tb.insertion_mode = tb.original_insertion_mode
+            .Reprocess { tok: move other }
+        }
+    }
+}
+
+// ============================================================================
+// 13.2.6.4.11 InCaption
+// ============================================================================
+
+priv fn process_in_caption(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .EndTag { name } => {
+            if name == "caption" {
+                if !tb.has_in_table_scope("caption") { return .Done }
+                generate_implied_end_tags(mut tb, "")
+                pop_until_html(mut tb, "caption")
+                clear_active_formatting_to_marker(mut tb)
+                tb.insertion_mode = .InTable
+                .Done
+            } else if name == "table" {
+                if !tb.has_in_table_scope("caption") { return .Done }
+                generate_implied_end_tags(mut tb, "")
+                pop_until_html(mut tb, "caption")
+                clear_active_formatting_to_marker(mut tb)
+                tb.insertion_mode = .InTable
+                .Reprocess { tok: .EndTag { name: "table" } }
+            } else if name == "body" || name == "col" || name == "colgroup" || name == "html"
+                || name == "tbody" || name == "td" || name == "tfoot" || name == "th"
+                || name == "thead" || name == "tr"
+            {
+                .Done
+            } else {
+                process_in_body(mut tb, .EndTag { name: move name })
+            }
+        }
+        .StartTag { name, attrs, self_closing } => {
+            if name == "caption" || name == "col" || name == "colgroup" || name == "tbody"
+                || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr"
+            {
+                if !tb.has_in_table_scope("caption") { return .Done }
+                generate_implied_end_tags(mut tb, "")
+                pop_until_html(mut tb, "caption")
+                clear_active_formatting_to_marker(mut tb)
+                tb.insertion_mode = .InTable
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else {
+                process_in_body(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            }
+        }
+        other => process_in_body(mut tb, move other)
+    }
+}
+
+// ============================================================================
+// 13.2.6.4.12 InColumnGroup
+// ============================================================================
+
+priv fn process_in_column_group(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .Character { data } => {
+            let (ws, rest) = split_leading_html_ws(data)
+            if ws != "" {
+                insert_character_str(mut tb, ws)
+            }
+            if rest == "" { return .Done }
+            let is_cg = match current_node(tb) {
+                .Some(cur) => is_node_html_tag(tb.dom, cur, "colgroup")
+                .None => false
+            }
+            if !is_cg { return .Done }
+            let _ = pop_open_element(mut tb)
+            tb.insertion_mode = .InTable
+            .Reprocess { tok: .Character { data: move rest } }
+        }
+        .Comment { data } => {
+            insert_comment(mut tb, data, .None)
+            .Done
+        }
+        .Doctype { .. } => .Done
+        .ProcessingInstruction { target, data } => {
+            insert_processing_instruction(mut tb, target, data, .None)
+            .Done
+        }
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                process_in_body(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            } else if name == "col" {
+                let _ = insert_html_void_element(mut tb, "col", attrs)
+                if self_closing { tb.ack_self_closing = true }
+                .Done
+            } else if name == "template" {
+                process_in_head(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            } else {
+                let is_cg = match current_node(tb) {
+                    .Some(cur) => is_node_html_tag(tb.dom, cur, "colgroup")
+                    .None => false
+                }
+                if !is_cg { return .Done }
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTable
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            }
+        }
+        .EndTag { name } => {
+            if name == "colgroup" {
+                let is_cg = match current_node(tb) {
+                    .Some(cur) => is_node_html_tag(tb.dom, cur, "colgroup")
+                    .None => false
+                }
+                if !is_cg { return .Done }
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTable
+                .Done
+            } else if name == "col" {
+                .Done
+            } else if name == "template" {
+                process_in_head(mut tb, .EndTag { name: move name })
+            } else {
+                let is_cg = match current_node(tb) {
+                    .Some(cur) => is_node_html_tag(tb.dom, cur, "colgroup")
+                    .None => false
+                }
+                if !is_cg { return .Done }
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTable
+                .Reprocess { tok: .EndTag { name: move name } }
+            }
+        }
+        .Eof => process_in_body(mut tb, .Eof)
+    }
+}
+
+// ============================================================================
+// 13.2.6.4.13 InTableBody
+// ============================================================================
+
+priv fn process_in_table_body(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .StartTag { name, attrs, self_closing } => {
+            if name == "tr" {
+                clear_stack_back_to_table_body_context(mut tb)
+                let _ = insert_html_element(mut tb, "tr", attrs)
+                tb.insertion_mode = .InRow
+                .Done
+            } else if name == "th" || name == "td" {
+                clear_stack_back_to_table_body_context(mut tb)
+                let _ = insert_html_element_no_attrs(mut tb, "tr")
+                tb.insertion_mode = .InRow
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else if name == "caption" || name == "col" || name == "colgroup"
+                || name == "tbody" || name == "tfoot" || name == "thead"
+            {
+                if !tb.has_in_table_scope("tbody")
+                    && !tb.has_in_table_scope("thead")
+                    && !tb.has_in_table_scope("tfoot")
+                {
+                    return .Done
+                }
+                clear_stack_back_to_table_body_context(mut tb)
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTable
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else {
+                process_in_table(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            }
+        }
+        .EndTag { name } => {
+            if name == "tbody" || name == "tfoot" || name == "thead" {
+                if !tb.has_in_table_scope(name) { return .Done }
+                clear_stack_back_to_table_body_context(mut tb)
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTable
+                .Done
+            } else if name == "table" {
+                if !tb.has_in_table_scope("tbody")
+                    && !tb.has_in_table_scope("thead")
+                    && !tb.has_in_table_scope("tfoot")
+                {
+                    return .Done
+                }
+                clear_stack_back_to_table_body_context(mut tb)
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTable
+                .Reprocess { tok: .EndTag { name: "table" } }
+            } else if name == "body" || name == "caption" || name == "col" || name == "colgroup"
+                || name == "html" || name == "td" || name == "th" || name == "tr"
+            {
+                .Done
+            } else {
+                process_in_table(mut tb, .EndTag { name: move name })
+            }
+        }
+        other => process_in_table(mut tb, move other)
+    }
+}
+
+// ============================================================================
+// 13.2.6.4.14 InRow
+// ============================================================================
+
+priv fn process_in_row(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .StartTag { name, attrs, self_closing } => {
+            if name == "th" || name == "td" {
+                clear_stack_back_to_table_row_context(mut tb)
+                let _ = insert_html_element(mut tb, name, attrs)
+                tb.insertion_mode = .InCell
+                push_active_formatting_marker(mut tb)
+                .Done
+            } else if name == "caption" || name == "col" || name == "colgroup"
+                || name == "tbody" || name == "tfoot" || name == "thead" || name == "tr"
+            {
+                if !tb.has_in_table_scope("tr") { return .Done }
+                clear_stack_back_to_table_row_context(mut tb)
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTableBody
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else {
+                process_in_table(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            }
+        }
+        .EndTag { name } => {
+            if name == "tr" {
+                if !tb.has_in_table_scope("tr") { return .Done }
+                clear_stack_back_to_table_row_context(mut tb)
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTableBody
+                .Done
+            } else if name == "table" {
+                if !tb.has_in_table_scope("tr") { return .Done }
+                clear_stack_back_to_table_row_context(mut tb)
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTableBody
+                .Reprocess { tok: .EndTag { name: "table" } }
+            } else if name == "tbody" || name == "tfoot" || name == "thead" {
+                if !tb.has_in_table_scope(name) || !tb.has_in_table_scope("tr") {
+                    return .Done
+                }
+                clear_stack_back_to_table_row_context(mut tb)
+                let _ = pop_open_element(mut tb)
+                tb.insertion_mode = .InTableBody
+                .Reprocess { tok: .EndTag { name: move name } }
+            } else if name == "body" || name == "caption" || name == "col" || name == "colgroup"
+                || name == "html" || name == "td" || name == "th"
+            {
+                .Done
+            } else {
+                process_in_table(mut tb, .EndTag { name: move name })
+            }
+        }
+        other => process_in_table(mut tb, move other)
+    }
+}
+
+// ============================================================================
+// 13.2.6.4.15 InCell
+// ============================================================================
+
+priv fn process_in_cell(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .EndTag { name } => {
+            if name == "td" || name == "th" {
+                if !tb.has_in_table_scope(name) { return .Done }
+                generate_implied_end_tags(mut tb, "")
+                pop_until_html(mut tb, name)
+                clear_active_formatting_to_marker(mut tb)
+                tb.insertion_mode = .InRow
+                .Done
+            } else if name == "body" || name == "caption" || name == "col"
+                || name == "colgroup" || name == "html"
+            {
+                .Done
+            } else if name == "table" || name == "tbody" || name == "tfoot"
+                || name == "thead" || name == "tr"
+            {
+                if !tb.has_in_table_scope(name) { return .Done }
+                close_table_cell(mut tb)
+                .Reprocess { tok: .EndTag { name: move name } }
+            } else {
+                process_in_body(mut tb, .EndTag { name: move name })
+            }
+        }
+        .StartTag { name, attrs, self_closing } => {
+            if name == "caption" || name == "col" || name == "colgroup" || name == "tbody"
+                || name == "td" || name == "tfoot" || name == "th" || name == "thead" || name == "tr"
+            {
+                if !tb.has_in_table_scope("td") && !tb.has_in_table_scope("th") {
+                    return .Done
+                }
+                close_table_cell(mut tb)
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else {
+                process_in_body(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            }
+        }
+        other => process_in_body(mut tb, move other)
+    }
+}
+
+// ============================================================================
+// 13.2.6.4.16 InSelect
+// ============================================================================
+
+priv fn process_in_select(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .Character { data } => {
+            let (cleaned, _non_ws) = strip_nuls_and_check_non_ws(data)
+            if cleaned != "" {
+                insert_character_str(mut tb, cleaned)
+            }
+            .Done
+        }
+        .Comment { data } => {
+            insert_comment(mut tb, data, .None)
+            .Done
+        }
+        .Doctype { .. } => .Done
+        .ProcessingInstruction { target, data } => {
+            insert_processing_instruction(mut tb, target, data, .None)
+            .Done
+        }
+        .StartTag { name, attrs, self_closing } => {
+            if name == "html" {
+                process_in_body(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            } else if name == "option" {
+                if current_node(tb) is .Some(cur) {
+                    if is_node_html_tag(tb.dom, cur, "option") {
+                        let _ = pop_open_element(mut tb)
+                    }
+                }
+                let _ = insert_html_element(mut tb, "option", attrs)
+                .Done
+            } else if name == "optgroup" {
+                if current_node(tb) is .Some(cur) {
+                    if is_node_html_tag(tb.dom, cur, "option") {
+                        let _ = pop_open_element(mut tb)
+                    }
+                }
+                if current_node(tb) is .Some(cur) {
+                    if is_node_html_tag(tb.dom, cur, "optgroup") {
+                        let _ = pop_open_element(mut tb)
+                    }
+                }
+                let _ = insert_html_element(mut tb, "optgroup", attrs)
+                .Done
+            } else if name == "hr" {
+                if current_node(tb) is .Some(cur) {
+                    if is_node_html_tag(tb.dom, cur, "option") {
+                        let _ = pop_open_element(mut tb)
+                    }
+                }
+                if current_node(tb) is .Some(cur) {
+                    if is_node_html_tag(tb.dom, cur, "optgroup") {
+                        let _ = pop_open_element(mut tb)
+                    }
+                }
+                let _ = insert_html_void_element(mut tb, "hr", attrs)
+                if self_closing { tb.ack_self_closing = true }
+                .Done
+            } else if name == "select" {
+                if !tb.has_in_select_scope("select") { return .Done }
+                pop_until_html(mut tb, "select")
+                reset_insertion_mode(mut tb)
+                .Done
+            } else if name == "input" || name == "keygen" || name == "textarea" {
+                if !tb.has_in_select_scope("select") { return .Done }
+                pop_until_html(mut tb, "select")
+                reset_insertion_mode(mut tb)
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else if name == "script" || name == "template" {
+                process_in_head(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            } else {
+                .Done
+            }
+        }
+        .EndTag { name } => {
+            if name == "optgroup" {
+                let n = tb.open_elements.len()
+                if n >= 2
+                    && is_node_html_tag(tb.dom, tb.open_elements[n - 1], "option")
+                    && is_node_html_tag(tb.dom, tb.open_elements[n - 2], "optgroup")
+                {
+                    let _ = pop_open_element(mut tb)
+                }
+                if current_node(tb) is .Some(cur) {
+                    if is_node_html_tag(tb.dom, cur, "optgroup") {
+                        let _ = pop_open_element(mut tb)
+                    }
+                }
+                .Done
+            } else if name == "option" {
+                if current_node(tb) is .Some(cur) {
+                    if is_node_html_tag(tb.dom, cur, "option") {
+                        let _ = pop_open_element(mut tb)
+                    }
+                }
+                .Done
+            } else if name == "select" {
+                if !tb.has_in_select_scope("select") { return .Done }
+                pop_until_html(mut tb, "select")
+                reset_insertion_mode(mut tb)
+                .Done
+            } else if name == "template" {
+                process_in_head(mut tb, .EndTag { name: move name })
+            } else {
+                .Done
+            }
+        }
+        .Eof => process_in_body(mut tb, .Eof)
+    }
+}
+
+// ============================================================================
+// 13.2.6.4.17 InSelectInTable
+// ============================================================================
+
+priv fn is_select_in_table_break_tag(name: str) -> bool {
+    name == "caption" || name == "table" || name == "tbody" || name == "tfoot"
+        || name == "thead" || name == "tr" || name == "td" || name == "th"
+}
+
+priv fn process_in_select_in_table(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .StartTag { name, attrs, self_closing } => {
+            if is_select_in_table_break_tag(name) {
+                pop_until_html(mut tb, "select")
+                reset_insertion_mode(mut tb)
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else {
+                process_in_select(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            }
+        }
+        .EndTag { name } => {
+            if is_select_in_table_break_tag(name) {
+                if !tb.has_in_table_scope(name) { return .Done }
+                pop_until_html(mut tb, "select")
+                reset_insertion_mode(mut tb)
+                .Reprocess { tok: .EndTag { name: move name } }
+            } else {
+                process_in_select(mut tb, .EndTag { name: move name })
+            }
+        }
+        other => process_in_select(mut tb, move other)
+    }
+}
+
+// ============================================================================
+// 13.2.6.4.18 InTemplate
+// ============================================================================
+
+priv fn switch_template_mode(mut tb: TreeBuilder, new_mode: InsertionMode) {
+    pop_template_mode(mut tb)
+    tb.template_modes.push(new_mode)
+    tb.insertion_mode = new_mode
+}
+
+priv fn process_in_template(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .Character { data } => process_in_body(mut tb, .Character { data: move data })
+        .Comment { data } => process_in_body(mut tb, .Comment { data: move data })
+        .ProcessingInstruction { target, data } => {
+            process_in_body(mut tb, .ProcessingInstruction { target: move target, data: move data })
+        }
+        .Doctype { name, public_id, system_id, force_quirks } => {
+            process_in_body(mut tb, .Doctype { name: move name, public_id: move public_id, system_id: move system_id, force_quirks: force_quirks })
+        }
+        .StartTag { name, attrs, self_closing } => {
+            if is_in_body_head_tag(name) {
+                process_in_head(mut tb, .StartTag { name: move name, attrs: move attrs, self_closing: self_closing })
+            } else if name == "caption" || name == "colgroup" || name == "tbody" || name == "tfoot" || name == "thead" {
+                switch_template_mode(mut tb, .InTable)
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else if name == "col" {
+                switch_template_mode(mut tb, .InColumnGroup)
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else if name == "tr" {
+                switch_template_mode(mut tb, .InTableBody)
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else if name == "td" || name == "th" {
+                switch_template_mode(mut tb, .InRow)
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            } else {
+                switch_template_mode(mut tb, .InBody)
+                .Reprocess { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            }
+        }
+        .EndTag { name } => {
+            if name == "template" {
+                process_in_head(mut tb, .EndTag { name: move name })
+            } else {
+                .Done
+            }
+        }
+        .Eof => {
+            if !has_open_element_html(tb, "template") {
+                tb.stop_parsing = true
+                return .Done
+            }
+            pop_until_html(mut tb, "template")
+            clear_active_formatting_to_marker(mut tb)
+            pop_template_mode(mut tb)
+            reset_insertion_mode(mut tb)
+            .Reprocess { tok: .Eof }
+        }
+    }
+}

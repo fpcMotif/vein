@@ -1,0 +1,883 @@
+/// Extended ES2024 Builtins Registry, Native Function IDs (1000..9999), and Shared Helpers.
+///
+/// Wires JSON, RegExp, Promise, Map/Set/WeakMap/WeakSet, Symbol, BigInt, Date, Proxy/Reflect,
+/// and ArrayBuffer/DataView/TypedArray into `Vm` without modifying core `vm.blood`/`heap.blood`.
+namespace vein_js_vm
+
+// ============================================================================
+// Internal Intrinsics Registry Tag (invisible to JS, GC-rooted via pinned_roots)
+// ============================================================================
+
+pub const EXT_INTRINSICS_HOST_KIND: u16 = 0xee01u16
+pub const EXT_RAW_JSON_HOST_KIND: u16 = 0xee02u16
+
+/// Default deterministic epoch for pure `caps: []` `Date.now()` (2025-01-01T00:00:00.000Z).
+pub const DEFAULT_CLOCK_EPOCH_MS: f64 = 1735689600000.0
+
+// ============================================================================
+// Native Function ID Allocation Table (1000..9999)
+// ============================================================================
+
+// --- 1000..1099: JSON ---
+pub const FN_JSON_PARSE: u32 = 1000
+pub const FN_JSON_STRINGIFY: u32 = 1001
+pub const FN_JSON_RAW_JSON: u32 = 1002
+pub const FN_JSON_IS_RAW_JSON: u32 = 1003
+
+// --- 1100..1199: RegExp ---
+pub const FN_REGEXP_CTOR: u32 = 1100
+pub const FN_REGEXP_EXEC: u32 = 1101
+pub const FN_REGEXP_TEST: u32 = 1102
+pub const FN_REGEXP_TO_STRING: u32 = 1103
+pub const FN_REGEXP_GET_SOURCE: u32 = 1104
+pub const FN_REGEXP_GET_FLAGS: u32 = 1105
+pub const FN_REGEXP_GET_GLOBAL: u32 = 1106
+pub const FN_REGEXP_GET_IGNORE_CASE: u32 = 1107
+pub const FN_REGEXP_GET_MULTILINE: u32 = 1108
+pub const FN_REGEXP_GET_DOT_ALL: u32 = 1109
+pub const FN_REGEXP_GET_UNICODE: u32 = 1110
+pub const FN_REGEXP_GET_STICKY: u32 = 1111
+pub const FN_REGEXP_GET_HAS_INDICES: u32 = 1112
+pub const FN_REGEXP_SYM_MATCH: u32 = 1113
+pub const FN_REGEXP_SYM_REPLACE: u32 = 1114
+pub const FN_REGEXP_SYM_SPLIT: u32 = 1115
+pub const FN_REGEXP_SYM_SEARCH: u32 = 1116
+
+// --- 1200..1299: Promise ---
+pub const FN_PROMISE_CTOR: u32 = 1200
+pub const FN_PROMISE_THEN: u32 = 1201
+pub const FN_PROMISE_CATCH: u32 = 1202
+pub const FN_PROMISE_FINALLY: u32 = 1203
+pub const FN_PROMISE_RESOLVE: u32 = 1204
+pub const FN_PROMISE_REJECT: u32 = 1205
+pub const FN_PROMISE_ALL: u32 = 1206
+pub const FN_PROMISE_RACE: u32 = 1207
+pub const FN_PROMISE_ALL_SETTLED: u32 = 1208
+pub const FN_PROMISE_ANY: u32 = 1209
+pub const FN_PROMISE_WITH_RESOLVERS: u32 = 1210
+// Internal Promise closures & microtask jobs
+pub const FN_PROMISE_INTERNAL_RESOLVE: u32 = 1250
+pub const FN_PROMISE_INTERNAL_REJECT: u32 = 1251
+pub const FN_PROMISE_REACTION_JOB: u32 = 1252
+pub const FN_PROMISE_THENABLE_JOB: u32 = 1253
+pub const FN_PROMISE_FINALLY_THEN: u32 = 1254
+pub const FN_PROMISE_FINALLY_CATCH: u32 = 1255
+pub const FN_PROMISE_ALL_ON_FULFILL: u32 = 1256
+pub const FN_PROMISE_ALL_SETTLED_ON_FULFILL: u32 = 1257
+pub const FN_PROMISE_ALL_SETTLED_ON_REJECT: u32 = 1258
+pub const FN_PROMISE_ANY_ON_REJECT: u32 = 1259
+pub const FN_PROMISE_VALUE_THUNK: u32 = 1260
+pub const FN_PROMISE_THROW_THUNK: u32 = 1261
+pub const FN_PROMISE_CAPABILITY_EXECUTOR: u32 = 1262
+pub const FN_PROMISE_CTOR_PREPARE: u32 = 1263
+pub const FN_PROMISE_SETTLE_CHILD: u32 = 1264
+pub const FN_PROMISE_FINALLY_FINISH: u32 = 1265
+pub const FN_PROMISE_SPECIES_GETTER: u32 = 1266
+
+// --- 1300..1399: Map, Set, WeakMap, WeakSet ---
+pub const FN_MAP_CTOR: u32 = 1300
+pub const FN_MAP_GET: u32 = 1301
+pub const FN_MAP_SET: u32 = 1302
+pub const FN_MAP_HAS: u32 = 1303
+pub const FN_MAP_DELETE: u32 = 1304
+pub const FN_MAP_CLEAR: u32 = 1305
+pub const FN_MAP_SIZE: u32 = 1306
+pub const FN_MAP_FOR_EACH: u32 = 1307
+pub const FN_MAP_KEYS: u32 = 1308
+pub const FN_MAP_VALUES: u32 = 1309
+pub const FN_MAP_ENTRIES: u32 = 1310
+pub const FN_MAP_ITER_NEXT: u32 = 1311
+pub const FN_MAP_GROUP_BY: u32 = 1312
+
+pub const FN_SET_CTOR: u32 = 1320
+pub const FN_SET_ADD: u32 = 1321
+pub const FN_SET_HAS: u32 = 1322
+pub const FN_SET_DELETE: u32 = 1323
+pub const FN_SET_CLEAR: u32 = 1324
+pub const FN_SET_SIZE: u32 = 1325
+pub const FN_SET_FOR_EACH: u32 = 1326
+pub const FN_SET_KEYS: u32 = 1327
+pub const FN_SET_VALUES: u32 = 1328
+pub const FN_SET_ENTRIES: u32 = 1329
+pub const FN_SET_UNION: u32 = 1330
+pub const FN_SET_INTERSECTION: u32 = 1331
+pub const FN_SET_DIFFERENCE: u32 = 1332
+pub const FN_SET_SYM_DIFFERENCE: u32 = 1333
+pub const FN_SET_IS_SUBSET_OF: u32 = 1334
+pub const FN_SET_IS_SUPERSET_OF: u32 = 1335
+pub const FN_SET_IS_DISJOINT_FROM: u32 = 1336
+pub const FN_SET_ITER_NEXT: u32 = 1337
+
+pub const FN_WEAKMAP_CTOR: u32 = 1350
+pub const FN_WEAKMAP_GET: u32 = 1351
+pub const FN_WEAKMAP_SET: u32 = 1352
+pub const FN_WEAKMAP_HAS: u32 = 1353
+pub const FN_WEAKMAP_DELETE: u32 = 1354
+
+pub const FN_WEAKSET_CTOR: u32 = 1360
+pub const FN_WEAKSET_ADD: u32 = 1361
+pub const FN_WEAKSET_HAS: u32 = 1362
+pub const FN_WEAKSET_DELETE: u32 = 1363
+
+// --- 1400..1499: Symbol & BigInt ---
+pub const FN_SYMBOL_CTOR: u32 = 1400
+pub const FN_SYMBOL_FOR: u32 = 1401
+pub const FN_SYMBOL_KEY_FOR: u32 = 1402
+pub const FN_SYMBOL_TO_STRING: u32 = 1403
+pub const FN_SYMBOL_VALUE_OF: u32 = 1404
+pub const FN_SYMBOL_DESCRIPTION: u32 = 1405
+
+pub const FN_BIGINT_CTOR: u32 = 1420
+pub const FN_BIGINT_AS_INT_N: u32 = 1421
+pub const FN_BIGINT_AS_UINT_N: u32 = 1422
+pub const FN_BIGINT_TO_STRING: u32 = 1423
+pub const FN_BIGINT_VALUE_OF: u32 = 1424
+
+// --- 1500..1599: Date ---
+pub const FN_DATE_CTOR: u32 = 1500
+pub const FN_DATE_NOW: u32 = 1501
+pub const FN_DATE_PARSE: u32 = 1502
+pub const FN_DATE_UTC: u32 = 1503
+pub const FN_DATE_GET_TIME: u32 = 1504
+pub const FN_DATE_VALUE_OF: u32 = 1505
+pub const FN_DATE_GET_UTC_FULL_YEAR: u32 = 1506
+pub const FN_DATE_GET_UTC_MONTH: u32 = 1507
+pub const FN_DATE_GET_UTC_DATE: u32 = 1508
+pub const FN_DATE_GET_UTC_DAY: u32 = 1509
+pub const FN_DATE_GET_UTC_HOURS: u32 = 1510
+pub const FN_DATE_GET_UTC_MINUTES: u32 = 1511
+pub const FN_DATE_GET_UTC_SECONDS: u32 = 1512
+pub const FN_DATE_GET_UTC_MILLISECONDS: u32 = 1513
+pub const FN_DATE_SET_TIME: u32 = 1514
+pub const FN_DATE_SET_UTC_FULL_YEAR: u32 = 1515
+pub const FN_DATE_SET_UTC_MONTH: u32 = 1516
+pub const FN_DATE_SET_UTC_DATE: u32 = 1517
+pub const FN_DATE_SET_UTC_HOURS: u32 = 1518
+pub const FN_DATE_SET_UTC_MINUTES: u32 = 1519
+pub const FN_DATE_SET_UTC_SECONDS: u32 = 1520
+pub const FN_DATE_SET_UTC_MILLISECONDS: u32 = 1521
+pub const FN_DATE_TO_ISO_STRING: u32 = 1522
+pub const FN_DATE_TO_JSON: u32 = 1523
+pub const FN_DATE_TO_UTC_STRING: u32 = 1524
+pub const FN_DATE_TO_STRING: u32 = 1525
+pub const FN_DATE_TO_DATE_STRING: u32 = 1526
+pub const FN_DATE_TO_TIME_STRING: u32 = 1527
+pub const FN_DATE_GET_TIMEZONE_OFFSET: u32 = 1528
+pub const FN_DATE_GET_YEAR: u32 = 1529
+pub const FN_DATE_SET_YEAR: u32 = 1530
+
+// --- 1600..1699: Proxy & Reflect ---
+pub const FN_PROXY_CTOR: u32 = 1600
+pub const FN_PROXY_REVOCABLE: u32 = 1601
+pub const FN_PROXY_REVOKE_FN: u32 = 1602
+
+pub const FN_REFLECT_GET: u32 = 1610
+pub const FN_REFLECT_SET: u32 = 1611
+pub const FN_REFLECT_HAS: u32 = 1612
+pub const FN_REFLECT_DELETE_PROPERTY: u32 = 1613
+pub const FN_REFLECT_APPLY: u32 = 1614
+pub const FN_REFLECT_CONSTRUCT: u32 = 1615
+pub const FN_REFLECT_OWN_KEYS: u32 = 1616
+pub const FN_REFLECT_GET_OWN_PROP_DESC: u32 = 1617
+pub const FN_REFLECT_DEFINE_PROPERTY: u32 = 1618
+pub const FN_REFLECT_GET_PROTOTYPE_OF: u32 = 1619
+pub const FN_REFLECT_SET_PROTOTYPE_OF: u32 = 1620
+pub const FN_REFLECT_IS_EXTENSIBLE: u32 = 1621
+pub const FN_REFLECT_PREVENT_EXTENSIONS: u32 = 1622
+
+// --- 1700..1899: ArrayBuffer, DataView, TypedArray ---
+pub const FN_AB_CTOR: u32 = 1700
+pub const FN_AB_BYTE_LENGTH: u32 = 1701
+pub const FN_AB_SLICE: u32 = 1702
+pub const FN_AB_IS_VIEW: u32 = 1703
+pub const FN_AB_DETACH: u32 = 1704
+
+pub const FN_DV_CTOR: u32 = 1710
+pub const FN_DV_BUFFER: u32 = 1711
+pub const FN_DV_BYTE_OFFSET: u32 = 1712
+pub const FN_DV_BYTE_LENGTH: u32 = 1713
+pub const FN_DV_GET_INT8: u32 = 1714
+pub const FN_DV_SET_INT8: u32 = 1715
+pub const FN_DV_GET_UINT8: u32 = 1716
+pub const FN_DV_SET_UINT8: u32 = 1717
+pub const FN_DV_GET_INT16: u32 = 1718
+pub const FN_DV_SET_INT16: u32 = 1719
+pub const FN_DV_GET_UINT16: u32 = 1720
+pub const FN_DV_SET_UINT16: u32 = 1721
+pub const FN_DV_GET_INT32: u32 = 1722
+pub const FN_DV_SET_INT32: u32 = 1723
+pub const FN_DV_GET_UINT32: u32 = 1724
+pub const FN_DV_SET_UINT32: u32 = 1725
+pub const FN_DV_GET_FLOAT32: u32 = 1726
+pub const FN_DV_SET_FLOAT32: u32 = 1727
+pub const FN_DV_GET_FLOAT64: u32 = 1728
+pub const FN_DV_SET_FLOAT64: u32 = 1729
+pub const FN_DV_GET_BIGINT64: u32 = 1730
+pub const FN_DV_SET_BIGINT64: u32 = 1731
+pub const FN_DV_GET_BIGUINT64: u32 = 1732
+pub const FN_DV_SET_BIGUINT64: u32 = 1733
+
+pub const FN_TA_BASE_CTOR: u32 = 1748
+pub const FN_TA_TO_STRING_TAG: u32 = 1749
+pub const FN_TA_INT8_CTOR: u32 = 1750
+pub const FN_TA_UINT8_CTOR: u32 = 1751
+pub const FN_TA_UINT8_CLAMPED_CTOR: u32 = 1752
+pub const FN_TA_INT16_CTOR: u32 = 1753
+pub const FN_TA_UINT16_CTOR: u32 = 1754
+pub const FN_TA_INT32_CTOR: u32 = 1755
+pub const FN_TA_UINT32_CTOR: u32 = 1756
+pub const FN_TA_FLOAT32_CTOR: u32 = 1757
+pub const FN_TA_FLOAT64_CTOR: u32 = 1758
+pub const FN_TA_BIGINT64_CTOR: u32 = 1759
+pub const FN_TA_BIGUINT64_CTOR: u32 = 1760
+
+pub const FN_TA_BUFFER: u32 = 1770
+pub const FN_TA_BYTE_OFFSET: u32 = 1771
+pub const FN_TA_BYTE_LENGTH: u32 = 1772
+pub const FN_TA_LENGTH: u32 = 1773
+pub const FN_TA_SUBARRAY: u32 = 1774
+pub const FN_TA_SET: u32 = 1775
+pub const FN_TA_SLICE: u32 = 1776
+pub const FN_TA_FILL: u32 = 1777
+pub const FN_TA_MAP: u32 = 1778
+pub const FN_TA_FILTER: u32 = 1779
+pub const FN_TA_REDUCE: u32 = 1780
+pub const FN_TA_REDUCE_RIGHT: u32 = 1781
+pub const FN_TA_FOR_EACH: u32 = 1782
+pub const FN_TA_INDEX_OF: u32 = 1783
+pub const FN_TA_LAST_INDEX_OF: u32 = 1784
+pub const FN_TA_INCLUDES: u32 = 1785
+pub const FN_TA_JOIN: u32 = 1786
+pub const FN_TA_REVERSE: u32 = 1787
+pub const FN_TA_SORT: u32 = 1788
+pub const FN_TA_AT: u32 = 1789
+pub const FN_TA_FROM: u32 = 1790
+pub const FN_TA_OF: u32 = 1791
+pub const FN_TA_EVERY: u32 = 1792
+pub const FN_TA_SOME: u32 = 1793
+pub const FN_TA_FIND: u32 = 1794
+pub const FN_TA_FIND_INDEX: u32 = 1795
+pub const FN_TA_TO_STRING: u32 = 1796
+pub const FN_TA_GET_ELEM: u32 = 1797
+pub const FN_TA_SET_ELEM: u32 = 1798
+pub const FN_TA_ITER_KEYS: u32 = 1799
+pub const FN_TA_ITER_VALUES: u32 = 1800
+pub const FN_TA_ITER_ENTRIES: u32 = 1801
+pub const FN_TA_ITER_NEXT: u32 = 1802
+
+// ============================================================================
+// Shared Internal Helpers (cross-file within `namespace vein_js_vm`)
+// ============================================================================
+
+/// Returns an owned `str` copy without view provenance.
+priv fn ext_copy_str(s: str) -> str from {} {
+    let bytes: [u8] = s
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+/// Finds or creates the hidden GC-rooted intrinsics holder object in `vm.pinned_roots`.
+priv fn ext_ensure_intrinsics(mut vm: Vm) -> ObjId {
+    for i in 0..vm.pinned_roots.len() {
+        let v = vm.pinned_roots[i]
+        if v.is_obj() {
+            let oid = v.as_obj()
+            if vm.heap.objects[oid.raw.to_u64()].obj.kind is .HostObj { kind, .. } {
+                if kind == EXT_INTRINSICS_HOST_KIND {
+                    return oid
+                }
+            }
+        }
+    }
+    let reg = vm.heap.alloc_obj(.HostObj { kind: EXT_INTRINSICS_HOST_KIND, handle: 0 }, .None)
+    vm.pin_root(JsValue.from_obj(reg))
+    // Initialize anonymous arrow trampoline protos (arity 1 and arity 2) for stateful native closures
+    let p1 = FunctionProto.new(vein_core.ATOM_EMPTY, 1, 7)
+    p1.is_arrow = true
+    let _ = p1.chunk.emit(.GetUpval { dst: 2, idx: 0 }, 0)
+    let _ = p1.chunk.emit(.GetUpval { dst: 3, idx: 1 }, 0)
+    let _ = p1.chunk.emit(.Move { dst: 4, src: 0 }, 0)
+    let _ = p1.chunk.emit(.LoadUndef { dst: 5 }, 0)
+    let _ = p1.chunk.emit(.Call { dst: 6, callee: 2, arg_base: 3, argc: 3 }, 0)
+    let _ = p1.chunk.emit(.Return { src: 6 }, 0)
+    let pid1 = vm.add_proto(move p1)
+    vm.define_prop(reg, vm.atoms.intern("__ext_trampoline_1__"), JsValue.from_i32(pid1.raw.to_i32()), ATTR_DEFAULT)
+
+    let p2 = FunctionProto.new(vein_core.ATOM_EMPTY, 2, 7)
+    p2.is_arrow = true
+    let _ = p2.chunk.emit(.GetUpval { dst: 2, idx: 0 }, 0)
+    let _ = p2.chunk.emit(.GetUpval { dst: 3, idx: 1 }, 0)
+    let _ = p2.chunk.emit(.Move { dst: 4, src: 0 }, 0)
+    let _ = p2.chunk.emit(.Move { dst: 5, src: 1 }, 0)
+    let _ = p2.chunk.emit(.Call { dst: 6, callee: 2, arg_base: 3, argc: 3 }, 0)
+    let _ = p2.chunk.emit(.Return { src: 6 }, 0)
+    let pid2 = vm.add_proto(move p2)
+    vm.define_prop(reg, vm.atoms.intern("__ext_trampoline_2__"), JsValue.from_i32(pid2.raw.to_i32()), ATTR_DEFAULT)
+    // Default pure clock value
+    let clk_atom = vm.atoms.intern("__clock_ms__")
+    vm.define_prop(reg, clk_atom, JsValue.from_f64(DEFAULT_CLOCK_EPOCH_MS), ATTR_DEFAULT)
+    reg
+}
+
+priv fn ext_set_intrinsic(mut vm: Vm, key: str, val: JsValue) {
+    let reg = ext_ensure_intrinsics(mut vm)
+    let atom = vm.atoms.intern(key)
+    vm.define_prop(reg, atom, val, ATTR_DEFAULT)
+}
+
+priv fn ext_get_intrinsic(mut vm: Vm, key: str) -> JsValue {
+    let reg = ext_ensure_intrinsics(mut vm)
+    let atom = vm.atoms.intern(key)
+    vm.get_prop_readonly(reg, atom)
+}
+
+priv fn ext_get_proto_opt(mut vm: Vm, key: str) -> Option<ObjId> {
+    let v = ext_get_intrinsic(mut vm, key)
+    if v.is_obj() { .Some(v.as_obj()) } else { .Some(vm.object_proto) }
+}
+
+/// Sets the deterministic pure clock timestamp (ms since Unix epoch) used by `Date.now()`.
+pub fn ext_set_clock_ms(mut vm: Vm, ms: f64) {
+    let reg = ext_ensure_intrinsics(mut vm)
+    let atom = vm.atoms.intern("__clock_ms__")
+    vm.define_prop(reg, atom, JsValue.from_f64(ms), ATTR_DEFAULT)
+}
+
+/// Gets the deterministic pure clock timestamp (ms since Unix epoch) used by `Date.now()`.
+pub fn ext_get_clock_ms(mut vm: Vm) -> f64 {
+    let v = ext_get_intrinsic(mut vm, "__clock_ms__")
+    if v.is_number() { v.as_number() } else { DEFAULT_CLOCK_EPOCH_MS }
+}
+
+/// Creates a non-constructor callable JS closure with exact `arity` (`1` or `2`),
+/// own `length` (first) and `name: ""` (second) properties (`ATTR_CONFIGURABLE`).
+priv fn ext_make_closure_arity(mut vm: Vm, fn_id: u32, state: JsValue, arity: u16) -> ObjId {
+    let reg = ext_ensure_intrinsics(mut vm)
+    let key = if arity == 2 { "__ext_trampoline_2__" } else { "__ext_trampoline_1__" }
+    let pid_val = vm.get_prop_readonly(reg, vm.atoms.intern(key))
+    let pid = ProtoId { raw: pid_val.as_i32().to_u32() }
+    let nfn = vm.alloc_native_fn(fn_id)
+    let u0 = vm.heap.alloc_upvalue(0)
+    vm.heap.upvalues[u0.raw.to_u64()].data = UpvalueData { is_open: false, stack_slot: 0, closed: JsValue.from_obj(nfn) }
+    let u1 = vm.heap.alloc_upvalue(0)
+    vm.heap.upvalues[u1.raw.to_u64()].data = UpvalueData { is_open: false, stack_slot: 0, closed: state }
+    let upvals: Vec<UpvalId> = [u0, u1]
+    let cls = vm.alloc_closure(pid, move upvals)
+    vm.define_prop(cls, vein_core.ATOM_LENGTH, JsValue.from_i32(arity.to_i32()), ATTR_CONFIGURABLE)
+    let empty_s = vm.alloc_string("")
+    vm.define_prop(cls, vein_core.ATOM_NAME, JsValue.from_str(empty_s), ATTR_CONFIGURABLE)
+    cls
+}
+
+/// Creates a 1-arg callable non-constructor JS closure (`resolve`, `reject`, reaction handlers).
+priv fn ext_make_closure(mut vm: Vm, fn_id: u32, state: JsValue) -> ObjId {
+    ext_make_closure_arity(mut vm, fn_id, state, 1)
+}
+
+priv fn ext_define_method_len(mut vm: Vm, obj: ObjId, name: str, fn_id: u32, arity: i32) {
+    let fn_obj = vm.alloc_native_fn(fn_id)
+    let name_atom = vm.atoms.intern(name)
+    let name_str = vm.alloc_string(name)
+    vm.define_prop(fn_obj, vein_core.ATOM_LENGTH, JsValue.from_i32(arity), ATTR_CONFIGURABLE)
+    vm.define_prop(fn_obj, vein_core.ATOM_NAME, JsValue.from_str(name_str), ATTR_CONFIGURABLE)
+    vm.define_prop(obj, name_atom, JsValue.from_obj(fn_obj), ATTR_METHOD)
+}
+
+priv fn ext_define_method(mut vm: Vm, obj: ObjId, name: str, fn_id: u32) {
+    ext_define_method_len(mut vm, obj, name, fn_id, 1)
+}
+
+priv fn ext_define_getter(mut vm: Vm, obj: ObjId, name: str, fn_id: u32) {
+    let fn_obj = vm.alloc_native_fn(fn_id)
+    let gname = vm.alloc_string("get $name")
+    vm.define_prop(fn_obj, vein_core.ATOM_LENGTH, JsValue.from_i32(0), ATTR_CONFIGURABLE)
+    vm.define_prop(fn_obj, vein_core.ATOM_NAME, JsValue.from_str(gname), ATTR_CONFIGURABLE)
+    let prop_atom = vm.atoms.intern(name)
+    vm.heap.define_accessor(obj, prop_atom, JsValue.from_obj(fn_obj), JS_UNDEFINED, ATTR_CONFIGURABLE)
+}
+
+priv fn ext_define_species_getter(mut vm: Vm, ctor: ObjId) {
+    let fn_obj = vm.alloc_native_fn(FN_PROMISE_SPECIES_GETTER)
+    let gname = vm.alloc_string("get [Symbol.species]")
+    vm.define_prop(fn_obj, vein_core.ATOM_LENGTH, JsValue.from_i32(0), ATTR_CONFIGURABLE)
+    vm.define_prop(fn_obj, vein_core.ATOM_NAME, JsValue.from_str(gname), ATTR_CONFIGURABLE)
+    let sp_key = ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "species")))
+    let sp_atom = vm.atoms.intern(sp_key)
+    vm.heap.define_accessor(ctor, sp_atom, JsValue.from_obj(fn_obj), JS_UNDEFINED, ATTR_CONFIGURABLE)
+}
+
+priv fn ext_set_ctor_meta(mut vm: Vm, ctor: ObjId, name: str, arity: i32) {
+    let name_str = vm.alloc_string(name)
+    vm.define_prop(ctor, vein_core.ATOM_LENGTH, JsValue.from_i32(arity), ATTR_CONFIGURABLE)
+    vm.define_prop(ctor, vein_core.ATOM_NAME, JsValue.from_str(name_str), ATTR_CONFIGURABLE)
+}
+
+/// Defines a global built-in property with ECMA-262 §19 attributes (`{ writable: true, enumerable: false, configurable: true }`).
+priv fn ext_set_global_builtin(mut vm: Vm, name: str, val: JsValue) {
+    let atom = vm.atoms.intern(name)
+    vm.heap.define_own_prop(vm.global_obj, atom, val, ATTR_METHOD)
+}
+
+priv fn ext_err<T>(mut vm: Vm, kind: str, msg: str) -> Result<T, JsValue> {
+    let err = vm.alloc_error(kind, msg)
+    .Err(JsValue.from_obj(err))
+}
+
+priv fn ext_type_err<T>(mut vm: Vm, msg: str) -> Result<T, JsValue> {
+    ext_err(mut vm, "TypeError", msg)
+}
+
+priv fn ext_range_err<T>(mut vm: Vm, msg: str) -> Result<T, JsValue> {
+    ext_err(mut vm, "RangeError", msg)
+}
+
+priv fn ext_syntax_err<T>(mut vm: Vm, msg: str) -> Result<T, JsValue> {
+    ext_err(mut vm, "SyntaxError", msg)
+}
+
+priv fn ext_is_callable(vm: Vm, v: JsValue) -> bool {
+    if !v.is_obj() { return false }
+    let kind = vm.heap.objects[v.as_obj().raw.to_u64()].obj.kind
+    match kind {
+        .Function(_) | .NativeFn(_) | .BoundFn(_) => true
+        .Proxy(pi) => {
+            let pd = vm.heap.proxies[pi.to_u64()]
+            !pd.revoked && ext_is_callable(vm, JsValue.from_obj(pd.target))
+        }
+        _ => false
+    }
+}
+
+/// ECMA-262 `IsConstructor(v)` — distinguishes constructors from arrow/async/generator/method builtins.
+priv fn ext_is_constructor(vm: Vm, v: JsValue) -> bool {
+    if !v.is_obj() { return false }
+    let oid = v.as_obj()
+    let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+    match kind {
+        .Function(ci) => {
+            let proto = vm.protos[vm.heap.closures[ci.to_u64()].proto.raw.to_u64()]
+            !proto.is_arrow && !proto.is_async && !proto.is_generator
+        }
+        .NativeFn(fn_id) => {
+            if fn_id == FN_PROXY_CTOR || fn_id == FN_TA_BASE_CTOR { return true }
+            vm.heap.get_own_prop(oid, vein_core.ATOM_PROTOTYPE) is .Some(_)
+        }
+        .BoundFn(bi) => {
+            let tgt = vm.heap.bound_fns[bi.to_u64()].target
+            ext_is_constructor(vm, JsValue.from_obj(tgt))
+        }
+        .Proxy(pi) => {
+            let pd = vm.heap.proxies[pi.to_u64()]
+            !pd.revoked && ext_is_constructor(vm, JsValue.from_obj(pd.target))
+        }
+        _ => false
+    }
+}
+
+/// Returns `.Some(this_oid)` if `this_val` is a fresh `.Ordinary` object whose prototype chain
+/// contains `expected_proto` (so `new Subclass(...)` / `super(...)` upgrades `this` in-place!).
+priv fn ext_can_upgrade_this(vm: Vm, this_val: JsValue, expected_proto: ObjId) -> Option<ObjId> {
+    if !this_val.is_obj() { return .None }
+    let oid = this_val.as_obj()
+    if !(vm.heap.objects[oid.raw.to_u64()].obj.kind is .Ordinary) {
+        return .None
+    }
+    let depth: u32 = 0
+    loop (cur: Option<ObjId> = vm.heap.objects[oid.raw.to_u64()].obj.proto) {
+        if depth > 64 { break .None }
+        match cur {
+            .Some(p) => {
+                if p == expected_proto { break .Some(oid) }
+                depth += 1
+                continue(vm.heap.objects[p.raw.to_u64()].obj.proto)
+            }
+            .None => break .None
+        }
+    }
+}
+
+/// Calls any JS function, native builtin (including 1000..9999 even before `vm.blood` wires dispatch),
+/// bound function, or callable Proxy, returning `Result<JsValue, JsValue>`.
+pub fn ext_call(mut vm: Vm, callee: JsValue, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if !callee.is_obj() {
+        return ext_type_err(mut vm, "Value is not a function")
+    }
+    let oid = callee.as_obj()
+    let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+    match kind {
+        .NativeFn(fn_id) => {
+            if fn_id >= 1000 && fn_id < 10000 {
+                return dispatch_ext_builtin(mut vm, fn_id, this_val, args)
+            }
+            match vm.call_js_function(callee, this_val, args) {
+                .Done(v) => .Ok(v)
+                .Throw(e) => .Err(e)
+                .HostCall { .. } => ext_type_err(mut vm, "Unexpected host call inside builtin")
+            }
+        }
+        .BoundFn(bi) => {
+            let target = vm.heap.bound_fns[bi.to_u64()].target
+            let bthis = vm.heap.bound_fns[bi.to_u64()].this_arg
+            let blen = vm.heap.bound_fns[bi.to_u64()].bound_args.len()
+            let combined: Vec<JsValue> = Vec.with_capacity(blen + args.len())
+            for i in 0..blen { combined.push(vm.heap.bound_fns[bi.to_u64()].bound_args[i]) }
+            for i in 0..args.len() { combined.push(args[i]) }
+            ext_call(mut vm, JsValue.from_obj(target), bthis, combined.view_of())
+        }
+        .Proxy(pi) => {
+            proxy_apply(mut vm, pi, this_val, args)
+        }
+        .Function(ci) => {
+            // Fast-path our own ext trampoline closures so they work even standalone
+            let reg = ext_ensure_intrinsics(mut vm)
+            let t1_pid = ProtoId { raw: vm.get_prop_readonly(reg, vm.atoms.intern("__ext_trampoline_1__")).as_i32().to_u32() }
+            let t2_pid = ProtoId { raw: vm.get_prop_readonly(reg, vm.atoms.intern("__ext_trampoline_2__")).as_i32().to_u32() }
+            let proto_id = vm.heap.closures[ci.to_u64()].proto
+            if (proto_id == t1_pid || proto_id == t2_pid) && vm.heap.closures[ci.to_u64()].upvalues.len() == 2 {
+                let u0 = vm.heap.closures[ci.to_u64()].upvalues[0]
+                let u1 = vm.heap.closures[ci.to_u64()].upvalues[1]
+                let nfn_val = vm.heap.upvalues[u0.raw.to_u64()].data.closed
+                let state_val = vm.heap.upvalues[u1.raw.to_u64()].data.closed
+                let a0 = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+                let a1 = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+                return ext_call(mut vm, nfn_val, this_val, [state_val, a0, a1])
+            }
+            match vm.call_js_function(callee, this_val, args) {
+                .Done(v) => .Ok(v)
+                .Throw(e) => .Err(e)
+                .HostCall { .. } => ext_type_err(mut vm, "Unexpected host call inside builtin")
+            }
+        }
+        _ => ext_type_err(mut vm, "Object is not callable")
+    }
+}
+
+/// Drains `vm.microtasks` using `ext_call`, useful both standalone and in tests.
+pub fn ext_drain_microtasks(mut vm: Vm) -> Result<JsValue, JsValue> {
+    while vm.microtasks.len() > 0 {
+        let task = vm.microtasks.pop_front()
+        match task {
+            .Some(mt) => {
+                let res = ext_call(mut vm, mt.callee, mt.this_val, mt.args.view_of())
+                if res is .Err(e) {
+                    return .Err(e)
+                }
+            }
+            .None => break
+        }
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+/// Collects own enumerable string keys of `obj_id` in ES2024 `OwnPropertyKeys` order:
+/// ascending canonical array indices first, then non-index string keys in insertion order.
+priv fn ext_own_enumerable_keys(mut vm: Vm, obj_id: ObjId) -> Vec<str> {
+    let idx_keys: Vec<u32> = []
+    let str_keys: Vec<str> = []
+    let oidx = obj_id.raw.to_u64()
+    if vm.heap.objects[oidx].obj.kind is .Array(ai) {
+        let alen = vm.heap.arrays[ai.to_u64()].elems.len()
+        for i in 0..alen {
+            if !vm.heap.arrays[ai.to_u64()].elems[i].is_empty() {
+                idx_keys.push(i.to_u32())
+            }
+        }
+    }
+    if vm.heap.objects[oidx].obj.kind is .TypedArray(ti) {
+        let len = vm.heap.typed_arrays[ti.to_u64()].length.to_u64()
+        for i in 0..len {
+            idx_keys.push(i.to_u32())
+        }
+    }
+    let atoms: Vec<vein_core.AtomId> = []
+    if !vm.heap.objects[oidx].obj.is_dict {
+        let sh = vm.heap.objects[oidx].obj.shape
+        let ks = vm.heap.shapes.collect_keys(sh)
+        for i in 0..ks.len() {
+            if vm.heap.shapes.lookup(sh, ks[i]) is .Some(info) {
+                if (info.attrs & ATTR_ENUMERABLE) != 0 {
+                    atoms.push(ks[i])
+                }
+            }
+        }
+    } else {
+        let dlen = vm.heap.objects[oidx].obj.dict.len()
+        for i in 0..dlen {
+            let e = vm.heap.objects[oidx].obj.dict[i]
+            if (e.attrs & ATTR_ENUMERABLE) != 0 {
+                atoms.push(e.key)
+            }
+        }
+    }
+    for i in 0..atoms.len() {
+        let s = ext_copy_str(vm.atoms.get(atoms[i]))
+        if s.starts_with("@@sym:") {
+            continue
+        }
+        if parse_array_index(s) is .Some(num_idx) {
+            idx_keys.push(num_idx)
+        } else {
+            str_keys.push(move s)
+        }
+    }
+    for i in 1..idx_keys.len() {
+        let cur = idx_keys[i]
+        let j = i
+        while j > 0 && idx_keys[j - 1] > cur {
+            idx_keys[j] = idx_keys[j - 1]
+            j -= 1
+        }
+        idx_keys[j] = cur
+    }
+    let out: Vec<str> = Vec.with_capacity(idx_keys.len() + str_keys.len())
+    for i in 0..idx_keys.len() {
+        if i == 0 || idx_keys[i] != idx_keys[i - 1] {
+            out.push("${idx_keys[i]}")
+        }
+    }
+    for i in 0..str_keys.len() {
+        out.push(ext_copy_str(str_keys[i]))
+    }
+    out
+}
+
+/// Converts a `JsValue` (including BigInt/Symbol) to a canonical property key string.
+priv fn ext_to_prop_key(vm: Vm, v: JsValue) -> str {
+    if v.is_sym() {
+        let sid = v.as_sym()
+        let idx = sid.raw.to_u64()
+        let desc = if idx < vm.heap.symbols.len() {
+            match vm.heap.symbols[idx].data.desc {
+                .Some(d) => vm.heap.strings[d.raw.to_u64()].s.to_utf8()
+                .None => ""
+            }
+        } else { "" }
+        return "@@sym:${sid.raw}:$desc"
+    }
+    if v.is_bigint() {
+        return bigint_to_string_radix(vm, v.as_bigint(), 10)
+    }
+    vm.to_utf8(v)
+}
+
+/// Reads numeric element `idx` on `obj` propagating getter and Proxy traps.
+priv fn ext_get_elem_checked(mut vm: Vm, obj: JsValue, idx: u64) -> Result<JsValue, JsValue> {
+    if !obj.is_obj() { return .Ok(JS_UNDEFINED) }
+    let oid = obj.as_obj()
+    let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+    match kind {
+        .Array(ai) => {
+            let elen = vm.heap.arrays[ai.to_u64()].elems.len()
+            if idx < elen {
+                let v = vm.heap.arrays[ai.to_u64()].elems[idx]
+                if !v.is_empty() { return .Ok(v) }
+            }
+            let atom = vm.atoms.intern("$idx")
+            vm.get_prop_checked(obj, oid, atom)
+        }
+        .TypedArray(ti) => {
+            if idx < vm.heap.typed_arrays[ti.to_u64()].length.to_u64() {
+                .Ok(typed_array_get_elem(mut vm, ti, idx.to_u32()))
+            } else {
+                .Ok(JS_UNDEFINED)
+            }
+        }
+        .Proxy(pxi) => {
+            let kstr = vm.alloc_string("$idx")
+            proxy_get(mut vm, pxi, JsValue.from_str(kstr), obj)
+        }
+        _ => {
+            let atom = vm.atoms.intern("$idx")
+            vm.get_prop_checked(obj, oid, atom)
+        }
+    }
+}
+
+/// ECMA-262 §7.4.6 `IteratorClose` for abrupt completions (swallows close errors so original error wins).
+priv fn ext_iterator_close_abrupt(mut vm: Vm, iter_obj: JsValue) {
+    if !iter_obj.is_obj() { return }
+    let ret_atom = vm.atoms.intern("return")
+    let ret_fn = match vm.get_prop_checked(iter_obj, iter_obj.as_obj(), ret_atom) {
+        .Ok(v) => v
+        .Err(_) => return
+    }
+    if ret_fn.is_nullish() { return }
+    if ext_is_callable(vm, ret_fn) {
+        let _ = ext_call(mut vm, ret_fn, iter_obj, [])
+    }
+}
+
+/// Collects elements from any iterable JS value (Array, Set, Map, String, TypedArray, or custom iterator).
+priv fn ext_collect_iterable(mut vm: Vm, iterable: JsValue) -> Result<Vec<JsValue>, JsValue> {
+    if iterable.is_nullish() {
+        return ext_type_err(mut vm, "Value is not iterable")
+    }
+    if iterable.is_str() {
+        let sid = iterable.as_str()
+        let n = vm.heap.strings[sid.raw.to_u64()].s.len()
+        let out: Vec<JsValue> = Vec.with_capacity(n)
+        let i: u64 = 0
+        while i < n {
+            let cu = vm.heap.strings[sid.raw.to_u64()].s.char_code_at(i) ?? 0u16
+            if cu >= 0xd800u16 && cu <= 0xdbffu16 && i + 1 < n {
+                let lo = vm.heap.strings[sid.raw.to_u64()].s.char_code_at(i + 1) ?? 0u16
+                if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
+                    let s = JsString.from_utf16([cu, lo])
+                    let id = vm.alloc_js_string(move s)
+                    out.push(JsValue.from_str(id))
+                    i += 2
+                    continue
+                }
+            }
+            let s = JsString.from_utf16([cu])
+            let id = vm.alloc_js_string(move s)
+            out.push(JsValue.from_str(id))
+            i += 1
+        }
+        return .Ok(move out)
+    }
+    if !iterable.is_obj() {
+        return ext_type_err(mut vm, "Value is not iterable")
+    }
+    let oid = iterable.as_obj()
+    let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+    let iter_sym = ext_get_well_known_sym(mut vm, "iterator")
+    let sym_key = ext_to_prop_key(vm, JsValue.from_sym(iter_sym))
+    let sym_atom = vm.atoms.intern(sym_key)
+    let iter_method = match vm.get_prop_checked(iterable, oid, sym_atom) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let has_custom_iter = iter_method.is_obj() && !(vm.heap.objects[iter_method.as_obj().raw.to_u64()].obj.kind is .NativeFn(_))
+    if !has_custom_iter {
+        match kind {
+            .Array(ai) => {
+                if iter_method.is_nullish() && vm.has_prop(oid, sym_atom) {
+                    return ext_type_err(mut vm, "Array is not iterable")
+                }
+                let alen = vm.heap.arrays[ai.to_u64()].length.to_u64()
+                let out: Vec<JsValue> = Vec.with_capacity(alen)
+                for i in 0..alen {
+                    let v = match ext_get_elem_checked(mut vm, iterable, i) {
+                        .Ok(x) => x
+                        .Err(e) => return .Err(e)
+                    }
+                    out.push(v)
+                }
+                return .Ok(move out)
+            }
+            .Set(si) => {
+                let vlen = vm.heap.sets[si.to_u64()].values.len()
+                let out: Vec<JsValue> = []
+                for i in 0..vlen {
+                    let v = vm.heap.sets[si.to_u64()].values[i]
+                    if !v.is_empty() { out.push(v) }
+                }
+                return .Ok(move out)
+            }
+            .Map(mi) => {
+                let elen = vm.heap.maps[mi.to_u64()].entries.len()
+                let out: Vec<JsValue> = []
+                for i in 0..elen {
+                    let pair = vm.heap.maps[mi.to_u64()].entries[i]
+                    if !pair.0.is_empty() {
+                        let arr = vm.alloc_array([pair.0, pair.1])
+                        out.push(JsValue.from_obj(arr))
+                    }
+                }
+                return .Ok(move out)
+            }
+            .TypedArray(ti) => {
+                let len = vm.heap.typed_arrays[ti.to_u64()].length
+                let out: Vec<JsValue> = Vec.with_capacity(len.to_u64())
+                for i in 0..len {
+                    let v = typed_array_get_elem(mut vm, ti, i)
+                    out.push(v)
+                }
+                return .Ok(move out)
+            }
+            _ => {}
+        }
+    }
+    if ext_is_callable(vm, iter_method) {
+        let iter_obj = match ext_call(mut vm, iter_method, iterable, []) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if !iter_obj.is_obj() {
+            return ext_type_err(mut vm, "Iterator result is not an object")
+        }
+        let next_fn = match vm.get_prop_checked(iter_obj, iter_obj.as_obj(), vein_core.ATOM_NEXT) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if !ext_is_callable(vm, next_fn) {
+            return ext_type_err(mut vm, "Iterator has no next() method")
+        }
+        let out: Vec<JsValue> = []
+        let guard: u32 = 0
+        while guard < 100_000 {
+            guard += 1
+            let step = match ext_call(mut vm, next_fn, iter_obj, []) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if !step.is_obj() {
+                return ext_type_err(mut vm, "Iterator result is not an object")
+            }
+            let done = match vm.get_prop_checked(step, step.as_obj(), vein_core.ATOM_DONE) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if vm.to_bool(done) {
+                break
+            }
+            let val = match vm.get_prop_checked(step, step.as_obj(), vein_core.ATOM_VALUE) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            out.push(val)
+        }
+        return .Ok(move out)
+    }
+    ext_type_err(mut vm, "Object is not iterable")
+}
+
+// ============================================================================
+// Public Entry Points for `vm.blood` / `builtins_init.blood`
+// ============================================================================
+
+/// Installs all Extended ES2024 Builtins (JSON, RegExp, Promise, Map, Set, WeakMap,
+/// WeakSet, Symbol, BigInt, Date, Proxy, Reflect, ArrayBuffer, DataView, TypedArrays)
+/// onto `vm.global_obj`.
+pub fn init_ext_builtins(mut vm: Vm) {
+    let _ = ext_ensure_intrinsics(mut vm)
+    init_symbol_builtin(mut vm)
+    init_bigint_builtin(mut vm)
+    init_json_builtin(mut vm)
+    init_regexp_builtin(mut vm)
+    init_promise_builtin(mut vm)
+    init_collections_builtins(mut vm)
+    init_date_builtin(mut vm)
+    init_proxy_reflect_builtins(mut vm)
+    init_typedarray_builtins(mut vm)
+}
+
+/// Dispatches any Extended ES2024 Builtin (`fn_id` in `1000..9999`).
+pub fn dispatch_ext_builtin(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if fn_id >= 1000 && fn_id < 1100 {
+        return dispatch_json_builtin(mut vm, fn_id, this_val, args)
+    }
+    if fn_id >= 1100 && fn_id < 1200 {
+        return dispatch_regexp_builtin(mut vm, fn_id, this_val, args)
+    }
+    if fn_id >= 1200 && fn_id < 1300 {
+        return dispatch_promise_builtin(mut vm, fn_id, this_val, args)
+    }
+    if fn_id >= 1300 && fn_id < 1700 {
+        return dispatch_collections_builtin(mut vm, fn_id, this_val, args)
+    }
+    if fn_id >= 1700 && fn_id < 1900 {
+        return dispatch_typedarray_builtin(mut vm, fn_id, this_val, args)
+    }
+    ext_type_err(mut vm, "Unknown extended builtin #$fn_id")
+}

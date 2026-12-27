@@ -1,0 +1,163 @@
+/// Browser session history stack (`window.history` + back/forward/pushState/replaceState).
+namespace vein_browser
+
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub url: str
+    pub title: str
+    pub state_json: str
+    pub scroll_x: f32
+    pub scroll_y: f32
+}
+
+pub struct SessionHistory {
+    pub entries: Vec<HistoryEntry>
+    pub index: u64
+}
+
+priv fn own_hist_str(s: str) -> str from {} {
+    let b: [u8] = s
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+/// Creates a new session history seeded with `initial_url`.
+pub fn SessionHistory.new(initial_url: str) -> SessionHistory {
+    let entries: Vec<HistoryEntry> = [
+        HistoryEntry {
+            url: own_hist_str(initial_url)
+            title: ""
+            state_json: "null"
+            scroll_x: 0.0
+            scroll_y: 0.0
+        }
+    ]
+    SessionHistory { entries, index: 0u64 }
+}
+
+pub fn SessionHistory.length(h: SessionHistory) -> u64 {
+    h.entries.len()
+}
+
+pub fn SessionHistory.current_url(h: SessionHistory) -> view str from { h } {
+    if h.index < h.entries.len() {
+        let .Some(e) = h.entries.get_view(h.index) else { return "" }
+        e.url
+    } else {
+        ""
+    }
+}
+
+pub fn SessionHistory.current_state_json(h: SessionHistory) -> view str from { h } {
+    if h.index < h.entries.len() {
+        let .Some(e) = h.entries.get_view(h.index) else { return "null" }
+        e.state_json
+    } else {
+        "null"
+    }
+}
+
+pub fn SessionHistory.can_go_back(h: SessionHistory) -> bool {
+    h.index > 0u64
+}
+
+pub fn SessionHistory.can_go_forward(h: SessionHistory) -> bool {
+    h.index + 1u64 < h.entries.len()
+}
+
+priv fn resolve_against(base_url: str, next_url: str) -> str from {} {
+    let nb: [u8] = next_url
+    if nb.len() == 0u64 {
+        return own_hist_str(base_url)
+    }
+    let parsed_base: Option<vein_core.Url> = try vein_core.Url.parse(base_url)
+    if parsed_base is .Some(bu) {
+        let resolved: Option<vein_core.Url> = try bu.resolve_relative(next_url)
+        if resolved is .Some(ru) {
+            return ru.to_str()
+        }
+    }
+    own_hist_str(next_url)
+}
+
+/// Navigates to a new document URL, discarding any forward entries.
+pub fn SessionHistory.navigate(mut h: SessionHistory, url: str, title: str) {
+    let resolved = resolve_against(h.current_url(), url)
+    if h.index + 1u64 < h.entries.len() {
+        h.entries.truncate(h.index + 1u64)
+    }
+    h.entries.push(HistoryEntry {
+        url: resolved
+        title: own_hist_str(title)
+        state_json: "null"
+        scroll_x: 0.0
+        scroll_y: 0.0
+    })
+    h.index = h.entries.len() - 1u64
+}
+
+/// Implements `history.pushState(state, unused, url)`.
+pub fn SessionHistory.push_state(mut h: SessionHistory, state_json: str, title: str, url: str) {
+    let resolved = resolve_against(h.current_url(), url)
+    if h.index + 1u64 < h.entries.len() {
+        h.entries.truncate(h.index + 1u64)
+    }
+    h.entries.push(HistoryEntry {
+        url: resolved
+        title: own_hist_str(title)
+        state_json: own_hist_str(state_json)
+        scroll_x: 0.0
+        scroll_y: 0.0
+    })
+    h.index = h.entries.len() - 1u64
+}
+
+/// Implements `history.replaceState(state, unused, url)`.
+pub fn SessionHistory.replace_state(mut h: SessionHistory, state_json: str, title: str, url: str) {
+    let resolved = resolve_against(h.current_url(), url)
+    let st = own_hist_str(state_json)
+    let ti = own_hist_str(title)
+    if h.index < h.entries.len() {
+        h.entries[h.index].url = move resolved
+        h.entries[h.index].title = move ti
+        h.entries[h.index].state_json = move st
+    }
+}
+
+/// Moves backward by 1 entry if possible. Returns `true` if the active entry changed.
+pub fn SessionHistory.back(mut h: SessionHistory) -> bool {
+    if h.index == 0u64 {
+        return false
+    }
+    h.index -= 1u64
+    true
+}
+
+/// Moves forward by 1 entry if possible. Returns `true` if the active entry changed.
+pub fn SessionHistory.forward(mut h: SessionHistory) -> bool {
+    if h.index + 1u64 >= h.entries.len() {
+        return false
+    }
+    h.index += 1u64
+    true
+}
+
+/// Moves by relative signed `delta` entries (`history.go(delta)`). Returns `true` if valid & moved.
+pub fn SessionHistory.go(mut h: SessionHistory, delta: i32) -> bool {
+    if delta == 0i32 || h.entries.len() == 0u64 {
+        return false
+    }
+    let next_i = h.index.to_i64() + delta.to_i64()
+    if next_i < 0i64 || next_i >= h.entries.len().to_i64() {
+        return false
+    }
+    h.index = next_i.to_u64()
+    true
+}
+
+/// Updates saved scroll position for the active history entry.
+pub fn SessionHistory.set_scroll(mut h: SessionHistory, scroll_x: f32, scroll_y: f32) {
+    if h.index < h.entries.len() {
+        h.entries[h.index].scroll_x = scroll_x
+        h.entries[h.index].scroll_y = scroll_y
+    }
+}

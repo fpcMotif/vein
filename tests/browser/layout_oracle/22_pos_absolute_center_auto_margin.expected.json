@@ -1,0 +1,89 @@
+{
+  "viewport": {
+    "width": 800,
+    "height": 600
+  },
+  "elements": [
+    {
+      "id": "cb",
+      "tag": "div",
+      "rect": {
+        "x": 0,
+        "y": 0,
+        "width": 400,
+        "height": 300
+      },
+      "style": {
+        "display": "block",
+        "position": "relative",
+        "boxSizing": "content-box",
+        "width": "400px",
+        "height": "300px",
+        "marginTop": "0px",
+        "marginRight": "0px",
+        "marginBottom": "0px",
+        "marginLeft": "0px",
+        "paddingTop": "0px",
+        "paddingRight": "0px",
+        "paddingBottom": "0px",
+        "paddingLeft": "0px",
+        "borderTopWidth": "0px",
+        "borderRightWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderLeftWidth": "0px",
+        "zIndex": "auto",
+        "opacity": "1",
+        "visibility": "visible",
+        "overflowX": "visible",
+        "overflowY": "visible",
+        "flexDirection": "row",
+        "flexWrap": "nowrap",
+        "justifyContent": "normal",
+        "alignItems": "normal",
+        "color": "rgb(0, 0, 0)",
+        "backgroundColor": "rgba(0, 0, 0, 0)"
+      }
+    },
+    {
+      "id": "mid",
+      "tag": "div",
+      "rect": {
+        "x": 140,
+        "y": 110,
+        "width": 120,
+        "height": 80
+      },
+      "style": {
+        "display": "block",
+        "position": "absolute",
+        "boxSizing": "content-box",
+        "width": "120px",
+        "height": "80px",
+        "marginTop": "110px",
+        "marginRight": "140px",
+        "marginBottom": "110px",
+        "marginLeft": "140px",
+        "paddingTop": "0px",
+        "paddingRight": "0px",
+        "paddingBottom": "0px",
+        "paddingLeft": "0px",
+        "borderTopWidth": "0px",
+        "borderRightWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderLeftWidth": "0px",
+        "zIndex": "auto",
+        "opacity": "1",
+        "visibility": "visible",
+        "overflowX": "visible",
+        "overflowY": "visible",
+        "flexDirection": "row",
+        "flexWrap": "nowrap",
+        "justifyContent": "normal",
+        "alignItems": "normal",
+        "color": "rgb(0, 0, 0)",
+        "backgroundColor": "rgba(0, 0, 0, 0)"
+      }
+    }
+  ],
+  "fixture": "22_pos_absolute_center_auto_margin.html"
+}

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>innerHTML, outerHTML, textContent</title>
+
+</head>
+<body>
+<div id="host"></div>
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+const h = document.getElementById("host");
+h.innerHTML = '<p class="a">Hello <b>world</b> &amp; &lt;all&gt;</p><br><img src="a.png">';
+assertEq("child count", h.childNodes.length, 3);
+assertEq("textContent", h.textContent, "Hello world & <all>");
+assertEq("first outerHTML", h.firstChild.outerHTML, '<p class="a">Hello <b>world</b> &amp; &lt;all&gt;</p>');
+assertEq("void br", h.childNodes[1].outerHTML, "<br>");
+assertEq("void img", h.childNodes[2].outerHTML, '<img src="a.png">');
+
+h.textContent = "<span>not html</span>";
+assertEq("textContent escapes", h.childNodes.length, 1);
+assertEq("innerHTML escaped", h.innerHTML, "&lt;span&gt;not html&lt;/span&gt;");
+
+h.innerHTML = "<p>one<p>two";
+assertEq("implicit p close", h.innerHTML, "<p>one</p><p>two</p>");
+console.log("DONE");
+
+</script>
+</body>
+</html>

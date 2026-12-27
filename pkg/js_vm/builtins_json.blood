@@ -1,0 +1,1132 @@
+/// Spec-faithful RFC 8259 & ES2024 `JSON.parse` and `JSON.stringify`.
+namespace vein_js_vm
+
+// ============================================================================
+// Initialization & Dispatch
+// ============================================================================
+
+priv fn init_json_builtin(mut vm: Vm) {
+    let json_obj = vm.alloc_object()
+    ext_define_method_len(mut vm, json_obj, "parse", FN_JSON_PARSE, 2)
+    ext_define_method_len(mut vm, json_obj, "stringify", FN_JSON_STRINGIFY, 3)
+    ext_define_method_len(mut vm, json_obj, "rawJSON", FN_JSON_RAW_JSON, 1)
+    ext_define_method_len(mut vm, json_obj, "isRawJSON", FN_JSON_IS_RAW_JSON, 1)
+    // JSON[Symbol.toStringTag] = "JSON" { writable: false, enumerable: false, configurable: true }
+    let tag_sym = ext_get_well_known_sym(mut vm, "toStringTag")
+    let tag_key = ext_to_prop_key(vm, JsValue.from_sym(tag_sym))
+    let json_str = vm.alloc_string("JSON")
+    vm.define_prop(json_obj, vm.atoms.intern(tag_key), JsValue.from_str(json_str), ATTR_CONFIGURABLE)
+    ext_set_global_builtin(mut vm, "JSON", JsValue.from_obj(json_obj))
+}
+
+priv fn dispatch_json_builtin(mut vm: Vm, fn_id: u32, _this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match fn_id {
+        FN_JSON_PARSE => json_parse_builtin(mut vm, args)
+        FN_JSON_STRINGIFY => json_stringify_builtin(mut vm, args)
+        FN_JSON_RAW_JSON => json_raw_json_builtin(mut vm, args)
+        FN_JSON_IS_RAW_JSON => json_is_raw_json_builtin(vm, args)
+        _ => ext_type_err(mut vm, "Unknown JSON builtin")
+    }
+}
+
+priv fn json_is_raw_json_obj(vm: Vm, v: JsValue) -> bool {
+    if !v.is_obj() { return false }
+    let oid = v.as_obj()
+    if vm.heap.objects[oid.raw.to_u64()].obj.kind is .HostObj { kind, .. } {
+        return kind == EXT_RAW_JSON_HOST_KIND
+    }
+    false
+}
+
+priv fn json_is_raw_json_builtin(vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let val = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    .Ok(JsValue.from_bool(json_is_raw_json_obj(vm, val)))
+}
+
+priv fn json_raw_json_builtin(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let arg = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    if arg.is_sym() {
+        return ext_type_err(mut vm, "Cannot convert a Symbol value to a string")
+    }
+    let sid = vm.to_string_val(arg)
+    let units = json_str_to_units(vm, sid)
+    if units.len() == 0 {
+        return ext_syntax_err(mut vm, "JSON.rawJSON cannot be empty")
+    }
+    // Reject leading or trailing JSON whitespace
+    if json_is_ws(units[0]) || json_is_ws(units[units.len() - 1]) {
+        return ext_syntax_err(mut vm, "JSON.rawJSON text cannot have leading or trailing whitespace")
+    }
+    // Must be a JSON primitive (not object `{` or array `[`)
+    if units[0] == 123u16 || units[0] == 91u16 {
+        return ext_syntax_err(mut vm, "JSON.rawJSON cannot represent an object or array")
+    }
+    let parser = JsonParser { units: move units, pos: 0, depth: 0 }
+    let _parsed = match json_parse_value(mut vm, mut parser) {
+        .Ok(v) => v
+        .Err(msg) => return ext_syntax_err(mut vm, msg)
+    }
+    if parser.pos < parser.units.len() {
+        return ext_syntax_err(mut vm, "Unexpected trailing data in JSON.rawJSON")
+    }
+    let obj = vm.heap.alloc_obj(.HostObj { kind: EXT_RAW_JSON_HOST_KIND, handle: 0 }, .None)
+    vm.define_prop(obj, vm.atoms.intern("rawJSON"), JsValue.from_str(sid), ATTR_ENUMERABLE)
+    vm.heap.objects[obj.raw.to_u64()].obj.extensible = false
+    .Ok(JsValue.from_obj(obj))
+}
+
+// ============================================================================
+// JSON.parse (RFC 8259 strict parser + optional reviver)
+// ============================================================================
+
+priv const JSON_MAX_DEPTH: u32 = 512
+
+priv struct JsonParser {
+    pub units: Vec<u16>
+    pub pos: u64
+    pub depth: u32
+}
+
+priv fn json_is_ws(u: u16) -> bool {
+    u == 0x20u16 || u == 0x09u16 || u == 0x0au16 || u == 0x0du16
+}
+
+priv fn json_skip_ws(mut p: JsonParser) {
+    while p.pos < p.units.len() && json_is_ws(p.units[p.pos]) {
+        p.pos += 1
+    }
+}
+
+priv fn json_hex_val(u: u16) -> Option<u32> {
+    if u >= 48u16 && u <= 57u16 { return .Some((u - 48u16).to_u32()) }
+    if u >= 65u16 && u <= 70u16 { return .Some((u - 55u16).to_u32()) }
+    if u >= 97u16 && u <= 102u16 { return .Some((u - 87u16).to_u32()) }
+    .None
+}
+
+priv fn json_parse_string_raw(mut p: JsonParser) -> Result<JsString, str> {
+    if p.pos >= p.units.len() || p.units[p.pos] != 34u16 {
+        return .Err("Expected '\"' at start of JSON string")
+    }
+    p.pos += 1
+    let out: Vec<u16> = []
+    while p.pos < p.units.len() {
+        let c = p.units[p.pos]
+        p.pos += 1
+        if c == 34u16 {
+            return .Ok(JsString.from_utf16(out.view_of()))
+        }
+        if c < 0x20u16 {
+            return .Err("Unescaped control character in JSON string")
+        }
+        if c == 92u16 {
+            if p.pos >= p.units.len() {
+                return .Err("Unterminated escape sequence in JSON string")
+            }
+            let esc = p.units[p.pos]
+            p.pos += 1
+            if esc == 34u16 { out.push(34u16) }
+            else if esc == 92u16 { out.push(92u16) }
+            else if esc == 47u16 { out.push(47u16) }
+            else if esc == 98u16 { out.push(8u16) }
+            else if esc == 102u16 { out.push(12u16) }
+            else if esc == 110u16 { out.push(10u16) }
+            else if esc == 114u16 { out.push(13u16) }
+            else if esc == 116u16 { out.push(9u16) }
+            else if esc == 117u16 {
+                if p.pos + 4 > p.units.len() {
+                    return .Err("Incomplete \\uXXXX escape in JSON string")
+                }
+                let .Some(h0) = json_hex_val(p.units[p.pos]) else { return .Err("Invalid hex digit in \\u escape") }
+                let .Some(h1) = json_hex_val(p.units[p.pos + 1]) else { return .Err("Invalid hex digit in \\u escape") }
+                let .Some(h2) = json_hex_val(p.units[p.pos + 2]) else { return .Err("Invalid hex digit in \\u escape") }
+                let .Some(h3) = json_hex_val(p.units[p.pos + 3]) else { return .Err("Invalid hex digit in \\u escape") }
+                p.pos += 4
+                let code = ((h0 << 12) | (h1 << 8) | (h2 << 4) | h3).to_u16()
+                out.push(code)
+            } else {
+                return .Err("Invalid escape character in JSON string")
+            }
+        } else {
+            out.push(c)
+        }
+    }
+    .Err("Unterminated JSON string")
+}
+
+priv fn json_parse_number(mut p: JsonParser) -> Result<JsValue, str> {
+    let start = p.pos
+    let buf = std.bytes.Bytes.with_capacity(24)
+    if p.pos < p.units.len() && p.units[p.pos] == 45u16 {
+        buf.push_byte(45)
+        p.pos += 1
+    }
+    if p.pos >= p.units.len() {
+        return .Err("Unexpected end of JSON number")
+    }
+    let first = p.units[p.pos]
+    if first == 48u16 {
+        buf.push_byte(48)
+        p.pos += 1
+        // Reject leading zero followed by another digit
+        if p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 57u16 {
+            return .Err("Leading zero in JSON number")
+        }
+    } else if first >= 49u16 && first <= 57u16 {
+        while p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 57u16 {
+            buf.push_byte(p.units[p.pos].to_u8())
+            p.pos += 1
+        }
+    } else {
+        return .Err("Invalid JSON number")
+    }
+    // Optional fraction
+    if p.pos < p.units.len() && p.units[p.pos] == 46u16 {
+        buf.push_byte(46)
+        p.pos += 1
+        if p.pos >= p.units.len() || p.units[p.pos] < 48u16 || p.units[p.pos] > 57u16 {
+            return .Err("Expected digit after decimal point in JSON number")
+        }
+        while p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 57u16 {
+            buf.push_byte(p.units[p.pos].to_u8())
+            p.pos += 1
+        }
+    }
+    // Optional exponent
+    if p.pos < p.units.len() && (p.units[p.pos] == 101u16 || p.units[p.pos] == 69u16) {
+        buf.push_byte(p.units[p.pos].to_u8())
+        p.pos += 1
+        if p.pos < p.units.len() && (p.units[p.pos] == 43u16 || p.units[p.pos] == 45u16) {
+            buf.push_byte(p.units[p.pos].to_u8())
+            p.pos += 1
+        }
+        if p.pos >= p.units.len() || p.units[p.pos] < 48u16 || p.units[p.pos] > 57u16 {
+            return .Err("Expected digit in JSON number exponent")
+        }
+        while p.pos < p.units.len() && p.units[p.pos] >= 48u16 && p.units[p.pos] <= 57u16 {
+            buf.push_byte(p.units[p.pos].to_u8())
+            p.pos += 1
+        }
+    }
+    let _ = start
+    let num_str = std.bytes.Bytes.into_str(move buf) ?? ""
+    let parsed: Option<f64> = try std.num.parse_f64(num_str)
+    match parsed {
+        .Some(v) => .Ok(JsValue.from_number(v))
+        .None => .Err("Failed to parse JSON number")
+    }
+}
+
+priv fn json_match_literal(mut p: JsonParser, lit: [u8]) -> bool {
+    if p.pos + lit.len() > p.units.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if p.units[p.pos + i] != lit[i].to_u16() {
+            return false
+        }
+    }
+    p.pos += lit.len()
+    true
+}
+
+priv fn json_parse_value(mut vm: Vm, mut p: JsonParser) -> Result<JsValue, str> {
+    json_skip_ws(mut p)
+    if p.pos >= p.units.len() {
+        return .Err("Unexpected end of JSON input")
+    }
+    let c = p.units[p.pos]
+    if c == 34u16 {
+        let s = match json_parse_string_raw(mut p) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let sid = vm.alloc_js_string(move s)
+        return .Ok(JsValue.from_str(sid))
+    }
+    if c == 123u16 {
+        return json_parse_object(mut vm, mut p)
+    }
+    if c == 91u16 {
+        return json_parse_array(mut vm, mut p)
+    }
+    if c == 116u16 {
+        if json_match_literal(mut p, [116, 114, 117, 101]) {
+            return .Ok(JS_TRUE)
+        }
+        return .Err("Unexpected token in JSON")
+    }
+    if c == 102u16 {
+        if json_match_literal(mut p, [102, 97, 108, 115, 101]) {
+            return .Ok(JS_FALSE)
+        }
+        return .Err("Unexpected token in JSON")
+    }
+    if c == 110u16 {
+        if json_match_literal(mut p, [110, 117, 108, 108]) {
+            return .Ok(JS_NULL)
+        }
+        return .Err("Unexpected token in JSON")
+    }
+    if c == 45u16 || (c >= 48u16 && c <= 57u16) {
+        return json_parse_number(mut p)
+    }
+    .Err("Unexpected character in JSON")
+}
+
+priv fn json_parse_array(mut vm: Vm, mut p: JsonParser) -> Result<JsValue, str> {
+    if p.depth >= JSON_MAX_DEPTH {
+        return .Err("JSON nesting depth exceeded")
+    }
+    p.depth += 1
+    p.pos += 1 // consume '['
+    json_skip_ws(mut p)
+    let arr = vm.alloc_array([])
+    vm.push_temp_root(JsValue.from_obj(arr))
+    let .Array(ai) = vm.heap.objects[arr.raw.to_u64()].obj.kind else {
+        vm.pop_temp_root()
+        return .Err("Internal array allocation error")
+    }
+    if p.pos < p.units.len() && p.units[p.pos] == 93u16 {
+        p.pos += 1
+        p.depth -= 1
+        vm.pop_temp_root()
+        return .Ok(JsValue.from_obj(arr))
+    }
+    loop {
+        let elem = match json_parse_value(mut vm, mut p) {
+            .Ok(v) => v
+            .Err(e) => {
+                vm.pop_temp_root()
+                return .Err(e)
+            }
+        }
+        vm.heap.arrays[ai.to_u64()].elems.push(elem)
+        vm.heap.arrays[ai.to_u64()].length += 1
+        json_skip_ws(mut p)
+        if p.pos >= p.units.len() {
+            vm.pop_temp_root()
+            return .Err("Unterminated JSON array")
+        }
+        let next = p.units[p.pos]
+        if next == 93u16 {
+            p.pos += 1
+            p.depth -= 1
+            vm.pop_temp_root()
+            return .Ok(JsValue.from_obj(arr))
+        }
+        if next != 44u16 {
+            vm.pop_temp_root()
+            return .Err("Expected ',' or ']' in JSON array")
+        }
+        p.pos += 1
+        json_skip_ws(mut p)
+        if p.pos < p.units.len() && p.units[p.pos] == 93u16 {
+            vm.pop_temp_root()
+            return .Err("Trailing comma in JSON array")
+        }
+    }
+}
+
+priv fn json_parse_object(mut vm: Vm, mut p: JsonParser) -> Result<JsValue, str> {
+    if p.depth >= JSON_MAX_DEPTH {
+        return .Err("JSON nesting depth exceeded")
+    }
+    p.depth += 1
+    p.pos += 1 // consume '{'
+    json_skip_ws(mut p)
+    let obj = vm.alloc_object()
+    vm.push_temp_root(JsValue.from_obj(obj))
+    if p.pos < p.units.len() && p.units[p.pos] == 125u16 {
+        p.pos += 1
+        p.depth -= 1
+        vm.pop_temp_root()
+        return .Ok(JsValue.from_obj(obj))
+    }
+    loop {
+        json_skip_ws(mut p)
+        if p.pos >= p.units.len() || p.units[p.pos] != 34u16 {
+            vm.pop_temp_root()
+            return .Err("Expected string property key in JSON object")
+        }
+        let key_js = match json_parse_string_raw(mut p) {
+            .Ok(v) => v
+            .Err(e) => {
+                vm.pop_temp_root()
+                return .Err(e)
+            }
+        }
+        let key_utf8 = key_js.to_utf8()
+        json_skip_ws(mut p)
+        if p.pos >= p.units.len() || p.units[p.pos] != 58u16 {
+            vm.pop_temp_root()
+            return .Err("Expected ':' after property name in JSON object")
+        }
+        p.pos += 1
+        let val = match json_parse_value(mut vm, mut p) {
+            .Ok(v) => v
+            .Err(e) => {
+                vm.pop_temp_root()
+                return .Err(e)
+            }
+        }
+        let atom = vm.atoms.intern(key_utf8)
+        vm.define_prop(obj, atom, val, ATTR_DEFAULT)
+        json_skip_ws(mut p)
+        if p.pos >= p.units.len() {
+            vm.pop_temp_root()
+            return .Err("Unterminated JSON object")
+        }
+        let next = p.units[p.pos]
+        if next == 125u16 {
+            p.pos += 1
+            p.depth -= 1
+            vm.pop_temp_root()
+            return .Ok(JsValue.from_obj(obj))
+        }
+        if next != 44u16 {
+            vm.pop_temp_root()
+            return .Err("Expected ',' or '}' in JSON object")
+        }
+        p.pos += 1
+        json_skip_ws(mut p)
+        if p.pos < p.units.len() && p.units[p.pos] == 125u16 {
+            vm.pop_temp_root()
+            return .Err("Trailing comma in JSON object")
+        }
+    }
+}
+
+priv fn json_is_array_checked(mut vm: Vm, val: JsValue) -> Result<bool, JsValue> {
+    if !val.is_obj() { return .Ok(false) }
+    let depth: u32 = 0
+    loop (oid: ObjId = val.as_obj()) {
+        if depth > 64 { break .Ok(false) }
+        match vm.heap.objects[oid.raw.to_u64()].obj.kind {
+            .Array(_) => break .Ok(true)
+            .Proxy(pxi) => {
+                let pd = vm.heap.proxies[pxi.to_u64()]
+                if pd.revoked {
+                    break ext_type_err(mut vm, "Cannot perform 'isArray' on a proxy that has been revoked")
+                }
+                depth += 1
+                continue(pd.target)
+            }
+            _ => break .Ok(false)
+        }
+    }
+}
+
+priv fn json_delete_prop_checked(mut vm: Vm, oid: ObjId, key_str: str) -> Result<(), JsValue> {
+    let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+    if kind is .Proxy(pxi) {
+        let ks = vm.alloc_string(key_str)
+        let _ = match proxy_delete_property(mut vm, pxi, JsValue.from_str(ks)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if kind is .Array(ai) {
+        if parse_array_index(key_str) is .Some(idx) {
+            let iu = idx.to_u64()
+            if iu < vm.heap.arrays[ai.to_u64()].elems.len() {
+                vm.heap.arrays[ai.to_u64()].elems[iu] = JS_EMPTY
+            }
+        }
+    }
+    let atom = vm.atoms.intern(key_str)
+    let _ = vm.delete_prop(oid, atom)
+    .Ok(())
+}
+
+priv fn json_create_data_prop(mut vm: Vm, oid: ObjId, key_str: str, new_val: JsValue) -> Result<(), JsValue> {
+    let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+    if kind is .Proxy(_) {
+        let ks = vm.alloc_string(key_str)
+        let desc = vm.alloc_object()
+        vm.define_prop(desc, vein_core.ATOM_VALUE, new_val, ATTR_DEFAULT)
+        vm.define_prop(desc, vein_core.ATOM_WRITABLE, JS_TRUE, ATTR_DEFAULT)
+        vm.define_prop(desc, vein_core.ATOM_ENUMERABLE, JS_TRUE, ATTR_DEFAULT)
+        vm.define_prop(desc, vein_core.ATOM_CONFIGURABLE, JS_TRUE, ATTR_DEFAULT)
+        let _ = match reflect_define_property(mut vm, [JsValue.from_obj(oid), JsValue.from_str(ks), JsValue.from_obj(desc)]) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if kind is .Array(ai) {
+        if parse_array_index(key_str) is .Some(idx) {
+            let iu = idx.to_u64()
+            let atom = vm.atoms.intern(key_str)
+            if vm.heap.get_own_prop(oid, atom) is .Some(ex) && (ex.1 & ATTR_CONFIGURABLE) == 0 {
+                return .Ok(())
+            }
+            if iu >= vm.heap.arrays[ai.to_u64()].elems.len() {
+                let need = iu + 1
+                if need > vm.heap.arrays[ai.to_u64()].elems.len() {
+                    let extra = need - vm.heap.arrays[ai.to_u64()].elems.len()
+                    vm.heap.arrays[ai.to_u64()].elems.reserve(extra)
+                    while vm.heap.arrays[ai.to_u64()].elems.len() < need {
+                        vm.heap.arrays[ai.to_u64()].elems.push(JS_EMPTY)
+                    }
+                }
+            }
+            vm.heap.arrays[ai.to_u64()].elems[iu] = new_val
+            if idx + 1 > vm.heap.arrays[ai.to_u64()].length {
+                vm.heap.arrays[ai.to_u64()].length = idx + 1
+            }
+            return .Ok(())
+        }
+    }
+    let atom = vm.atoms.intern(key_str)
+    let existing = vm.heap.get_own_prop(oid, atom)
+    if existing is .None && !vm.heap.objects[oid.raw.to_u64()].obj.extensible {
+        return .Ok(())
+    }
+    if existing is .Some(ex) && (ex.1 & ATTR_CONFIGURABLE) == 0 {
+        return .Ok(())
+    }
+    vm.define_prop(oid, atom, new_val, ATTR_DEFAULT)
+    .Ok(())
+}
+
+/// ECMA-262 §25.5.1.1 `InternalizeJSONProperty(holder, name, reviver)`.
+priv fn json_internalize(mut vm: Vm, holder: ObjId, name: str, reviver: JsValue, depth: u32) -> Result<JsValue, JsValue> {
+    if depth >= JSON_MAX_DEPTH {
+        return ext_range_err(mut vm, "Maximum JSON reviver depth exceeded")
+    }
+    let key_str_id = vm.alloc_string(name)
+    let key_val = JsValue.from_str(key_str_id)
+    let holder_val = JsValue.from_obj(holder)
+    let val = if parse_array_index(name) is .Some(idx) {
+        match ext_get_elem_checked(mut vm, holder_val, idx.to_u64()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        let atom = vm.atoms.intern(name)
+        match vm.get_prop_checked(holder_val, holder, atom) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    if val.is_obj() {
+        let oid = val.as_obj()
+        vm.push_temp_root(val)
+        let is_arr = match json_is_array_checked(mut vm, val) {
+            .Ok(b) => b
+            .Err(e) => {
+                vm.pop_temp_root()
+                return .Err(e)
+            }
+        }
+        if is_arr {
+            let len_val = match vm.get_prop_checked(val, oid, vein_core.ATOM_LENGTH) {
+                .Ok(v) => v
+                .Err(e) => {
+                    vm.pop_temp_root()
+                    return .Err(e)
+                }
+            }
+            let raw_len = match vm.to_number_checked(len_val) {
+                .Ok(n) => n
+                .Err(e) => {
+                    vm.pop_temp_root()
+                    return .Err(e)
+                }
+            }
+            let alen: u64 = if raw_len.is_nan() || raw_len <= 0.0 { 0 }
+                else if !raw_len.is_finite() || raw_len > 1_000_000.0 { 1_000_000 }
+                else { raw_len.trunc().to_u64() }
+            for i in 0..alen {
+                let idx_name = "$i"
+                let new_elem = match json_internalize(mut vm, oid, idx_name, reviver, depth + 1) {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        vm.pop_temp_root()
+                        return .Err(e)
+                    }
+                }
+                if new_elem.is_undefined() {
+                    match json_delete_prop_checked(mut vm, oid, idx_name) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            vm.pop_temp_root()
+                            return .Err(e)
+                        }
+                    }
+                } else {
+                    match json_create_data_prop(mut vm, oid, idx_name, new_elem) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            vm.pop_temp_root()
+                            return .Err(e)
+                        }
+                    }
+                }
+            }
+        } else {
+            let keys: Vec<str> = if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Proxy(_) {
+                let ok_arr = match reflect_own_keys(mut vm, [val]) {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        vm.pop_temp_root()
+                        return .Err(e)
+                    }
+                }
+                let raw_list = match collect_array_like(mut vm, ok_arr) {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        vm.pop_temp_root()
+                        return .Err(e)
+                    }
+                }
+                let filtered: Vec<str> = []
+                for ki in 0..raw_list.len() {
+                    let kv = raw_list[ki]
+                    if !kv.is_str() { continue }
+                    let desc_v = match reflect_get_own_prop_desc(mut vm, [val, kv]) {
+                        .Ok(v) => v
+                        .Err(e) => {
+                            vm.pop_temp_root()
+                            return .Err(e)
+                        }
+                    }
+                    if desc_v.is_obj() {
+                        let ev = match vm.get_prop_checked(desc_v, desc_v.as_obj(), vein_core.ATOM_ENUMERABLE) {
+                            .Ok(v) => v
+                            .Err(e) => {
+                                vm.pop_temp_root()
+                                return .Err(e)
+                            }
+                        }
+                        if vm.to_bool(ev) {
+                            filtered.push(vm.to_utf8(kv))
+                        }
+                    }
+                }
+                move filtered
+            } else {
+                ext_own_enumerable_keys(mut vm, oid)
+            }
+            for i in 0..keys.len() {
+                let k = ext_copy_str(keys[i])
+                let new_elem = match json_internalize(mut vm, oid, k, reviver, depth + 1) {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        vm.pop_temp_root()
+                        return .Err(e)
+                    }
+                }
+                if new_elem.is_undefined() {
+                    match json_delete_prop_checked(mut vm, oid, k) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            vm.pop_temp_root()
+                            return .Err(e)
+                        }
+                    }
+                } else {
+                    match json_create_data_prop(mut vm, oid, k, new_elem) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            vm.pop_temp_root()
+                            return .Err(e)
+                        }
+                    }
+                }
+            }
+        }
+        vm.pop_temp_root()
+    }
+    ext_call(mut vm, reviver, holder_val, [key_val, val])
+}
+
+priv fn json_str_to_units(vm: Vm, sid: StrId) -> Vec<u16> {
+    let s = vm.heap.strings[sid.raw.to_u64()].s
+    let n = s.len()
+    let units: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n {
+        units.push(s.char_code_at(i) ?? 0u16)
+    }
+    units
+}
+
+pub fn json_parse_str(mut vm: Vm, text: str) -> Result<JsValue, JsValue> {
+    let sid = vm.alloc_string(text)
+    json_parse_builtin(mut vm, [JsValue.from_str(sid)])
+}
+
+priv fn json_parse_builtin(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let text_val = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let text_str = match vm.to_string_checked(text_val) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let sid = vm.alloc_string(text_str)
+    let units = json_str_to_units(vm, sid)
+    let parser = JsonParser { units: move units, pos: 0, depth: 0 }
+    let parsed = match json_parse_value(mut vm, mut parser) {
+        .Ok(v) => v
+        .Err(msg) => return ext_syntax_err(mut vm, msg)
+    }
+    json_skip_ws(mut parser)
+    if parser.pos < parser.units.len() {
+        return ext_syntax_err(mut vm, "Unexpected trailing data in JSON")
+    }
+    if args.len() > 1 && ext_is_callable(vm, args[1]) {
+        let reviver = args[1]
+        vm.push_temp_root(parsed)
+        let root = vm.alloc_object()
+        vm.define_prop(root, vein_core.ATOM_EMPTY, parsed, ATTR_DEFAULT)
+        vm.pop_temp_root()
+        vm.push_temp_root(JsValue.from_obj(root))
+        let res = json_internalize(mut vm, root, "", reviver, 0)
+        vm.pop_temp_root()
+        return res
+    }
+    .Ok(parsed)
+}
+
+// ============================================================================
+// JSON.stringify (toJSON, replacer fn/allowlist, space, cycle detection, well-formed escapes)
+// ============================================================================
+
+priv struct JsonStringifyState {
+    pub stack: Vec<ObjId>
+    pub gap: str
+    pub replacer_fn: Option<JsValue>
+    pub property_list: Option<Vec<str>>
+}
+
+priv fn json_hex_digit(n: u32) -> u8 {
+    let d = n & 15u32
+    if d < 10u32 { (48u32 + d).to_u8() } else { (87u32 + d).to_u8() }
+}
+
+priv fn json_push_u_escape(mut out: std.bytes.Bytes, code: u16) {
+    let c = code.to_u32()
+    out.push_byte(92)  // '\'
+    out.push_byte(117) // 'u'
+    out.push_byte(json_hex_digit((c >> 12) & 0xfu32))
+    out.push_byte(json_hex_digit((c >> 8) & 0xfu32))
+    out.push_byte(json_hex_digit((c >> 4) & 0xfu32))
+    out.push_byte(json_hex_digit(c & 0xfu32))
+}
+
+priv fn json_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+/// ECMA-262 §25.5.2.2 `QuoteJSONString` (well-formed JSON.stringify with lone surrogate escapes).
+priv fn json_quote_js_string(s: JsString) -> str from {} {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    out.push_byte(34) // '"'
+    let i: u64 = 0
+    while i < n {
+        let c = s.char_code_at(i) ?? 0u16
+        if c == 34u16 {
+            out.push_byte(92)
+            out.push_byte(34)
+            i += 1
+        } else if c == 92u16 {
+            out.push_byte(92)
+            out.push_byte(92)
+            i += 1
+        } else if c == 8u16 {
+            out.push_byte(92)
+            out.push_byte(98)
+            i += 1
+        } else if c == 12u16 {
+            out.push_byte(92)
+            out.push_byte(102)
+            i += 1
+        } else if c == 10u16 {
+            out.push_byte(92)
+            out.push_byte(110)
+            i += 1
+        } else if c == 13u16 {
+            out.push_byte(92)
+            out.push_byte(114)
+            i += 1
+        } else if c == 9u16 {
+            out.push_byte(92)
+            out.push_byte(116)
+            i += 1
+        } else if c < 0x20u16 {
+            json_push_u_escape(mut out, c)
+            i += 1
+        } else if c >= 0xd800u16 && c <= 0xdbffu16 {
+            if i + 1 < n {
+                let lo = s.char_code_at(i + 1) ?? 0u16
+                if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
+                    let cp = 0x10000u32 + ((c.to_u32() - 0xd800u32) << 10) + (lo.to_u32() - 0xdc00u32)
+                    json_push_utf8_cp(mut out, cp)
+                    i += 2
+                    continue
+                }
+            }
+            json_push_u_escape(mut out, c)
+            i += 1
+        } else if c >= 0xdc00u16 && c <= 0xdfffu16 {
+            json_push_u_escape(mut out, c)
+            i += 1
+        } else {
+            json_push_utf8_cp(mut out, c.to_u32())
+            i += 1
+        }
+    }
+    out.push_byte(34) // '"'
+    std.bytes.Bytes.into_str(move out) ?? "\"\""
+}
+
+priv fn json_quote_str(s: str) -> str from {} {
+    let js = JsString.from_str(s)
+    json_quote_js_string(js)
+}
+
+priv fn json_indent_repeat(gap: str, level: u32) -> str from {} {
+    if gap.len() == 0 || level == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(gap.len() * level.to_u64())
+    for _i in 0..level {
+        out.push_str(gap)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn json_serialize_property(
+    mut vm: Vm,
+    mut st: JsonStringifyState,
+    holder: ObjId,
+    key: str,
+    raw_val: JsValue,
+    indent_level: u32,
+) -> Result<Option<str>, JsValue> {
+    let val = raw_val
+    // 1. Call toJSON(key) if present and callable
+    if val.is_obj() {
+        let oid = val.as_obj()
+        let to_json_atom = vm.atoms.intern("toJSON")
+        let to_json_fn = vm.get_prop_readonly(oid, to_json_atom)
+        if ext_is_callable(vm, to_json_fn) {
+            let k_sid = vm.alloc_string(key)
+            val = match ext_call(mut vm, to_json_fn, val, [JsValue.from_str(k_sid)]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    // 2. Call replacer function if provided
+    if st.replacer_fn is .Some(rfn) {
+        let k_sid = vm.alloc_string(key)
+        val = match ext_call(mut vm, rfn, JsValue.from_obj(holder), [JsValue.from_str(k_sid), val]) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    // 3. Serialize primitive or object
+    if val.is_undefined() || val.is_empty() || val.is_sym() {
+        return .Ok(.None)
+    }
+    if val.is_null() {
+        return .Ok(.Some("null"))
+    }
+    if val.is_bool() {
+        return .Ok(.Some(if val.as_bool() { "true" } else { "false" }))
+    }
+    if val.is_number() {
+        let n = val.as_number()
+        if n.is_finite() {
+            return .Ok(.Some(format_js_number(n)))
+        }
+        return .Ok(.Some("null"))
+    }
+    if val.is_str() {
+        let sid = val.as_str()
+        let quoted = json_quote_js_string(vm.heap.strings[sid.raw.to_u64()].s)
+        return .Ok(.Some(move quoted))
+    }
+    if val.is_bigint() {
+        let err = vm.alloc_error("TypeError", "Do not know how to serialize a BigInt")
+        return .Err(JsValue.from_obj(err))
+    }
+    if val.is_obj() {
+        let oid = val.as_obj()
+        let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+        if kind is .HostObj { kind: hk, .. } {
+            if hk == EXT_RAW_JSON_HOST_KIND {
+                let raw_prop = vm.get_prop_readonly(oid, vm.atoms.intern("rawJSON"))
+                return .Ok(.Some(vm.to_utf8(raw_prop)))
+            }
+        }
+        if kind is .BoxedPrimitive(inner) {
+            if inner.is_number() {
+                let n = inner.as_number()
+                return .Ok(.Some(if n.is_finite() { format_js_number(n) } else { "null" }))
+            }
+            if inner.is_str() {
+                let quoted = json_quote_js_string(vm.heap.strings[inner.as_str().raw.to_u64()].s)
+                return .Ok(.Some(move quoted))
+            }
+            if inner.is_bool() {
+                return .Ok(.Some(if inner.as_bool() { "true" } else { "false" }))
+            }
+        }
+        if ext_is_callable(vm, val) {
+            return .Ok(.None)
+        }
+        // Circular reference check
+        for i in 0..st.stack.len() {
+            if st.stack[i] == oid {
+                let err = vm.alloc_error("TypeError", "Converting circular structure to JSON")
+                return .Err(JsValue.from_obj(err))
+            }
+        }
+        st.stack.push(oid)
+        vm.push_temp_root(val)
+        let res = if kind is .Array(ai) {
+            json_serialize_array(mut vm, mut st, oid, ai, indent_level)
+        } else {
+            json_serialize_object(mut vm, mut st, oid, indent_level)
+        }
+        vm.pop_temp_root()
+        let slen = st.stack.len()
+        if slen > 0 { st.stack.truncate(slen - 1) }
+        return match res {
+            .Ok(s) => .Ok(.Some(move s))
+            .Err(e) => .Err(e)
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn json_serialize_array(
+    mut vm: Vm,
+    mut st: JsonStringifyState,
+    arr_id: ObjId,
+    ai: u32,
+    indent_level: u32,
+) -> Result<str, JsValue> {
+    let alen = vm.heap.arrays[ai.to_u64()].length.to_u64()
+    if alen == 0 {
+        return .Ok("[]")
+    }
+    let parts: Vec<str> = Vec.with_capacity(alen)
+    for i in 0..alen {
+        let elen = vm.heap.arrays[ai.to_u64()].elems.len()
+        let raw = if i < elen {
+            let v = vm.heap.arrays[ai.to_u64()].elems[i]
+            if v.is_empty() { JS_UNDEFINED } else { v }
+        } else {
+            JS_UNDEFINED
+        }
+        let elem_res = match json_serialize_property(mut vm, mut st, arr_id, "$i", raw, indent_level + 1) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match elem_res {
+            .Some(s) => parts.push(move s)
+            .None => parts.push("null")
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if st.gap.len() == 0 {
+        out.push_byte(91) // '['
+        for i in 0..parts.len() {
+            if i > 0 { out.push_byte(44) }
+            out.push_str(parts[i])
+        }
+        out.push_byte(93) // ']'
+    } else {
+        let step_indent = json_indent_repeat(st.gap, indent_level + 1)
+        let close_indent = json_indent_repeat(st.gap, indent_level)
+        out.push_byte(91)
+        out.push_byte(10)
+        for i in 0..parts.len() {
+            if i > 0 {
+                out.push_byte(44)
+                out.push_byte(10)
+            }
+            out.push_str(step_indent)
+            out.push_str(parts[i])
+        }
+        out.push_byte(10)
+        out.push_str(close_indent)
+        out.push_byte(93)
+    }
+    .Ok(std.bytes.Bytes.into_str(move out) ?? "[]")
+}
+
+priv fn json_serialize_object(
+    mut vm: Vm,
+    mut st: JsonStringifyState,
+    obj_id: ObjId,
+    indent_level: u32,
+) -> Result<str, JsValue> {
+    let keys: Vec<str> = match st.property_list {
+        .Some(plist) => {
+            let copied: Vec<str> = Vec.with_capacity(plist.len())
+            for i in 0..plist.len() {
+                copied.push(ext_copy_str(plist[i]))
+            }
+            move copied
+        }
+        .None => ext_own_enumerable_keys(mut vm, obj_id)
+    }
+    let parts: Vec<str> = []
+    let has_gap = st.gap.len() > 0
+    let obj_val = JsValue.from_obj(obj_id)
+    let is_ta = vm.heap.objects[obj_id.raw.to_u64()].obj.kind is .TypedArray(_)
+    for i in 0..keys.len() {
+        let k = ext_copy_str(keys[i])
+        let prop_val = if is_ta && parse_array_index(k) is .Some(idx) {
+            vm.get_elem(obj_val, JsValue.from_number(idx.to_f64()))
+        } else {
+            let k_atom = vm.atoms.intern(k)
+            match vm.get_prop_checked(obj_val, obj_id, k_atom) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+        let val_res = match json_serialize_property(mut vm, mut st, obj_id, k, prop_val, indent_level + 1) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if val_res is .Some(vs) {
+            let entry = std.bytes.Bytes.new()
+            entry.push_str(json_quote_str(k))
+            entry.push_byte(58) // ':'
+            if has_gap { entry.push_byte(32) }
+            entry.push_str(vs)
+            parts.push(std.bytes.Bytes.into_str(move entry) ?? "")
+        }
+    }
+    if parts.len() == 0 {
+        return .Ok("{}")
+    }
+    let out = std.bytes.Bytes.new()
+    if !has_gap {
+        out.push_byte(123) // '{'
+        for i in 0..parts.len() {
+            if i > 0 { out.push_byte(44) }
+            out.push_str(parts[i])
+        }
+        out.push_byte(125) // '}'
+    } else {
+        let step_indent = json_indent_repeat(st.gap, indent_level + 1)
+        let close_indent = json_indent_repeat(st.gap, indent_level)
+        out.push_byte(123)
+        out.push_byte(10)
+        for i in 0..parts.len() {
+            if i > 0 {
+                out.push_byte(44)
+                out.push_byte(10)
+            }
+            out.push_str(step_indent)
+            out.push_str(parts[i])
+        }
+        out.push_byte(10)
+        out.push_str(close_indent)
+        out.push_byte(125)
+    }
+    .Ok(std.bytes.Bytes.into_str(move out) ?? "{}")
+}
+
+priv fn json_stringify_builtin(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let value = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let replacer = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let space = if args.len() > 2 { args[2] } else { JS_UNDEFINED }
+
+    let replacer_fn: Option<JsValue> = .None
+    let property_list: Option<Vec<str>> = .None
+    if ext_is_callable(vm, replacer) {
+        replacer_fn = .Some(replacer)
+    } else if replacer.is_obj() {
+        let roid = replacer.as_obj()
+        if vm.heap.objects[roid.raw.to_u64()].obj.kind is .Array(ai) {
+            let list: Vec<str> = []
+            let alen = vm.heap.arrays[ai.to_u64()].elems.len()
+            for i in 0..alen {
+                let item = vm.heap.arrays[ai.to_u64()].elems[i]
+                let k_opt: Option<str> = if item.is_str() || item.is_number() {
+                    .Some(vm.to_utf8(item))
+                } else {
+                    .None
+                }
+                if k_opt is .Some(ks) {
+                    let dup = for j in 0..list.len() {
+                        if list[j] == ks { break true }
+                    } else { false }
+                    if !dup {
+                        list.push(move ks)
+                    }
+                }
+            }
+            property_list = .Some(move list)
+        }
+    }
+
+    let gap: str = if space.is_number() {
+        let n = space.as_number()
+        if n.is_nan() || n <= 0.0 {
+            ""
+        } else {
+            let cnt = if n >= 10.0 { 10u64 } else { n.trunc().to_u64() }
+            let buf = std.bytes.Bytes.with_capacity(cnt)
+            for _i in 0..cnt { buf.push_byte(32) }
+            std.bytes.Bytes.into_str(move buf) ?? ""
+        }
+    } else if space.is_str() {
+        let sid = space.as_str()
+        let s = vm.heap.strings[sid.raw.to_u64()].s
+        let take = if s.len() > 10 { 10 } else { s.len() }
+        s.slice_units(0, take).to_utf8()
+    } else {
+        ""
+    }
+
+    let wrapper = vm.alloc_object()
+    vm.define_prop(wrapper, vein_core.ATOM_EMPTY, value, ATTR_DEFAULT)
+    vm.push_temp_root(JsValue.from_obj(wrapper))
+    let st = JsonStringifyState {
+        stack: []
+        gap: move gap
+        replacer_fn
+        property_list: move property_list
+    }
+    let serialized = match json_serialize_property(mut vm, mut st, wrapper, "", value, 0) {
+        .Ok(v) => {
+            vm.pop_temp_root()
+            v
+        }
+        .Err(e) => {
+            vm.pop_temp_root()
+            return .Err(e)
+        }
+    }
+    match serialized {
+        .Some(s) => {
+            let sid = vm.alloc_string(s)
+            .Ok(JsValue.from_str(sid))
+        }
+        .None => .Ok(JS_UNDEFINED)
+    }
+}

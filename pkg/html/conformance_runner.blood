@@ -1,0 +1,661 @@
+/// Conformance test runners matching `tools/browser_conformance.py`'s JSON contract:
+/// - `run_html5_tok_test_json(json_text)` / `run_html5_tok_test_json_named(file_name, json_text)`
+/// - `run_html5_tree_test_dat(dat_text)` / `run_html5_tree_test_dat_named(file_name, dat_text)`
+namespace vein_html
+
+priv fn decode_expected_bytes(s: str, double_escaped: bool) -> Vec<u8> {
+    if double_escaped {
+        decode_double_escaped_to_wtf8(s)
+    } else {
+        std.bytes.of_str(s)
+    }
+}
+
+priv fn cmp_u8_slice(a: [u8], b: [u8]) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn raw_attrs_equal_unordered(a: Vec<RawAttr>, b: Vec<RawAttr>) -> bool {
+    let sa = a.view_of()
+    let sb = b.view_of()
+    if sa.len() != sb.len() { return false }
+    for i in 0..sa.len() {
+        let found = for j in 0..sb.len() {
+            if bytes_eq(sa[i].name.view_of(), sb[j].name.view_of())
+                && bytes_eq(sa[i].value.view_of(), sb[j].value.view_of())
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn raw_tok_equal(a: RawTok, b: RawTok) -> bool {
+    match a {
+        .Doctype { name: na, public_id: pa, system_id: sa, force_quirks: fa } => {
+            if b is .Doctype { name: nb, public_id: pb, system_id: sb, force_quirks: fb } {
+                fa == fb && na == nb && pa == pb && sa == sb
+            } else {
+                false
+            }
+        }
+        .StartTag { name: na, attrs: aa, self_closing: sca } => {
+            if b is .StartTag { name: nb, attrs: ab, self_closing: scb } {
+                sca == scb && bytes_eq(na.view_of(), nb.view_of()) && raw_attrs_equal_unordered(aa, ab)
+            } else {
+                false
+            }
+        }
+        .EndTag { name: na } => {
+            if b is .EndTag { name: nb } {
+                bytes_eq(na.view_of(), nb.view_of())
+            } else {
+                false
+            }
+        }
+        .Comment { data: da } => {
+            if b is .Comment { data: db } {
+                bytes_eq(da.view_of(), db.view_of())
+            } else {
+                false
+            }
+        }
+        .ProcessingInstruction { target: ta, data: da } => {
+            if b is .ProcessingInstruction { target: tb, data: db } {
+                bytes_eq(ta.view_of(), tb.view_of()) && bytes_eq(da.view_of(), db.view_of())
+            } else {
+                false
+            }
+        }
+        .Character { data: da } => {
+            if b is .Character { data: db } {
+                bytes_eq(da.view_of(), db.view_of())
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn raw_tok_list_equal(actual: Vec<RawTok>, expected: Vec<RawTok>) -> bool {
+    let sa = actual.view_of()
+    let se = expected.view_of()
+    if sa.len() != se.len() { return false }
+    for i in 0..sa.len() {
+        if !raw_tok_equal(sa[i], se[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_expected_raw_tokens(arr: std.json.Value, double_escaped: bool) -> Option<Vec<RawTok>> {
+    let .List { items } = arr else { return .None }
+    let out: Vec<RawTok> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let .List { items: tok_items } = items[i] else { return .None }
+        if tok_items.len() < 2 { return .None }
+        let .Some(kind) = tok_items[0].as_str_view() else { return .None }
+        if kind == "Character" {
+            let .Some(sv) = tok_items[1].as_str_view() else { return .None }
+            let bs = decode_expected_bytes(sv, double_escaped)
+            out.push(.Character { data: move bs })
+        } else if kind == "Comment" {
+            let .Some(sv) = tok_items[1].as_str_view() else { return .None }
+            let bs = decode_expected_bytes(sv, double_escaped)
+            out.push(.Comment { data: move bs })
+        } else if kind == "ProcessingInstruction" {
+            if tok_items.len() < 3 { return .None }
+            let .Some(tv) = tok_items[1].as_str_view() else { return .None }
+            let .Some(dv) = tok_items[2].as_str_view() else { return .None }
+            let tbs = decode_expected_bytes(tv, double_escaped)
+            let dbs = decode_expected_bytes(dv, double_escaped)
+            out.push(.ProcessingInstruction { target: move tbs, data: move dbs })
+        } else if kind == "EndTag" {
+            let .Some(sv) = tok_items[1].as_str_view() else { return .None }
+            let bs = decode_expected_bytes(sv, double_escaped)
+            out.push(.EndTag { name: move bs })
+        } else if kind == "StartTag" {
+            if tok_items.len() < 3 { return .None }
+            let .Some(nv) = tok_items[1].as_str_view() else { return .None }
+            let name_bs = decode_expected_bytes(nv, double_escaped)
+            let attrs: Vec<RawAttr> = Vec.new()
+            if tok_items[2] is .Object { keys, values } {
+                let n_attrs = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for j in 0..n_attrs {
+                    let k_bs = decode_expected_bytes(keys[j], double_escaped)
+                    let .Some(vv) = values[j].as_str_view() else { return .None }
+                    let v_bs = decode_expected_bytes(vv, double_escaped)
+                    attrs.push(RawAttr { name: move k_bs, value: move v_bs })
+                }
+            } else {
+                return .None
+            }
+            let sc = if tok_items.len() >= 4 {
+                tok_items[3].as_bool() ?? false
+            } else {
+                false
+            }
+            out.push(.StartTag { name: move name_bs, attrs: move attrs, self_closing: sc })
+        } else if kind == "DOCTYPE" {
+            if tok_items.len() < 5 { return .None }
+            let name_opt: Option<Vec<u8>> = if tok_items[1].is_null() {
+                .None
+            } else if tok_items[1].as_str_view() is .Some(sv) {
+                .Some(decode_expected_bytes(sv, double_escaped))
+            } else {
+                return .None
+            }
+            let pub_opt: Option<Vec<u8>> = if tok_items[2].is_null() {
+                .None
+            } else if tok_items[2].as_str_view() is .Some(sv) {
+                .Some(decode_expected_bytes(sv, double_escaped))
+            } else {
+                return .None
+            }
+            let sys_opt: Option<Vec<u8>> = if tok_items[3].is_null() {
+                .None
+            } else if tok_items[3].as_str_view() is .Some(sv) {
+                .Some(decode_expected_bytes(sv, double_escaped))
+            } else {
+                return .None
+            }
+            let correctness = tok_items[4].as_bool() ?? false
+            out.push(.Doctype {
+                name: move name_opt,
+                public_id: move pub_opt,
+                system_id: move sys_opt,
+                force_quirks: !correctness,
+            })
+        } else {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+priv fn raw_toks_to_debug_json(toks: Vec<RawTok>, double_escaped: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('[')
+    let s = toks.view_of()
+    for i in 0..s.len() {
+        if i > 0 { out.push_byte(',') }
+        match s[i] {
+            .Doctype { name, public_id, system_id, force_quirks } => {
+                out.push_str("[\"DOCTYPE\",")
+                match name {
+                    .Some(b) => push_wtf8_json_string(mut out, b.view_of(), double_escaped)
+                    .None => out.push_str("null")
+                }
+                out.push_byte(',')
+                match public_id {
+                    .Some(b) => push_wtf8_json_string(mut out, b.view_of(), double_escaped)
+                    .None => out.push_str("null")
+                }
+                out.push_byte(',')
+                match system_id {
+                    .Some(b) => push_wtf8_json_string(mut out, b.view_of(), double_escaped)
+                    .None => out.push_str("null")
+                }
+                out.push_byte(',')
+                if !force_quirks { out.push_str("true") } else { out.push_str("false") }
+                out.push_byte(']')
+            }
+            .StartTag { name, attrs, self_closing } => {
+                out.push_str("[\"StartTag\",")
+                push_wtf8_json_string(mut out, name.view_of(), double_escaped)
+                out.push_str(",{")
+                let aslice = attrs.view_of()
+                // Stable order for readable diagnostics
+                let idxs: Vec<u64> = Vec.with_capacity(aslice.len())
+                for j in 0..aslice.len() { idxs.push(j) }
+                idxs.sort_by { ia, ib => cmp_u8_slice(aslice[ia].name.view_of(), aslice[ib].name.view_of()) }
+                for j in 0..idxs.len() {
+                    if j > 0 { out.push_byte(',') }
+                    let a = aslice[idxs[j]]
+                    push_wtf8_json_string(mut out, a.name.view_of(), double_escaped)
+                    out.push_byte(':')
+                    push_wtf8_json_string(mut out, a.value.view_of(), double_escaped)
+                }
+                out.push_byte('}')
+                if self_closing { out.push_str(",true") }
+                out.push_byte(']')
+            }
+            .EndTag { name } => {
+                out.push_str("[\"EndTag\",")
+                push_wtf8_json_string(mut out, name.view_of(), double_escaped)
+                out.push_byte(']')
+            }
+            .Comment { data } => {
+                out.push_str("[\"Comment\",")
+                push_wtf8_json_string(mut out, data.view_of(), double_escaped)
+                out.push_byte(']')
+            }
+            .ProcessingInstruction { target, data } => {
+                out.push_str("[\"ProcessingInstruction\",")
+                push_wtf8_json_string(mut out, target.view_of(), double_escaped)
+                out.push_byte(',')
+                push_wtf8_json_string(mut out, data.view_of(), double_escaped)
+                out.push_byte(']')
+            }
+            .Character { data } => {
+                out.push_str("[\"Character\",")
+                push_wtf8_json_string(mut out, data.view_of(), double_escaped)
+                out.push_byte(']')
+            }
+        }
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn push_json_result_item(
+    mut out: std.bytes.Bytes,
+    first: bool,
+    id: str,
+    passed: bool,
+    err: str,
+) {
+    if !first { out.push_byte(',') }
+    out.push_str("{\"id\":")
+    let id_bs: [u8] = id
+    push_wtf8_json_string(mut out, id_bs, false)
+    out.push_str(",\"pass\":")
+    if passed { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"error\":")
+    let err_bs: [u8] = err
+    push_wtf8_json_string(mut out, err_bs, false)
+    out.push_byte('}')
+}
+
+/// Runs an `html5lib-tests` tokenizer `.test` JSON document and returns the
+/// `tools/browser_conformance.py` batch JSON result payload:
+/// `{"results":[{"id":str,"pass":bool,"error":str}]}`.
+pub fn run_html5_tok_test_json(json_text: str) -> str {
+    run_html5_tok_test_json_named("", json_text)
+}
+
+/// Runs an `html5lib-tests` tokenizer `.test` JSON document, prefixing result IDs
+/// with `file_name` (e.g., `"test1.test#0"`).
+pub fn run_html5_tok_test_json_named(file_name: str, json_text: str) -> str {
+    let parsed = match try std.json.Value.parse(json_text) {
+        .Ok(v) => move v
+        .Err(_) => return "{\"results\":[{\"id\":\"parse\",\"pass\":false,\"error\":\"invalid JSON\"}]}"
+    }
+    let tests_opt = parsed.get_view("tests")
+    let tests_val = match tests_opt {
+        .Some(v) => v
+        .None => match parsed.get_view("xmlViolationTests") {
+            .Some(v) => v
+            .None => return "{\"results\":[]}"
+        }
+    }
+    let .List { items: tests } = tests_val else {
+        return "{\"results\":[]}"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(tests.len() * 48 + 32)
+    out.push_str("{\"results\":[")
+    for i in 0..tests.len() {
+        let cid = if file_name != "" { "$file_name#$i" } else { "#$i" }
+        let tc = tests[i]
+        let input_str: str = match tc.get_view("input") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let double_escaped = match tc.get_view("doubleEscaped") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        let last_start_tag: Option<str> = match tc.get_view("lastStartTag") {
+            .Some(v) => match v.as_str_view() {
+                .Some(s) => .Some(clone_str_owned(s))
+                .None => .None
+            }
+            .None => .None
+        }
+        let states: Vec<TokenizerState> = Vec.new()
+        let state_names: Vec<str> = Vec.new()
+        let bad_state = false
+        match tc.get_view("initialStates") {
+            .Some(v) => {
+                if v is .List { items: st_items } {
+                    for j in 0..st_items.len() {
+                        let sname = st_items[j].as_str_view() ?? ""
+                        match TokenizerState.from_html5lib_name(sname) {
+                            .Some(st) => {
+                                states.push(st)
+                                state_names.push(clone_str_owned(sname))
+                            }
+                            .None => { bad_state = true }
+                        }
+                    }
+                }
+            }
+            .None => {
+                states.push(.Data)
+                state_names.push("Data state")
+            }
+        }
+        if states.is_empty() && !bad_state {
+            states.push(.Data)
+            state_names.push("Data state")
+        }
+
+        let expected_opt: Option<Vec<RawTok>> = match tc.get_view("output") {
+            .Some(v) => parse_expected_raw_tokens(v, double_escaped)
+            .None => .None
+        }
+
+        if bad_state {
+            push_json_result_item(mut out, i == 0, cid, false, "unknown initialState")
+            continue
+        }
+        let .Some(expected) = expected_opt else {
+            push_json_result_item(mut out, i == 0, cid, false, "invalid expected output array")
+            continue
+        }
+
+        let all_ok = true
+        let err_msg: str = ""
+        for j in 0..states.len() {
+            let (actual, _errs) = tokenize_raw_wtf8(input_str, double_escaped, states[j], last_start_tag)
+            if !raw_tok_list_equal(actual, expected) {
+                all_ok = false
+                let act_s = raw_toks_to_debug_json(actual, double_escaped)
+                let exp_s = raw_toks_to_debug_json(expected, double_escaped)
+                let sn = state_names[j]
+                err_msg = "state=$sn got=$act_s expected=$exp_s"
+                break
+            }
+        }
+        push_json_result_item(mut out, i == 0, cid, all_ok, err_msg)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// WPT / html5lib Tree-Construction `.dat` Conformance Runner
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ScriptFlagMode {
+    Both,
+    On,
+    Off,
+}
+
+priv struct DatTestCase {
+    data: str
+    fragment: Option<str>
+    script_mode: ScriptFlagMode
+    expected_doc: str
+}
+
+priv fn split_lines_lf(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let n = bs.len()
+    let lines: Vec<str> = Vec.new()
+    let start: u64 = 0
+    for i in 0..n {
+        if bs[i] == 0x0A {
+            let line_v: view str = s[start..i]
+            lines.push(clone_str_owned(line_v))
+            start = i + 1
+        }
+    }
+    let tail_v: view str = s[start..n]
+    lines.push(clone_str_owned(tail_v))
+    lines
+}
+
+priv fn join_lines_lf(lines: Vec<str>) -> str {
+    let s = lines.view_of()
+    if s.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        if i > 0 { out.push_byte(0x0A) }
+        out.push_str(s[i])
+    }
+    bytes_to_owned_str(out)
+}
+
+priv struct DatTestGroup {
+    cases: Vec<DatTestCase>
+}
+
+priv fn parse_single_dat_case(block_text: str) -> DatTestCase {
+    let lines = split_lines_lf(block_text)
+    // Section: 0=data, 1=errors/new-errors, 2=fragment, 3=flag, 4=document, 5=description
+    let section: u8 = 0
+    let data_lines: Vec<str> = Vec.new()
+    let doc_lines: Vec<str> = Vec.new()
+    let frag_opt: Option<str> = .None
+    let script_mode: ScriptFlagMode = .Both
+
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line == "#description" {
+            section = 5
+            continue
+        } else if line == "#data" {
+            section = 0
+            continue
+        } else if line == "#errors" || line == "#new-errors" {
+            section = 1
+            continue
+        } else if line == "#document-fragment" {
+            section = 2
+            continue
+        } else if line == "#script-off" {
+            script_mode = .Off
+            section = 3
+            continue
+        } else if line == "#script-on" {
+            script_mode = .On
+            section = 3
+            continue
+        } else if line == "#document" {
+            section = 4
+            continue
+        }
+
+        if section == 0 {
+            data_lines.push(clone_str_owned(line))
+        } else if section == 2 {
+            frag_opt = .Some(clone_str_owned(line))
+        } else if section == 4 {
+            doc_lines.push(clone_str_owned(line))
+        }
+    }
+
+    DatTestCase {
+        data: join_lines_lf(data_lines),
+        fragment: move frag_opt,
+        script_mode: script_mode,
+        expected_doc: join_lines_lf(doc_lines),
+    }
+}
+
+priv fn split_on_separator(text: str, sep_str: str) -> Vec<str> {
+    let bs: [u8] = text
+    let n = bs.len()
+    let sep: [u8] = sep_str
+    let sep_len = sep.len()
+    let parts: Vec<str> = Vec.new()
+    let cur_start: u64 = 0
+    let pos: u64 = 0
+    while pos + sep_len <= n {
+        let matched = for j in 0..sep_len {
+            if bs[pos + j] != sep[j] { break false }
+        } else {
+            true
+        }
+        if matched {
+            let pv: view str = text[cur_start..pos]
+            parts.push(clone_str_owned(pv))
+            pos += sep_len
+            cur_start = pos
+        } else {
+            pos += 1
+        }
+    }
+    let tail: view str = text[cur_start..n]
+    parts.push(clone_str_owned(tail))
+    parts
+}
+
+priv fn parse_dat_groups(dat_text: str) -> Vec<DatTestGroup> {
+    let out: Vec<DatTestGroup> = Vec.new()
+    let bs: [u8] = dat_text
+    let n = bs.len()
+    let prefix: [u8] = "#data\n"
+    if n < prefix.len() { return out }
+    for i in 0..prefix.len() {
+        if bs[i] != prefix[i] { return out }
+    }
+
+    // Match tools/browser_conformance.py::parse_html5_dat_file outer block split on "\n\n#data\n",
+    // then also split and verify any embedded "\n\n#description\n" sub-tests inside each block.
+    let body_v: view str = dat_text[prefix.len()..n]
+    let raw_blocks = split_on_separator(body_v, "\n\n#data\n")
+    let total_blocks = raw_blocks.len()
+    for bi in 0..total_blocks {
+        let block = clone_str_owned(raw_blocks[bi])
+        if bi == total_blocks - 1 {
+            let bbs: [u8] = block
+            let end = bbs.len()
+            while end > 0 && bbs[end - 1] == 0x0A {
+                end -= 1
+            }
+            if end < bbs.len() {
+                let trimmed: view str = block[0..end]
+                block = clone_str_owned(trimmed)
+            }
+        }
+        let sub_blocks = split_on_separator(block, "\n\n#description\n")
+        let cases: Vec<DatTestCase> = Vec.with_capacity(sub_blocks.len())
+        for si in 0..sub_blocks.len() {
+            if si == 0 {
+                cases.push(parse_single_dat_case(sub_blocks[si]))
+            } else {
+                let prefixed = "#description\n${sub_blocks[si]}"
+                cases.push(parse_single_dat_case(prefixed))
+            }
+        }
+        out.push(DatTestGroup { cases: move cases })
+    }
+    out
+}
+
+priv fn parse_fragment_context_spec(spec: str) -> (str, vein_dom.Namespace) {
+    let bs: [u8] = spec
+    if bs.len() >= 4 && bs[0] == 's' && bs[1] == 'v' && bs[2] == 'g' && bs[3] == ' ' {
+        let rest: view str = spec[4..bs.len()]
+        return (clone_str_owned(rest), .Svg)
+    }
+    if bs.len() >= 5 && bs[0] == 'm' && bs[1] == 'a' && bs[2] == 't' && bs[3] == 'h' && bs[4] == ' ' {
+        let rest: view str = spec[5..bs.len()]
+        return (clone_str_owned(rest), .MathMl)
+    }
+    (clone_str_owned(spec), .Html)
+}
+
+priv fn run_single_tree_case_serialized(
+    data: str,
+    frag_opt: Option<str>,
+    script_enabled: bool,
+) -> str {
+    match frag_opt {
+        .Some(fspec) => {
+            let (ctx_tag, ctx_ns) = parse_fragment_context_spec(fspec)
+            let dom = vein_dom.DomArena.new()
+            let nodes = parse_fragment(mut dom, ctx_tag, ctx_ns, data, script_enabled)
+            let frag = dom.create_fragment()
+            for i in 0..nodes.len() {
+                let _ = dom.append_child(frag, nodes[i])
+            }
+            vein_dom.serialize_html5lib(dom, frag)
+        }
+        .None => {
+            let dom = parse_document(data, script_enabled)
+            vein_dom.serialize_html5lib(dom, dom.doc())
+        }
+    }
+}
+
+priv fn verify_dat_case(tc: DatTestCase) -> Option<str> {
+    match tc.script_mode {
+        .On => {
+            let got = run_single_tree_case_serialized(tc.data, tc.fragment, true)
+            if got != tc.expected_doc {
+                return .Some("script=on got:\n$got\nexpected:\n${tc.expected_doc}")
+            }
+        }
+        .Off => {
+            let got = run_single_tree_case_serialized(tc.data, tc.fragment, false)
+            if got != tc.expected_doc {
+                return .Some("script=off got:\n$got\nexpected:\n${tc.expected_doc}")
+            }
+        }
+        .Both => {
+            let got_on = run_single_tree_case_serialized(tc.data, tc.fragment, true)
+            if got_on != tc.expected_doc {
+                return .Some("script=on got:\n$got_on\nexpected:\n${tc.expected_doc}")
+            }
+            let got_off = run_single_tree_case_serialized(tc.data, tc.fragment, false)
+            if got_off != tc.expected_doc {
+                return .Some("script=off got:\n$got_off\nexpected:\n${tc.expected_doc}")
+            }
+        }
+    }
+    .None
+}
+
+/// Runs a WPT / `html5lib-tests` tree-construction `.dat` file and returns the
+/// `tools/browser_conformance.py` batch JSON result payload:
+/// `{"results":[{"id":str,"pass":bool,"error":str}]}`.
+pub fn run_html5_tree_test_dat(dat_text: str) -> str {
+    run_html5_tree_test_dat_named("", dat_text)
+}
+
+/// Runs a WPT / `html5lib-tests` tree-construction `.dat` file, prefixing result IDs
+/// with `file_name` (e.g., `"tests1.dat#0"`).
+pub fn run_html5_tree_test_dat_named(file_name: str, dat_text: str) -> str {
+    let groups = parse_dat_groups(dat_text)
+    let out = std.bytes.Bytes.with_capacity(groups.len() * 48 + 32)
+    out.push_str("{\"results\":[")
+    for i in 0..groups.len() {
+        let cid = if file_name != "" { "$file_name#$i" } else { "#$i" }
+        let grp = groups[i]
+        let passed = true
+        let err_msg: str = ""
+        for j in 0..grp.cases.len() {
+            if verify_dat_case(grp.cases[j]) is .Some(err) {
+                passed = false
+                err_msg = clone_str_owned(err)
+                break
+            }
+        }
+        push_json_result_item(mut out, i == 0, cid, passed, err_msg)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+

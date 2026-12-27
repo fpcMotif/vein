@@ -1,0 +1,2996 @@
+/// Full WHATWG HTML5 80-state Tokenizer (§13.2.5) with Input Stream Preprocessing (§13.2.3.5),
+/// named & numeric character references, parse error reporting, streaming `next_token()`,
+/// and exact `html5lib-tests` JSON output serialization.
+namespace vein_html
+
+priv const CP_EOF: u32 = 0xFFFF_FFFF
+
+/// Clones a borrowed `str` into a fresh owned `str` with severed view provenance.
+priv fn clone_str_owned(s: str) -> str from {} {
+    let bs: [u8] = s
+    std.text.from_utf8_slice(bs) ?? ""
+}
+
+/// Decodes a `doubleEscaped` `html5lib-tests` input string (converting `\uHHHH` sequences
+/// into UTF-8 / WTF-8 bytes, including lone surrogates U+D800..U+DFFF).
+pub fn decode_double_escaped_to_wtf8(input: str) -> Vec<u8> {
+    let bs: [u8] = input
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == '\\' && i + 5 < n && bs[i + 1] == 'u' {
+            let h0 = std.enc.HEX_VALUES[bs[i + 2].to_u64()]
+            let h1 = std.enc.HEX_VALUES[bs[i + 3].to_u64()]
+            let h2 = std.enc.HEX_VALUES[bs[i + 4].to_u64()]
+            let h3 = std.enc.HEX_VALUES[bs[i + 5].to_u64()]
+            if h0 < 16 && h1 < 16 && h2 < 16 && h3 < 16 {
+                let cp: u32 = (h0.to_u32() << 12)
+                    | (h1.to_u32() << 8)
+                    | (h2.to_u32() << 4)
+                    | h3.to_u32()
+                push_cp_wtf8(mut out, cp)
+                i += 6
+                continue
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1
+    }
+    out.into_vec()
+}
+
+/// Encodes any Unicode code point `0..=0x10FFFF` (including lone surrogates `0xD800..=0xDFFF`)
+/// into UTF-8 / WTF-8 bytes in `out`.
+priv fn push_cp_wtf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x1_0000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10_FFFF {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        let _ = out.push_scalar(0xFFFD)
+    }
+}
+
+@inline(always)
+priv fn is_ascii_alpha_cp(cp: u32) -> bool {
+    (cp >= 0x61 && cp <= 0x7A) || (cp >= 0x41 && cp <= 0x5A)
+}
+
+@inline(always)
+priv fn is_ascii_upper_cp(cp: u32) -> bool {
+    cp >= 0x41 && cp <= 0x5A
+}
+
+@inline(always)
+priv fn is_ascii_digit_cp(cp: u32) -> bool {
+    cp >= 0x30 && cp <= 0x39
+}
+
+@inline(always)
+priv fn is_ascii_alnum_cp(cp: u32) -> bool {
+    is_ascii_alpha_cp(cp) || is_ascii_digit_cp(cp)
+}
+
+@inline(always)
+priv fn is_noncharacter_cp(cp: u32) -> bool {
+    (cp >= 0xFDD0 && cp <= 0xFDEF)
+        || (cp <= 0x10_FFFF && ((cp & 0xFFFF) == 0xFFFE || (cp & 0xFFFF) == 0xFFFF))
+}
+
+@inline(always)
+priv fn is_surrogate_cp(cp: u32) -> bool {
+    cp >= 0xD800 && cp <= 0xDFFF
+}
+
+@inline(always)
+priv fn is_c0_or_control_input_cp(cp: u32) -> bool {
+    // WHATWG §13.2.3.5: control characters other than ASCII whitespace and U+0000
+    (cp >= 0x0001 && cp <= 0x0008)
+        || cp == 0x000B
+        || (cp >= 0x000E && cp <= 0x001F)
+        || (cp >= 0x007F && cp <= 0x009F)
+}
+
+@inline(always)
+priv fn is_control_char_ref_cp(cp: u32) -> bool {
+    // WHATWG §13.2.5.80: U+000D, or a control that is not ASCII whitespace
+    cp == 0x000D || is_c0_or_control_input_cp(cp)
+}
+
+/// WHATWG §13.2.5.80 numeric character reference replacement table for `0x80..=0x9F`.
+priv fn replace_c1_numeric_ref(cp: u32) -> u32 {
+    match cp {
+        0x80 => 0x20AC,
+        0x82 => 0x201A,
+        0x83 => 0x0192,
+        0x84 => 0x201E,
+        0x85 => 0x2026,
+        0x86 => 0x2020,
+        0x87 => 0x2021,
+        0x88 => 0x02C6,
+        0x89 => 0x2030,
+        0x8A => 0x0160,
+        0x8B => 0x2039,
+        0x8C => 0x0152,
+        0x8E => 0x017D,
+        0x91 => 0x2018,
+        0x92 => 0x2019,
+        0x93 => 0x201C,
+        0x94 => 0x201D,
+        0x95 => 0x2022,
+        0x96 => 0x2013,
+        0x97 => 0x2014,
+        0x98 => 0x02DC,
+        0x99 => 0x2122,
+        0x9A => 0x0161,
+        0x9B => 0x203A,
+        0x9C => 0x0153,
+        0x9E => 0x017E,
+        0x9F => 0x0178,
+        _ => cp,
+    }
+}
+
+@inline(always)
+priv fn is_consumed_in_attr(ret: TokenizerState) -> bool {
+    ret == .AttributeValueDoubleQuoted
+        || ret == .AttributeValueSingleQuoted
+        || ret == .AttributeValueUnquoted
+}
+
+/// Raw attribute stored in WTF-8 bytes inside the tokenizer before emission.
+@derive(Eq)
+priv struct RawAttr {
+    priv name: Vec<u8>
+    priv value: Vec<u8>
+}
+
+/// Lossless WTF-8 token emitted in raw token mode (for `html5lib-tests` conformance runner).
+@derive(Eq)
+priv enum RawTok {
+    Doctype {
+        name: Option<Vec<u8>>,
+        public_id: Option<Vec<u8>>,
+        system_id: Option<Vec<u8>>,
+        force_quirks: bool,
+    },
+    StartTag {
+        name: Vec<u8>,
+        attrs: Vec<RawAttr>,
+        self_closing: bool,
+    },
+    EndTag {
+        name: Vec<u8>,
+    },
+    Comment {
+        data: Vec<u8>,
+    },
+    ProcessingInstruction {
+        target: Vec<u8>,
+        data: Vec<u8>,
+    },
+    Character {
+        data: Vec<u8>,
+    },
+}
+
+/// Streaming WHATWG HTML5 Tokenizer.
+pub struct Tokenizer {
+    priv input: Vec<u8>
+    priv pos: u64
+    priv char_start_pos: u64
+    priv cur_cp: u32
+    priv reconsume: bool
+    priv cur_line: u32
+    priv cur_col: u32
+    priv next_line: u32
+    priv next_col: u32
+
+    priv state: TokenizerState
+    priv return_state: TokenizerState
+    priv cdata_allowed: bool
+    priv coalesce_characters: bool
+    priv emit_errors: bool
+    priv eof_emitted: bool
+
+    // Raw JSON mode for `tokenize_for_html5lib_test` (preserves WTF-8 lone surrogates)
+    priv raw_json_mode: bool
+    priv raw_tokens_mode: bool
+    priv escape_surrogates_double: bool
+    priv json_out: std.bytes.Bytes
+    priv json_first: bool
+    priv raw_tokens: Vec<RawTok>
+
+    // Pending emitted tokens
+    priv pending: Vec<Token>
+    priv pending_head: u64
+
+    // Active character run buffer
+    priv char_buf: std.bytes.Bytes
+
+    // Active tag state
+    priv cur_tag_is_start: bool
+    priv cur_tag_self_closing: bool
+    priv cur_tag_name: std.bytes.Bytes
+    priv cur_tag_attrs: Vec<RawAttr>
+    priv cur_tag_attr_count: u64
+    priv cur_attr_active: bool
+    priv cur_attr_is_dup: bool
+    priv cur_attr_name: std.bytes.Bytes
+    priv cur_attr_value: std.bytes.Bytes
+    priv last_start_tag: Vec<u8>
+    priv has_last_start_tag: bool
+
+    // Active comment / PI / DOCTYPE / temp buffers
+    priv comment_buf: std.bytes.Bytes
+    priv pi_target: std.bytes.Bytes
+    priv pi_data: std.bytes.Bytes
+    priv doctype_name: std.bytes.Bytes
+    priv doctype_has_name: bool
+    priv doctype_public: std.bytes.Bytes
+    priv doctype_has_public: bool
+    priv doctype_system: std.bytes.Bytes
+    priv doctype_has_system: bool
+    priv doctype_force_quirks: bool
+
+    priv temp_buf: std.bytes.Bytes
+    priv char_ref_code: u32
+
+    priv errors_list: Vec<ParseError>
+}
+
+priv fn tokenizer_from_bytes(
+    move input: Vec<u8>,
+    opts: TokenizerOptions,
+    raw_json_mode: bool,
+    raw_tokens_mode: bool,
+    escape_surrogates_double: bool,
+) -> Tokenizer {
+    let last_tag: Vec<u8> = Vec.new()
+    let has_last = false
+    if opts.last_start_tag is .Some(lst) {
+        let lbs: [u8] = lst
+        for i in 0..lbs.len() {
+            last_tag.push(lbs[i])
+        }
+        has_last = true
+    }
+    let json_out = std.bytes.Bytes.new()
+    if raw_json_mode {
+        json_out.push_byte('[')
+    }
+    Tokenizer {
+        input: move input,
+        pos: 0,
+        char_start_pos: 0,
+        cur_cp: CP_EOF,
+        reconsume: false,
+        cur_line: 1,
+        cur_col: 0,
+        next_line: 1,
+        next_col: 1,
+        state: opts.initial_state,
+        return_state: .Data,
+        cdata_allowed: opts.cdata_allowed,
+        coalesce_characters: opts.coalesce_characters,
+        emit_errors: opts.emit_errors,
+        eof_emitted: false,
+        raw_json_mode: raw_json_mode,
+        raw_tokens_mode: raw_tokens_mode,
+        escape_surrogates_double: escape_surrogates_double,
+        json_out: move json_out,
+        json_first: true,
+        raw_tokens: Vec.new(),
+        pending: Vec.new(),
+        pending_head: 0,
+        char_buf: std.bytes.Bytes.new(),
+        cur_tag_is_start: true,
+        cur_tag_self_closing: false,
+        cur_tag_name: std.bytes.Bytes.new(),
+        cur_tag_attrs: Vec.new(),
+        cur_tag_attr_count: 0,
+        cur_attr_active: false,
+        cur_attr_is_dup: false,
+        cur_attr_name: std.bytes.Bytes.new(),
+        cur_attr_value: std.bytes.Bytes.new(),
+        last_start_tag: move last_tag,
+        has_last_start_tag: has_last,
+        comment_buf: std.bytes.Bytes.new(),
+        pi_target: std.bytes.Bytes.new(),
+        pi_data: std.bytes.Bytes.new(),
+        doctype_name: std.bytes.Bytes.new(),
+        doctype_has_name: false,
+        doctype_public: std.bytes.Bytes.new(),
+        doctype_has_public: false,
+        doctype_system: std.bytes.Bytes.new(),
+        doctype_has_system: false,
+        doctype_force_quirks: false,
+        temp_buf: std.bytes.Bytes.new(),
+        char_ref_code: 0,
+        errors_list: Vec.new(),
+    }
+}
+
+/// Creates a new tokenizer with default options (`Data` state).
+pub fn Tokenizer.new(html: str) -> Tokenizer {
+    Tokenizer.with_options(html, TokenizerOptions.default())
+}
+
+/// Creates a new tokenizer with explicit `TokenizerOptions`.
+pub fn Tokenizer.with_options(html: str, options: TokenizerOptions) -> Tokenizer {
+    let raw = std.bytes.of_str(html)
+    tokenizer_from_bytes(move raw, options, false, false, false)
+}
+
+/// Switches the tokenizer's current state (used by the Tree Builder).
+pub fn Tokenizer.set_state(mut t: Tokenizer, state: TokenizerState) {
+    t.state = state
+}
+
+/// Sets whether `<![CDATA[` sections are allowed (true inside SVG/MathML foreign content).
+pub fn Tokenizer.set_cdata_allowed(mut t: Tokenizer, allowed: bool) {
+    t.cdata_allowed = allowed
+}
+
+/// Returns the current tokenizer state.
+pub fn Tokenizer.state(t: Tokenizer) -> TokenizerState {
+    t.state
+}
+
+/// Returns a view of all parse errors collected so far.
+pub fn Tokenizer.errors(t: Tokenizer) -> view Vec<ParseError> from { t } {
+    t.errors_list
+}
+
+// ============================================================================
+// Low-level input decoding, error recording, and token emission helpers
+// ============================================================================
+
+priv fn tok_err(mut t: Tokenizer, code: str) {
+    if !t.emit_errors { return }
+    t.errors_list.push(ParseError {
+        code: clone_str_owned(code),
+        line: t.cur_line,
+        col: t.cur_col,
+    })
+}
+
+priv fn tok_err_at(mut t: Tokenizer, code: str, line: u32, col: u32) {
+    if !t.emit_errors { return }
+    t.errors_list.push(ParseError {
+        code: clone_str_owned(code),
+        line: line,
+        col: col,
+    })
+}
+
+/// Decodes one UTF-8 / WTF-8 code point starting at `bs[at]`, returning `(cp, byte_len)`.
+priv fn decode_wtf8_at(bs: [u8], at: u64) -> (u32, u64) {
+    let b0 = bs[at]
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    let n = bs.len()
+    if (b0 & 0xE0) == 0xC0 && at + 1 < n {
+        let cp = ((b0.to_u32() & 0x1F) << 6) | (bs[at + 1].to_u32() & 0x3F)
+        return (cp, 2)
+    }
+    if (b0 & 0xF0) == 0xE0 && at + 2 < n {
+        let cp = ((b0.to_u32() & 0x0F) << 12)
+            | ((bs[at + 1].to_u32() & 0x3F) << 6)
+            | (bs[at + 2].to_u32() & 0x3F)
+        return (cp, 3)
+    }
+    if (b0 & 0xF8) == 0xF0 && at + 3 < n {
+        let cp = ((b0.to_u32() & 0x07) << 18)
+            | ((bs[at + 1].to_u32() & 0x3F) << 12)
+            | ((bs[at + 2].to_u32() & 0x3F) << 6)
+            | (bs[at + 3].to_u32() & 0x3F)
+        return (cp, 4)
+    }
+    (0xFFFD, 1)
+}
+
+/// Consumes the next preprocessed code point (or returns `cur_cp` if `reconsume` is set).
+priv fn next_char(mut t: Tokenizer) -> u32 {
+    if t.reconsume {
+        t.reconsume = false
+        return t.cur_cp
+    }
+    let bs = t.input.view_of()
+    let n = bs.len()
+    t.cur_line = t.next_line
+    t.cur_col = t.next_col
+    t.char_start_pos = t.pos
+    if t.pos >= n {
+        t.cur_cp = CP_EOF
+        return CP_EOF
+    }
+    let (cp, blen) = decode_wtf8_at(bs, t.pos)
+    t.pos += blen
+    if cp == 0x0D {
+        if t.pos < n && bs[t.pos] == 0x0A {
+            t.pos += 1
+        }
+        cp = 0x0A
+    }
+    if cp == 0x0A {
+        t.next_line += 1
+        t.next_col = 1
+    } else {
+        t.next_col += 1
+    }
+    if t.emit_errors {
+        if is_surrogate_cp(cp) {
+            tok_err(mut t, "surrogate-in-input-stream")
+        } else if is_noncharacter_cp(cp) {
+            tok_err(mut t, "noncharacter-in-input-stream")
+        } else if is_c0_or_control_input_cp(cp) {
+            tok_err(mut t, "control-character-in-input-stream")
+        }
+    }
+    t.cur_cp = cp
+    cp
+}
+
+/// Checks if `t.input[t.pos..]` starts with exact ASCII string `lit`.
+priv fn peek_exact_ascii(t: Tokenizer, lit: str) -> bool {
+    let lbs: [u8] = lit
+    let m = lbs.len()
+    let bs = t.input.view_of()
+    if t.pos + m > bs.len() { return false }
+    for i in 0..m {
+        if bs[t.pos + i] != lbs[i] { return false }
+    }
+    true
+}
+
+/// Checks if `t.input[t.pos..]` starts with ASCII case-insensitive string `lit`.
+priv fn peek_icase_ascii(t: Tokenizer, lit: str) -> bool {
+    let lbs: [u8] = lit
+    let m = lbs.len()
+    let bs = t.input.view_of()
+    if t.pos + m > bs.len() { return false }
+    std.bytes.eq_ignore_ascii_case(bs, t.pos, t.pos + m, lit)
+}
+
+/// Checks if `cur_cp` followed by `t.input[t.pos..]` matches ASCII case-insensitive `lit`
+/// (where `lit.len() >= 1`).
+priv fn cur_and_peek_icase_ascii(t: Tokenizer, lit: str) -> bool {
+    let lbs: [u8] = lit
+    let m = lbs.len()
+    if m == 0 || t.cur_cp > 0x7F { return false }
+    if vein_core.ascii_lower_byte(t.cur_cp.to_u8()) != vein_core.ascii_lower_byte(lbs[0]) {
+        return false
+    }
+    let rem = m - 1
+    let bs = t.input.view_of()
+    if t.pos + rem > bs.len() { return false }
+    for i in 0..rem {
+        if vein_core.ascii_lower_byte(bs[t.pos + i]) != vein_core.ascii_lower_byte(lbs[i + 1]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Consumes `count` ASCII characters via `next_char()` to keep line/col exact.
+priv fn consume_n_chars(mut t: Tokenizer, count: u64) {
+    for _ in 0..count {
+        let _c = next_char(mut t)
+    }
+}
+
+/// Converts a `std.bytes.Bytes` buffer into an owned `str` (without clearing `b`).
+priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str from {} {
+    let vs = b.view_of()
+    std.text.from_utf8_slice(vs) ?? {
+        let tmp = std.bytes.Bytes.with_capacity(vs.len())
+        tmp.push_bytes(vs)
+        tmp.into_str_lossy()
+    }
+}
+
+priv fn vec_bytes_to_owned_str(v: Vec<u8>) -> str from {} {
+    let vs = v.view_of()
+    std.text.from_utf8_slice(vs) ?? {
+        let tmp = std.bytes.Bytes.with_capacity(vs.len())
+        tmp.push_bytes(vs)
+        tmp.into_str_lossy()
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_str(a: [u8], s: str) -> bool {
+    let b: [u8] = s
+    bytes_eq(a, b)
+}
+
+priv fn copy_bytes_to_vec(bs: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        v.push(bs[i])
+    }
+    v
+}
+
+priv fn json_comma(mut t: Tokenizer) {
+    if !t.json_first {
+        t.json_out.push_byte(',')
+    }
+    t.json_first = false
+}
+
+priv fn flush_char_buf(mut t: Tokenizer) {
+    if t.char_buf.is_empty() { return }
+    if t.raw_json_mode {
+        json_comma(mut t)
+        t.json_out.push_str("[\"Character\",")
+        let vs = t.char_buf.view_of()
+        push_wtf8_json_string(mut t.json_out, vs, t.escape_surrogates_double)
+        t.json_out.push_byte(']')
+    } else if t.raw_tokens_mode {
+        let data = copy_bytes_to_vec(t.char_buf.view_of())
+        t.raw_tokens.push(.Character { data: move data })
+    } else {
+        let s = bytes_to_owned_str(t.char_buf)
+        t.pending.push(.Character { data: move s })
+    }
+    t.char_buf.clear()
+}
+
+priv fn emit_char(mut t: Tokenizer, cp: u32) {
+    push_cp_wtf8(mut t.char_buf, cp)
+}
+
+priv fn emit_char_bytes(mut t: Tokenizer, bs: [u8]) {
+    t.char_buf.push_bytes(bs)
+}
+
+priv fn emit_eof(mut t: Tokenizer) {
+    flush_char_buf(mut t)
+    t.eof_emitted = true
+    if !t.raw_json_mode && !t.raw_tokens_mode {
+        t.pending.push(.Eof)
+    }
+}
+
+priv fn emit_comment(mut t: Tokenizer) {
+    flush_char_buf(mut t)
+    if t.raw_json_mode {
+        json_comma(mut t)
+        t.json_out.push_str("[\"Comment\",")
+        let vs = t.comment_buf.view_of()
+        push_wtf8_json_string(mut t.json_out, vs, t.escape_surrogates_double)
+        t.json_out.push_byte(']')
+    } else if t.raw_tokens_mode {
+        let data = copy_bytes_to_vec(t.comment_buf.view_of())
+        t.raw_tokens.push(.Comment { data: move data })
+    } else {
+        let s = bytes_to_owned_str(t.comment_buf)
+        t.pending.push(.Comment { data: move s })
+    }
+    t.comment_buf.clear()
+}
+
+priv fn emit_pi(mut t: Tokenizer) {
+    flush_char_buf(mut t)
+    if t.raw_json_mode {
+        json_comma(mut t)
+        t.json_out.push_str("[\"ProcessingInstruction\",")
+        push_wtf8_json_string(mut t.json_out, t.pi_target.view_of(), t.escape_surrogates_double)
+        t.json_out.push_byte(',')
+        push_wtf8_json_string(mut t.json_out, t.pi_data.view_of(), t.escape_surrogates_double)
+        t.json_out.push_byte(']')
+    } else if t.raw_tokens_mode {
+        let tgt = copy_bytes_to_vec(t.pi_target.view_of())
+        let dat = copy_bytes_to_vec(t.pi_data.view_of())
+        t.raw_tokens.push(.ProcessingInstruction { target: move tgt, data: move dat })
+    } else {
+        let tgt = bytes_to_owned_str(t.pi_target)
+        let dat = bytes_to_owned_str(t.pi_data)
+        t.pending.push(.ProcessingInstruction { target: move tgt, data: move dat })
+    }
+    t.pi_target.clear()
+    t.pi_data.clear()
+}
+
+priv fn pi_target_starts_with_xml(t: Tokenizer) -> bool {
+    let bs = t.pi_target.view_of()
+    bs.len() >= 3
+        && vein_core.ascii_lower_byte(bs[0]) == 'x'
+        && vein_core.ascii_lower_byte(bs[1]) == 'm'
+        && vein_core.ascii_lower_byte(bs[2]) == 'l'
+}
+
+priv fn pi_fallback_to_bogus_comment(mut t: Tokenizer) {
+    t.comment_buf.clear()
+    t.comment_buf.push_byte('?')
+    t.comment_buf.push_bytes(t.pi_target.view_of())
+    t.pi_target.clear()
+    t.pi_data.clear()
+    t.reconsume = true
+    t.state = .BogusComment
+}
+
+priv fn emit_doctype(mut t: Tokenizer) {
+    flush_char_buf(mut t)
+    if t.raw_json_mode {
+        json_comma(mut t)
+        t.json_out.push_str("[\"DOCTYPE\",")
+        if t.doctype_has_name {
+            let vs = t.doctype_name.view_of()
+            push_wtf8_json_string(mut t.json_out, vs, t.escape_surrogates_double)
+        } else {
+            t.json_out.push_str("null")
+        }
+        t.json_out.push_byte(',')
+        if t.doctype_has_public {
+            let vs = t.doctype_public.view_of()
+            push_wtf8_json_string(mut t.json_out, vs, t.escape_surrogates_double)
+        } else {
+            t.json_out.push_str("null")
+        }
+        t.json_out.push_byte(',')
+        if t.doctype_has_system {
+            let vs = t.doctype_system.view_of()
+            push_wtf8_json_string(mut t.json_out, vs, t.escape_surrogates_double)
+        } else {
+            t.json_out.push_str("null")
+        }
+        t.json_out.push_byte(',')
+        if !t.doctype_force_quirks {
+            t.json_out.push_str("true")
+        } else {
+            t.json_out.push_str("false")
+        }
+        t.json_out.push_byte(']')
+    } else if t.raw_tokens_mode {
+        let name: Option<Vec<u8>> = if t.doctype_has_name {
+            .Some(copy_bytes_to_vec(t.doctype_name.view_of()))
+        } else {
+            .None
+        }
+        let pub_id: Option<Vec<u8>> = if t.doctype_has_public {
+            .Some(copy_bytes_to_vec(t.doctype_public.view_of()))
+        } else {
+            .None
+        }
+        let sys_id: Option<Vec<u8>> = if t.doctype_has_system {
+            .Some(copy_bytes_to_vec(t.doctype_system.view_of()))
+        } else {
+            .None
+        }
+        t.raw_tokens.push(.Doctype {
+            name: move name,
+            public_id: move pub_id,
+            system_id: move sys_id,
+            force_quirks: t.doctype_force_quirks,
+        })
+    } else {
+        let name: Option<str> = if t.doctype_has_name {
+            .Some(bytes_to_owned_str(t.doctype_name))
+        } else {
+            .None
+        }
+        let pub_id: Option<str> = if t.doctype_has_public {
+            .Some(bytes_to_owned_str(t.doctype_public))
+        } else {
+            .None
+        }
+        let sys_id: Option<str> = if t.doctype_has_system {
+            .Some(bytes_to_owned_str(t.doctype_system))
+        } else {
+            .None
+        }
+        t.pending.push(.Doctype {
+            name: move name,
+            public_id: move pub_id,
+            system_id: move sys_id,
+            force_quirks: t.doctype_force_quirks,
+        })
+    }
+    t.doctype_name.clear()
+    t.doctype_public.clear()
+    t.doctype_system.clear()
+    t.doctype_has_name = false
+    t.doctype_has_public = false
+    t.doctype_has_system = false
+    t.doctype_force_quirks = false
+}
+
+priv fn start_new_tag(mut t: Tokenizer, is_start: bool) {
+    t.cur_tag_is_start = is_start
+    t.cur_tag_self_closing = false
+    t.cur_tag_name.clear()
+    t.cur_tag_attrs.clear()
+    t.cur_tag_attr_count = 0
+    t.cur_attr_active = false
+    t.cur_attr_is_dup = false
+    t.cur_attr_name.clear()
+    t.cur_attr_value.clear()
+}
+
+priv fn start_new_attr(mut t: Tokenizer) {
+    finish_current_attr(mut t)
+    t.cur_attr_active = true
+    t.cur_attr_is_dup = false
+    t.cur_attr_name.clear()
+    t.cur_attr_value.clear()
+}
+
+/// Called when leaving `AttributeName` state to detect duplicate attributes (WHATWG §13.2.5.33).
+priv fn check_dup_attr_name(mut t: Tokenizer) {
+    if !t.cur_attr_active { return }
+    let name_view = t.cur_attr_name.view_of()
+    let attrs_slice = t.cur_tag_attrs.view_of()
+    let is_dup = for i in 0..attrs_slice.len() {
+        let existing = attrs_slice[i]
+        if bytes_eq(existing.name.view_of(), name_view) {
+            break true
+        }
+    } else {
+        false
+    }
+    if is_dup {
+        t.cur_attr_is_dup = true
+        tok_err(mut t, "duplicate-attribute")
+    }
+}
+
+priv fn finish_current_attr(mut t: Tokenizer) {
+    if !t.cur_attr_active { return }
+    t.cur_tag_attr_count += 1
+    if !t.cur_attr_is_dup {
+        let name_vec = copy_bytes_to_vec(t.cur_attr_name.view_of())
+        let val_vec = copy_bytes_to_vec(t.cur_attr_value.view_of())
+        t.cur_tag_attrs.push(RawAttr {
+            name: move name_vec,
+            value: move val_vec,
+        })
+    }
+    t.cur_attr_active = false
+    t.cur_attr_is_dup = false
+    t.cur_attr_name.clear()
+    t.cur_attr_value.clear()
+}
+
+priv fn emit_current_tag(mut t: Tokenizer) {
+    finish_current_attr(mut t)
+    flush_char_buf(mut t)
+    if t.cur_tag_is_start {
+        t.last_start_tag = copy_bytes_to_vec(t.cur_tag_name.view_of())
+        t.has_last_start_tag = true
+        if t.raw_json_mode {
+            json_comma(mut t)
+            t.json_out.push_str("[\"StartTag\",")
+            let nvs = t.cur_tag_name.view_of()
+            push_wtf8_json_string(mut t.json_out, nvs, t.escape_surrogates_double)
+            t.json_out.push_str(",{")
+            let attr_slice = t.cur_tag_attrs.view_of()
+            for i in 0..attr_slice.len() {
+                if i > 0 { t.json_out.push_byte(',') }
+                let a = attr_slice[i]
+                push_wtf8_json_string(mut t.json_out, a.name.view_of(), t.escape_surrogates_double)
+                t.json_out.push_byte(':')
+                push_wtf8_json_string(mut t.json_out, a.value.view_of(), t.escape_surrogates_double)
+            }
+            t.json_out.push_byte('}')
+            if t.cur_tag_self_closing {
+                t.json_out.push_str(",true")
+            }
+            t.json_out.push_byte(']')
+        } else if t.raw_tokens_mode {
+            let name = copy_bytes_to_vec(t.cur_tag_name.view_of())
+            let moved_attrs = std.mem.replace(mut t.cur_tag_attrs, Vec.new())
+            t.raw_tokens.push(.StartTag {
+                name: move name,
+                attrs: move moved_attrs,
+                self_closing: t.cur_tag_self_closing,
+            })
+        } else {
+            let name = bytes_to_owned_str(t.cur_tag_name)
+            let attr_slice = t.cur_tag_attrs.view_of()
+            let attrs: Vec<TokenAttribute> = Vec.with_capacity(attr_slice.len())
+            for i in 0..attr_slice.len() {
+                let a = attr_slice[i]
+                attrs.push(TokenAttribute {
+                    name: vec_bytes_to_owned_str(a.name),
+                    value: vec_bytes_to_owned_str(a.value),
+                })
+            }
+            t.pending.push(.StartTag {
+                name: move name,
+                attrs: move attrs,
+                self_closing: t.cur_tag_self_closing,
+            })
+        }
+    } else {
+        if t.cur_tag_attr_count > 0 {
+            tok_err(mut t, "end-tag-with-attributes")
+        }
+        if t.cur_tag_self_closing {
+            tok_err(mut t, "end-tag-with-trailing-solidus")
+        }
+        if t.raw_json_mode {
+            json_comma(mut t)
+            t.json_out.push_str("[\"EndTag\",")
+            let nvs = t.cur_tag_name.view_of()
+            push_wtf8_json_string(mut t.json_out, nvs, t.escape_surrogates_double)
+            t.json_out.push_byte(']')
+        } else if t.raw_tokens_mode {
+            let name = copy_bytes_to_vec(t.cur_tag_name.view_of())
+            t.raw_tokens.push(.EndTag { name: move name })
+        } else {
+            let name = bytes_to_owned_str(t.cur_tag_name)
+            t.pending.push(.EndTag { name: move name })
+        }
+    }
+    t.cur_tag_name.clear()
+    t.cur_tag_attrs.clear()
+    t.cur_tag_attr_count = 0
+}
+
+priv fn is_appropriate_end_tag(t: Tokenizer) -> bool {
+    t.has_last_start_tag && bytes_eq(t.cur_tag_name.view_of(), t.last_start_tag.view_of())
+}
+
+priv fn flush_char_ref_temp_buf(mut t: Tokenizer) {
+    let vs = t.temp_buf.view_of()
+    if is_consumed_in_attr(t.return_state) {
+        t.cur_attr_value.push_bytes(vs)
+    } else {
+        t.char_buf.push_bytes(vs)
+    }
+}
+
+priv fn emit_char_ref_cp(mut t: Tokenizer, cp: u32) {
+    if is_consumed_in_attr(t.return_state) {
+        push_cp_wtf8(mut t.cur_attr_value, cp)
+    } else {
+        push_cp_wtf8(mut t.char_buf, cp)
+    }
+}
+
+priv fn start_new_doctype(mut t: Tokenizer) {
+    t.doctype_name.clear()
+    t.doctype_public.clear()
+    t.doctype_system.clear()
+    t.doctype_has_name = false
+    t.doctype_has_public = false
+    t.doctype_has_system = false
+    t.doctype_force_quirks = false
+}
+
+// ============================================================================
+// Full 80-State WHATWG HTML5 State Machine Step (§13.2.5)
+// ============================================================================
+
+priv fn step(mut t: Tokenizer) {
+    match t.state {
+        // 13.2.5.1 Data state
+        .Data => {
+            let c = next_char(mut t)
+            match c {
+                0x26 => { // '&'
+                    t.return_state = .Data
+                    t.state = .CharacterReference
+                }
+                0x3C => { // '<'
+                    t.state = .TagOpen
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    emit_char(mut t, 0x00)
+                }
+                CP_EOF => {
+                    emit_eof(mut t)
+                }
+                _ => {
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.2 RCDATA state
+        .Rcdata => {
+            let c = next_char(mut t)
+            match c {
+                0x26 => {
+                    t.return_state = .Rcdata
+                    t.state = .CharacterReference
+                }
+                0x3C => {
+                    t.state = .RcdataLessThanSign
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    emit_eof(mut t)
+                }
+                _ => {
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.3 RAWTEXT state
+        .Rawtext => {
+            let c = next_char(mut t)
+            match c {
+                0x3C => {
+                    t.state = .RawtextLessThanSign
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    emit_eof(mut t)
+                }
+                _ => {
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.4 Script data state
+        .ScriptData => {
+            let c = next_char(mut t)
+            match c {
+                0x3C => {
+                    t.state = .ScriptDataLessThanSign
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    emit_eof(mut t)
+                }
+                _ => {
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.5 PLAINTEXT state
+        .Plaintext => {
+            let c = next_char(mut t)
+            match c {
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    emit_eof(mut t)
+                }
+                _ => {
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.6 Tag open state
+        .TagOpen => {
+            let c = next_char(mut t)
+            if c == 0x21 { // '!'
+                t.state = .MarkupDeclarationOpen
+            } else if c == 0x2F { // '/'
+                t.state = .EndTagOpen
+            } else if is_ascii_alpha_cp(c) {
+                start_new_tag(mut t, true)
+                t.reconsume = true
+                t.state = .TagName
+            } else if c == 0x3F { // '?'
+                t.pi_target.clear()
+                t.pi_data.clear()
+                t.state = .ProcessingInstructionTargetStart
+            } else if c == CP_EOF {
+                tok_err(mut t, "eof-before-tag-name")
+                emit_char(mut t, 0x3C)
+                emit_eof(mut t)
+            } else {
+                tok_err(mut t, "invalid-first-character-of-tag-name")
+                emit_char(mut t, 0x3C)
+                t.reconsume = true
+                t.state = .Data
+            }
+        }
+
+        // 13.2.5.7 End tag open state
+        .EndTagOpen => {
+            let c = next_char(mut t)
+            if is_ascii_alpha_cp(c) {
+                start_new_tag(mut t, false)
+                t.reconsume = true
+                t.state = .TagName
+            } else if c == 0x3E { // '>'
+                tok_err(mut t, "missing-end-tag-name")
+                t.state = .Data
+            } else if c == CP_EOF {
+                tok_err(mut t, "eof-before-tag-name")
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x2F)
+                emit_eof(mut t)
+            } else {
+                tok_err(mut t, "invalid-first-character-of-tag-name")
+                t.comment_buf.clear()
+                t.reconsume = true
+                t.state = .BogusComment
+            }
+        }
+
+        // 13.2.5.8 Tag name state
+        .TagName => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {
+                    t.state = .BeforeAttributeName
+                }
+                0x2F => { // '/'
+                    t.state = .SelfClosingStartTag
+                }
+                0x3E => { // '>'
+                    t.state = .Data
+                    emit_current_tag(mut t)
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.cur_tag_name, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-tag")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    if is_ascii_upper_cp(c) {
+                        t.cur_tag_name.push_byte((c + 0x20).to_u8())
+                    } else {
+                        push_cp_wtf8(mut t.cur_tag_name, c)
+                    }
+                }
+            }
+        }
+
+        // 13.2.5.9 RCDATA less-than sign state
+        .RcdataLessThanSign => {
+            let c = next_char(mut t)
+            if c == 0x2F {
+                t.temp_buf.clear()
+                t.state = .RcdataEndTagOpen
+            } else {
+                emit_char(mut t, 0x3C)
+                t.reconsume = true
+                t.state = .Rcdata
+            }
+        }
+
+        // 13.2.5.10 RCDATA end tag open state
+        .RcdataEndTagOpen => {
+            let c = next_char(mut t)
+            if is_ascii_alpha_cp(c) {
+                start_new_tag(mut t, false)
+                t.reconsume = true
+                t.state = .RcdataEndTagName
+            } else {
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x2F)
+                t.reconsume = true
+                t.state = .Rcdata
+            }
+        }
+
+        // 13.2.5.11 RCDATA end tag name state
+        .RcdataEndTagName => {
+            let c = next_char(mut t)
+            if (c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20) && is_appropriate_end_tag(t) {
+                t.state = .BeforeAttributeName
+            } else if c == 0x2F && is_appropriate_end_tag(t) {
+                t.state = .SelfClosingStartTag
+            } else if c == 0x3E && is_appropriate_end_tag(t) {
+                t.state = .Data
+                emit_current_tag(mut t)
+            } else if is_ascii_upper_cp(c) {
+                t.cur_tag_name.push_byte((c + 0x20).to_u8())
+                t.temp_buf.push_byte(c.to_u8())
+            } else if is_ascii_alpha_cp(c) {
+                t.cur_tag_name.push_byte(c.to_u8())
+                t.temp_buf.push_byte(c.to_u8())
+            } else {
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x2F)
+                emit_char_bytes(mut t, t.temp_buf.view_of())
+                t.reconsume = true
+                t.state = .Rcdata
+            }
+        }
+
+        // 13.2.5.12 RAWTEXT less-than sign state
+        .RawtextLessThanSign => {
+            let c = next_char(mut t)
+            if c == 0x2F {
+                t.temp_buf.clear()
+                t.state = .RawtextEndTagOpen
+            } else {
+                emit_char(mut t, 0x3C)
+                t.reconsume = true
+                t.state = .Rawtext
+            }
+        }
+
+        // 13.2.5.13 RAWTEXT end tag open state
+        .RawtextEndTagOpen => {
+            let c = next_char(mut t)
+            if is_ascii_alpha_cp(c) {
+                start_new_tag(mut t, false)
+                t.reconsume = true
+                t.state = .RawtextEndTagName
+            } else {
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x2F)
+                t.reconsume = true
+                t.state = .Rawtext
+            }
+        }
+
+        // 13.2.5.14 RAWTEXT end tag name state
+        .RawtextEndTagName => {
+            let c = next_char(mut t)
+            if (c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20) && is_appropriate_end_tag(t) {
+                t.state = .BeforeAttributeName
+            } else if c == 0x2F && is_appropriate_end_tag(t) {
+                t.state = .SelfClosingStartTag
+            } else if c == 0x3E && is_appropriate_end_tag(t) {
+                t.state = .Data
+                emit_current_tag(mut t)
+            } else if is_ascii_upper_cp(c) {
+                t.cur_tag_name.push_byte((c + 0x20).to_u8())
+                t.temp_buf.push_byte(c.to_u8())
+            } else if is_ascii_alpha_cp(c) {
+                t.cur_tag_name.push_byte(c.to_u8())
+                t.temp_buf.push_byte(c.to_u8())
+            } else {
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x2F)
+                emit_char_bytes(mut t, t.temp_buf.view_of())
+                t.reconsume = true
+                t.state = .Rawtext
+            }
+        }
+
+        // 13.2.5.15 Script data less-than sign state
+        .ScriptDataLessThanSign => {
+            let c = next_char(mut t)
+            if c == 0x2F {
+                t.temp_buf.clear()
+                t.state = .ScriptDataEndTagOpen
+            } else if c == 0x21 {
+                t.state = .ScriptDataEscapeStart
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x21)
+            } else {
+                emit_char(mut t, 0x3C)
+                t.reconsume = true
+                t.state = .ScriptData
+            }
+        }
+
+        // 13.2.5.16 Script data end tag open state
+        .ScriptDataEndTagOpen => {
+            let c = next_char(mut t)
+            if is_ascii_alpha_cp(c) {
+                start_new_tag(mut t, false)
+                t.reconsume = true
+                t.state = .ScriptDataEndTagName
+            } else {
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x2F)
+                t.reconsume = true
+                t.state = .ScriptData
+            }
+        }
+
+        // 13.2.5.17 Script data end tag name state
+        .ScriptDataEndTagName => {
+            let c = next_char(mut t)
+            if (c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20) && is_appropriate_end_tag(t) {
+                t.state = .BeforeAttributeName
+            } else if c == 0x2F && is_appropriate_end_tag(t) {
+                t.state = .SelfClosingStartTag
+            } else if c == 0x3E && is_appropriate_end_tag(t) {
+                t.state = .Data
+                emit_current_tag(mut t)
+            } else if is_ascii_upper_cp(c) {
+                t.cur_tag_name.push_byte((c + 0x20).to_u8())
+                t.temp_buf.push_byte(c.to_u8())
+            } else if is_ascii_alpha_cp(c) {
+                t.cur_tag_name.push_byte(c.to_u8())
+                t.temp_buf.push_byte(c.to_u8())
+            } else {
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x2F)
+                emit_char_bytes(mut t, t.temp_buf.view_of())
+                t.reconsume = true
+                t.state = .ScriptData
+            }
+        }
+
+        // 13.2.5.18 Script data escape start state
+        .ScriptDataEscapeStart => {
+            let c = next_char(mut t)
+            if c == 0x2D { // '-'
+                t.state = .ScriptDataEscapeStartDash
+                emit_char(mut t, 0x2D)
+            } else {
+                t.reconsume = true
+                t.state = .ScriptData
+            }
+        }
+
+        // 13.2.5.19 Script data escape start dash state
+        .ScriptDataEscapeStartDash => {
+            let c = next_char(mut t)
+            if c == 0x2D {
+                t.state = .ScriptDataEscapedDashDash
+                emit_char(mut t, 0x2D)
+            } else {
+                t.reconsume = true
+                t.state = .ScriptData
+            }
+        }
+
+        // 13.2.5.20 Script data escaped state
+        .ScriptDataEscaped => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    t.state = .ScriptDataEscapedDash
+                    emit_char(mut t, 0x2D)
+                }
+                0x3C => {
+                    t.state = .ScriptDataEscapedLessThanSign
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-script-html-comment-like-text")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.21 Script data escaped dash state
+        .ScriptDataEscapedDash => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    t.state = .ScriptDataEscapedDashDash
+                    emit_char(mut t, 0x2D)
+                }
+                0x3C => {
+                    t.state = .ScriptDataEscapedLessThanSign
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    t.state = .ScriptDataEscaped
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-script-html-comment-like-text")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    t.state = .ScriptDataEscaped
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.22 Script data escaped dash dash state
+        .ScriptDataEscapedDashDash => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    emit_char(mut t, 0x2D)
+                }
+                0x3C => {
+                    t.state = .ScriptDataEscapedLessThanSign
+                }
+                0x3E => {
+                    t.state = .ScriptData
+                    emit_char(mut t, 0x3E)
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    t.state = .ScriptDataEscaped
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-script-html-comment-like-text")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    t.state = .ScriptDataEscaped
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.23 Script data escaped less-than sign state
+        .ScriptDataEscapedLessThanSign => {
+            let c = next_char(mut t)
+            if c == 0x2F {
+                t.temp_buf.clear()
+                t.state = .ScriptDataEscapedEndTagOpen
+            } else if is_ascii_alpha_cp(c) {
+                t.temp_buf.clear()
+                emit_char(mut t, 0x3C)
+                t.reconsume = true
+                t.state = .ScriptDataDoubleEscapeStart
+            } else {
+                emit_char(mut t, 0x3C)
+                t.reconsume = true
+                t.state = .ScriptDataEscaped
+            }
+        }
+
+        // 13.2.5.24 Script data escaped end tag open state
+        .ScriptDataEscapedEndTagOpen => {
+            let c = next_char(mut t)
+            if is_ascii_alpha_cp(c) {
+                start_new_tag(mut t, false)
+                t.reconsume = true
+                t.state = .ScriptDataEscapedEndTagName
+            } else {
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x2F)
+                t.reconsume = true
+                t.state = .ScriptDataEscaped
+            }
+        }
+
+        // 13.2.5.25 Script data escaped end tag name state
+        .ScriptDataEscapedEndTagName => {
+            let c = next_char(mut t)
+            if (c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20) && is_appropriate_end_tag(t) {
+                t.state = .BeforeAttributeName
+            } else if c == 0x2F && is_appropriate_end_tag(t) {
+                t.state = .SelfClosingStartTag
+            } else if c == 0x3E && is_appropriate_end_tag(t) {
+                t.state = .Data
+                emit_current_tag(mut t)
+            } else if is_ascii_upper_cp(c) {
+                t.cur_tag_name.push_byte((c + 0x20).to_u8())
+                t.temp_buf.push_byte(c.to_u8())
+            } else if is_ascii_alpha_cp(c) {
+                t.cur_tag_name.push_byte(c.to_u8())
+                t.temp_buf.push_byte(c.to_u8())
+            } else {
+                emit_char(mut t, 0x3C)
+                emit_char(mut t, 0x2F)
+                emit_char_bytes(mut t, t.temp_buf.view_of())
+                t.reconsume = true
+                t.state = .ScriptDataEscaped
+            }
+        }
+
+        // 13.2.5.26 Script data double escape start state
+        .ScriptDataDoubleEscapeStart => {
+            let c = next_char(mut t)
+            if c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20 || c == 0x2F || c == 0x3E {
+                if bytes_eq_str(t.temp_buf.view_of(), "script") {
+                    t.state = .ScriptDataDoubleEscaped
+                } else {
+                    t.state = .ScriptDataEscaped
+                }
+                emit_char(mut t, c)
+            } else if is_ascii_upper_cp(c) {
+                t.temp_buf.push_byte((c + 0x20).to_u8())
+                emit_char(mut t, c)
+            } else if is_ascii_alpha_cp(c) {
+                t.temp_buf.push_byte(c.to_u8())
+                emit_char(mut t, c)
+            } else {
+                t.reconsume = true
+                t.state = .ScriptDataEscaped
+            }
+        }
+
+        // 13.2.5.27 Script data double escaped state
+        .ScriptDataDoubleEscaped => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    t.state = .ScriptDataDoubleEscapedDash
+                    emit_char(mut t, 0x2D)
+                }
+                0x3C => {
+                    t.state = .ScriptDataDoubleEscapedLessThanSign
+                    emit_char(mut t, 0x3C)
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-script-html-comment-like-text")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.28 Script data double escaped dash state
+        .ScriptDataDoubleEscapedDash => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    t.state = .ScriptDataDoubleEscapedDashDash
+                    emit_char(mut t, 0x2D)
+                }
+                0x3C => {
+                    t.state = .ScriptDataDoubleEscapedLessThanSign
+                    emit_char(mut t, 0x3C)
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    t.state = .ScriptDataDoubleEscaped
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-script-html-comment-like-text")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    t.state = .ScriptDataDoubleEscaped
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.29 Script data double escaped dash dash state
+        .ScriptDataDoubleEscapedDashDash => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    emit_char(mut t, 0x2D)
+                }
+                0x3C => {
+                    t.state = .ScriptDataDoubleEscapedLessThanSign
+                    emit_char(mut t, 0x3C)
+                }
+                0x3E => {
+                    t.state = .ScriptData
+                    emit_char(mut t, 0x3E)
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    t.state = .ScriptDataDoubleEscaped
+                    emit_char(mut t, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-script-html-comment-like-text")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    t.state = .ScriptDataDoubleEscaped
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.30 Script data double escaped less-than sign state
+        .ScriptDataDoubleEscapedLessThanSign => {
+            let c = next_char(mut t)
+            if c == 0x2F {
+                t.temp_buf.clear()
+                t.state = .ScriptDataDoubleEscapeEnd
+                emit_char(mut t, 0x2F)
+            } else {
+                t.reconsume = true
+                t.state = .ScriptDataDoubleEscaped
+            }
+        }
+
+        // 13.2.5.31 Script data double escape end state
+        .ScriptDataDoubleEscapeEnd => {
+            let c = next_char(mut t)
+            if c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20 || c == 0x2F || c == 0x3E {
+                if bytes_eq_str(t.temp_buf.view_of(), "script") {
+                    t.state = .ScriptDataEscaped
+                } else {
+                    t.state = .ScriptDataDoubleEscaped
+                }
+                emit_char(mut t, c)
+            } else if is_ascii_upper_cp(c) {
+                t.temp_buf.push_byte((c + 0x20).to_u8())
+                emit_char(mut t, c)
+            } else if is_ascii_alpha_cp(c) {
+                t.temp_buf.push_byte(c.to_u8())
+                emit_char(mut t, c)
+            } else {
+                t.reconsume = true
+                t.state = .ScriptDataDoubleEscaped
+            }
+        }
+
+        // 13.2.5.32 Before attribute name state
+        .BeforeAttributeName => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {}
+                0x2F | 0x3E | CP_EOF => {
+                    t.reconsume = true
+                    t.state = .AfterAttributeName
+                }
+                0x3D => { // '='
+                    tok_err(mut t, "unexpected-equals-sign-before-attribute-name")
+                    start_new_attr(mut t)
+                    t.cur_attr_name.push_byte('=')
+                    t.state = .AttributeName
+                }
+                _ => {
+                    start_new_attr(mut t)
+                    t.reconsume = true
+                    t.state = .AttributeName
+                }
+            }
+        }
+
+        // 13.2.5.33 Attribute name state
+        .AttributeName => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 | 0x2F | 0x3E | CP_EOF => {
+                    check_dup_attr_name(mut t)
+                    t.reconsume = true
+                    t.state = .AfterAttributeName
+                }
+                0x3D => { // '='
+                    check_dup_attr_name(mut t)
+                    t.state = .BeforeAttributeValue
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.cur_attr_name, 0xFFFD)
+                }
+                0x22 | 0x27 | 0x3C => { // '"', '\'', '<'
+                    tok_err(mut t, "unexpected-character-in-attribute-name")
+                    t.cur_attr_name.push_byte(c.to_u8())
+                }
+                _ => {
+                    if is_ascii_upper_cp(c) {
+                        t.cur_attr_name.push_byte((c + 0x20).to_u8())
+                    } else {
+                        push_cp_wtf8(mut t.cur_attr_name, c)
+                    }
+                }
+            }
+        }
+
+        // 13.2.5.34 After attribute name state
+        .AfterAttributeName => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {}
+                0x2F => {
+                    t.state = .SelfClosingStartTag
+                }
+                0x3D => {
+                    t.state = .BeforeAttributeValue
+                }
+                0x3E => {
+                    t.state = .Data
+                    emit_current_tag(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-tag")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    start_new_attr(mut t)
+                    t.reconsume = true
+                    t.state = .AttributeName
+                }
+            }
+        }
+
+        // 13.2.5.35 Before attribute value state
+        .BeforeAttributeValue => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {}
+                0x22 => { // '"'
+                    t.state = .AttributeValueDoubleQuoted
+                }
+                0x27 => { // '\''
+                    t.state = .AttributeValueSingleQuoted
+                }
+                0x3E => { // '>'
+                    tok_err(mut t, "missing-attribute-value")
+                    t.state = .Data
+                    emit_current_tag(mut t)
+                }
+                _ => {
+                    t.reconsume = true
+                    t.state = .AttributeValueUnquoted
+                }
+            }
+        }
+
+        // 13.2.5.36 Attribute value (double-quoted) state
+        .AttributeValueDoubleQuoted => {
+            let c = next_char(mut t)
+            match c {
+                0x22 => {
+                    t.state = .AfterAttributeValueQuoted
+                }
+                0x26 => {
+                    t.return_state = .AttributeValueDoubleQuoted
+                    t.state = .CharacterReference
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.cur_attr_value, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-tag")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    push_cp_wtf8(mut t.cur_attr_value, c)
+                }
+            }
+        }
+
+        // 13.2.5.37 Attribute value (single-quoted) state
+        .AttributeValueSingleQuoted => {
+            let c = next_char(mut t)
+            match c {
+                0x27 => {
+                    t.state = .AfterAttributeValueQuoted
+                }
+                0x26 => {
+                    t.return_state = .AttributeValueSingleQuoted
+                    t.state = .CharacterReference
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.cur_attr_value, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-tag")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    push_cp_wtf8(mut t.cur_attr_value, c)
+                }
+            }
+        }
+
+        // 13.2.5.38 Attribute value (unquoted) state
+        .AttributeValueUnquoted => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {
+                    t.state = .BeforeAttributeName
+                }
+                0x26 => {
+                    t.return_state = .AttributeValueUnquoted
+                    t.state = .CharacterReference
+                }
+                0x3E => {
+                    t.state = .Data
+                    emit_current_tag(mut t)
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.cur_attr_value, 0xFFFD)
+                }
+                0x22 | 0x27 | 0x3C | 0x3D | 0x60 => { // '"', '\'', '<', '=', '`'
+                    tok_err(mut t, "unexpected-character-in-unquoted-attribute-value")
+                    t.cur_attr_value.push_byte(c.to_u8())
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-tag")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    push_cp_wtf8(mut t.cur_attr_value, c)
+                }
+            }
+        }
+
+        // 13.2.5.39 After attribute value (quoted) state
+        .AfterAttributeValueQuoted => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {
+                    t.state = .BeforeAttributeName
+                }
+                0x2F => {
+                    t.state = .SelfClosingStartTag
+                }
+                0x3E => {
+                    t.state = .Data
+                    emit_current_tag(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-tag")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "missing-whitespace-between-attributes")
+                    t.reconsume = true
+                    t.state = .BeforeAttributeName
+                }
+            }
+        }
+
+        // 13.2.5.40 Self-closing start tag state
+        .SelfClosingStartTag => {
+            let c = next_char(mut t)
+            match c {
+                0x3E => {
+                    t.cur_tag_self_closing = true
+                    t.state = .Data
+                    emit_current_tag(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-tag")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "unexpected-solidus-in-tag")
+                    t.reconsume = true
+                    t.state = .BeforeAttributeName
+                }
+            }
+        }
+
+        // 13.2.5.41 Bogus comment state
+        .BogusComment => {
+            let c = next_char(mut t)
+            match c {
+                0x3E => {
+                    t.state = .Data
+                    emit_comment(mut t)
+                }
+                CP_EOF => {
+                    emit_comment(mut t)
+                    emit_eof(mut t)
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.comment_buf, 0xFFFD)
+                }
+                _ => {
+                    push_cp_wtf8(mut t.comment_buf, c)
+                }
+            }
+        }
+
+        // 13.2.5.42 Markup declaration open state
+        .MarkupDeclarationOpen => {
+            if peek_exact_ascii(t, "--") {
+                consume_n_chars(mut t, 2)
+                t.comment_buf.clear()
+                t.state = .CommentStart
+            } else if peek_icase_ascii(t, "DOCTYPE") {
+                consume_n_chars(mut t, 7)
+                t.state = .Doctype
+            } else if peek_exact_ascii(t, "[CDATA[") {
+                consume_n_chars(mut t, 7)
+                if t.cdata_allowed {
+                    t.state = .CdataSection
+                } else {
+                    tok_err_at(mut t, "cdata-in-html-content", t.cur_line, t.cur_col)
+                    t.comment_buf.clear()
+                    t.comment_buf.push_str("[CDATA[")
+                    t.state = .BogusComment
+                }
+            } else {
+                tok_err_at(mut t, "incorrectly-opened-comment", t.next_line, t.next_col)
+                t.comment_buf.clear()
+                t.state = .BogusComment
+            }
+        }
+
+        // 13.2.5.43 Comment start state
+        .CommentStart => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    t.state = .CommentStartDash
+                }
+                0x3E => {
+                    tok_err(mut t, "abrupt-closing-of-empty-comment")
+                    t.state = .Data
+                    emit_comment(mut t)
+                }
+                _ => {
+                    t.reconsume = true
+                    t.state = .Comment
+                }
+            }
+        }
+
+        // 13.2.5.44 Comment start dash state
+        .CommentStartDash => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    t.state = .CommentEnd
+                }
+                0x3E => {
+                    tok_err(mut t, "abrupt-closing-of-empty-comment")
+                    t.state = .Data
+                    emit_comment(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-comment")
+                    emit_comment(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    t.comment_buf.push_byte('-')
+                    t.reconsume = true
+                    t.state = .Comment
+                }
+            }
+        }
+
+        // 13.2.5.45 Comment state
+        .Comment => {
+            let c = next_char(mut t)
+            match c {
+                0x3C => {
+                    t.comment_buf.push_byte('<')
+                    t.state = .CommentLessThanSign
+                }
+                0x2D => {
+                    t.state = .CommentEndDash
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.comment_buf, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-comment")
+                    emit_comment(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    push_cp_wtf8(mut t.comment_buf, c)
+                }
+            }
+        }
+
+        // 13.2.5.46 Comment less-than sign state
+        .CommentLessThanSign => {
+            let c = next_char(mut t)
+            match c {
+                0x21 => {
+                    t.comment_buf.push_byte('!')
+                    t.state = .CommentLessThanSignBang
+                }
+                0x3C => {
+                    t.comment_buf.push_byte('<')
+                }
+                _ => {
+                    t.reconsume = true
+                    t.state = .Comment
+                }
+            }
+        }
+
+        // 13.2.5.47 Comment less-than sign bang state
+        .CommentLessThanSignBang => {
+            let c = next_char(mut t)
+            if c == 0x2D {
+                t.state = .CommentLessThanSignBangDash
+            } else {
+                t.reconsume = true
+                t.state = .Comment
+            }
+        }
+
+        // 13.2.5.48 Comment less-than sign bang dash state
+        .CommentLessThanSignBangDash => {
+            let c = next_char(mut t)
+            if c == 0x2D {
+                t.state = .CommentLessThanSignBangDashDash
+            } else {
+                t.reconsume = true
+                t.state = .CommentEndDash
+            }
+        }
+
+        // 13.2.5.49 Comment less-than sign bang dash dash state
+        .CommentLessThanSignBangDashDash => {
+            let c = next_char(mut t)
+            if c == 0x3E || c == CP_EOF {
+                t.reconsume = true
+                t.state = .CommentEnd
+            } else {
+                tok_err(mut t, "nested-comment")
+                t.reconsume = true
+                t.state = .CommentEnd
+            }
+        }
+
+        // 13.2.5.50 Comment end dash state
+        .CommentEndDash => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    t.state = .CommentEnd
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-comment")
+                    emit_comment(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    t.comment_buf.push_byte('-')
+                    t.reconsume = true
+                    t.state = .Comment
+                }
+            }
+        }
+
+        // 13.2.5.51 Comment end state
+        .CommentEnd => {
+            let c = next_char(mut t)
+            match c {
+                0x3E => {
+                    t.state = .Data
+                    emit_comment(mut t)
+                }
+                0x21 => {
+                    t.state = .CommentEndBang
+                }
+                0x2D => {
+                    t.comment_buf.push_byte('-')
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-comment")
+                    emit_comment(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    t.comment_buf.push_str("--")
+                    t.reconsume = true
+                    t.state = .Comment
+                }
+            }
+        }
+
+        // 13.2.5.52 Comment end bang state
+        .CommentEndBang => {
+            let c = next_char(mut t)
+            match c {
+                0x2D => {
+                    t.comment_buf.push_str("--!")
+                    t.state = .CommentEndDash
+                }
+                0x3E => {
+                    tok_err(mut t, "incorrectly-closed-comment")
+                    t.state = .Data
+                    emit_comment(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-comment")
+                    emit_comment(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    t.comment_buf.push_str("--!")
+                    t.reconsume = true
+                    t.state = .Comment
+                }
+            }
+        }
+
+        // 13.2.5.53 DOCTYPE state
+        .Doctype => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {
+                    t.state = .BeforeDoctypeName
+                }
+                0x3E => {
+                    t.reconsume = true
+                    t.state = .BeforeDoctypeName
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    start_new_doctype(mut t)
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "missing-whitespace-before-doctype-name")
+                    t.reconsume = true
+                    t.state = .BeforeDoctypeName
+                }
+            }
+        }
+
+        // 13.2.5.54 Before DOCTYPE name state
+        .BeforeDoctypeName => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {}
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    start_new_doctype(mut t)
+                    t.doctype_has_name = true
+                    push_cp_wtf8(mut t.doctype_name, 0xFFFD)
+                    t.state = .DoctypeName
+                }
+                0x3E => {
+                    tok_err(mut t, "missing-doctype-name")
+                    start_new_doctype(mut t)
+                    t.doctype_force_quirks = true
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    start_new_doctype(mut t)
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    start_new_doctype(mut t)
+                    t.doctype_has_name = true
+                    if is_ascii_upper_cp(c) {
+                        t.doctype_name.push_byte((c + 0x20).to_u8())
+                    } else {
+                        push_cp_wtf8(mut t.doctype_name, c)
+                    }
+                    t.state = .DoctypeName
+                }
+            }
+        }
+
+        // 13.2.5.55 DOCTYPE name state
+        .DoctypeName => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {
+                    t.state = .AfterDoctypeName
+                }
+                0x3E => {
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.doctype_name, 0xFFFD)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    if is_ascii_upper_cp(c) {
+                        t.doctype_name.push_byte((c + 0x20).to_u8())
+                    } else {
+                        push_cp_wtf8(mut t.doctype_name, c)
+                    }
+                }
+            }
+        }
+
+        // 13.2.5.56 After DOCTYPE name state
+        .AfterDoctypeName => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {}
+                0x3E => {
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    if cur_and_peek_icase_ascii(t, "PUBLIC") {
+                        consume_n_chars(mut t, 5)
+                        t.state = .AfterDoctypePublicKeyword
+                    } else if cur_and_peek_icase_ascii(t, "SYSTEM") {
+                        consume_n_chars(mut t, 5)
+                        t.state = .AfterDoctypeSystemKeyword
+                    } else {
+                        tok_err(mut t, "invalid-character-sequence-after-doctype-name")
+                        t.doctype_force_quirks = true
+                        t.reconsume = true
+                        t.state = .BogusDoctype
+                    }
+                }
+            }
+        }
+
+        // 13.2.5.57 After DOCTYPE public keyword state
+        .AfterDoctypePublicKeyword => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {
+                    t.state = .BeforeDoctypePublicIdentifier
+                }
+                0x22 => {
+                    tok_err(mut t, "missing-whitespace-after-doctype-public-keyword")
+                    t.doctype_public.clear()
+                    t.doctype_has_public = true
+                    t.state = .DoctypePublicIdentifierDoubleQuoted
+                }
+                0x27 => {
+                    tok_err(mut t, "missing-whitespace-after-doctype-public-keyword")
+                    t.doctype_public.clear()
+                    t.doctype_has_public = true
+                    t.state = .DoctypePublicIdentifierSingleQuoted
+                }
+                0x3E => {
+                    tok_err(mut t, "missing-doctype-public-identifier")
+                    t.doctype_force_quirks = true
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "missing-quote-before-doctype-public-identifier")
+                    t.doctype_force_quirks = true
+                    t.reconsume = true
+                    t.state = .BogusDoctype
+                }
+            }
+        }
+
+        // 13.2.5.58 Before DOCTYPE public identifier state
+        .BeforeDoctypePublicIdentifier => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {}
+                0x22 => {
+                    t.doctype_public.clear()
+                    t.doctype_has_public = true
+                    t.state = .DoctypePublicIdentifierDoubleQuoted
+                }
+                0x27 => {
+                    t.doctype_public.clear()
+                    t.doctype_has_public = true
+                    t.state = .DoctypePublicIdentifierSingleQuoted
+                }
+                0x3E => {
+                    tok_err(mut t, "missing-doctype-public-identifier")
+                    t.doctype_force_quirks = true
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "missing-quote-before-doctype-public-identifier")
+                    t.doctype_force_quirks = true
+                    t.reconsume = true
+                    t.state = .BogusDoctype
+                }
+            }
+        }
+
+        // 13.2.5.59 DOCTYPE public identifier (double-quoted) state
+        .DoctypePublicIdentifierDoubleQuoted => {
+            let c = next_char(mut t)
+            match c {
+                0x22 => {
+                    t.state = .AfterDoctypePublicIdentifier
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.doctype_public, 0xFFFD)
+                }
+                0x3E => {
+                    tok_err(mut t, "abrupt-doctype-public-identifier")
+                    t.doctype_force_quirks = true
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    push_cp_wtf8(mut t.doctype_public, c)
+                }
+            }
+        }
+
+        // 13.2.5.60 DOCTYPE public identifier (single-quoted) state
+        .DoctypePublicIdentifierSingleQuoted => {
+            let c = next_char(mut t)
+            match c {
+                0x27 => {
+                    t.state = .AfterDoctypePublicIdentifier
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.doctype_public, 0xFFFD)
+                }
+                0x3E => {
+                    tok_err(mut t, "abrupt-doctype-public-identifier")
+                    t.doctype_force_quirks = true
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    push_cp_wtf8(mut t.doctype_public, c)
+                }
+            }
+        }
+
+        // 13.2.5.61 After DOCTYPE public identifier state
+        .AfterDoctypePublicIdentifier => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {
+                    t.state = .BetweenDoctypePublicAndSystemIdentifiers
+                }
+                0x3E => {
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                0x22 => {
+                    tok_err(mut t, "missing-whitespace-between-doctype-public-and-system-identifiers")
+                    t.doctype_system.clear()
+                    t.doctype_has_system = true
+                    t.state = .DoctypeSystemIdentifierDoubleQuoted
+                }
+                0x27 => {
+                    tok_err(mut t, "missing-whitespace-between-doctype-public-and-system-identifiers")
+                    t.doctype_system.clear()
+                    t.doctype_has_system = true
+                    t.state = .DoctypeSystemIdentifierSingleQuoted
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "missing-quote-before-doctype-system-identifier")
+                    t.doctype_force_quirks = true
+                    t.reconsume = true
+                    t.state = .BogusDoctype
+                }
+            }
+        }
+
+        // 13.2.5.62 Between DOCTYPE public and system identifiers state
+        .BetweenDoctypePublicAndSystemIdentifiers => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {}
+                0x3E => {
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                0x22 => {
+                    t.doctype_system.clear()
+                    t.doctype_has_system = true
+                    t.state = .DoctypeSystemIdentifierDoubleQuoted
+                }
+                0x27 => {
+                    t.doctype_system.clear()
+                    t.doctype_has_system = true
+                    t.state = .DoctypeSystemIdentifierSingleQuoted
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "missing-quote-before-doctype-system-identifier")
+                    t.doctype_force_quirks = true
+                    t.reconsume = true
+                    t.state = .BogusDoctype
+                }
+            }
+        }
+
+        // 13.2.5.63 After DOCTYPE system keyword state
+        .AfterDoctypeSystemKeyword => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {
+                    t.state = .BeforeDoctypeSystemIdentifier
+                }
+                0x22 => {
+                    tok_err(mut t, "missing-whitespace-after-doctype-system-keyword")
+                    t.doctype_system.clear()
+                    t.doctype_has_system = true
+                    t.state = .DoctypeSystemIdentifierDoubleQuoted
+                }
+                0x27 => {
+                    tok_err(mut t, "missing-whitespace-after-doctype-system-keyword")
+                    t.doctype_system.clear()
+                    t.doctype_has_system = true
+                    t.state = .DoctypeSystemIdentifierSingleQuoted
+                }
+                0x3E => {
+                    tok_err(mut t, "missing-doctype-system-identifier")
+                    t.doctype_force_quirks = true
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "missing-quote-before-doctype-system-identifier")
+                    t.doctype_force_quirks = true
+                    t.reconsume = true
+                    t.state = .BogusDoctype
+                }
+            }
+        }
+
+        // 13.2.5.64 Before DOCTYPE system identifier state
+        .BeforeDoctypeSystemIdentifier => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {}
+                0x22 => {
+                    t.doctype_system.clear()
+                    t.doctype_has_system = true
+                    t.state = .DoctypeSystemIdentifierDoubleQuoted
+                }
+                0x27 => {
+                    t.doctype_system.clear()
+                    t.doctype_has_system = true
+                    t.state = .DoctypeSystemIdentifierSingleQuoted
+                }
+                0x3E => {
+                    tok_err(mut t, "missing-doctype-system-identifier")
+                    t.doctype_force_quirks = true
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "missing-quote-before-doctype-system-identifier")
+                    t.doctype_force_quirks = true
+                    t.reconsume = true
+                    t.state = .BogusDoctype
+                }
+            }
+        }
+
+        // 13.2.5.65 DOCTYPE system identifier (double-quoted) state
+        .DoctypeSystemIdentifierDoubleQuoted => {
+            let c = next_char(mut t)
+            match c {
+                0x22 => {
+                    t.state = .AfterDoctypeSystemIdentifier
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.doctype_system, 0xFFFD)
+                }
+                0x3E => {
+                    tok_err(mut t, "abrupt-doctype-system-identifier")
+                    t.doctype_force_quirks = true
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    push_cp_wtf8(mut t.doctype_system, c)
+                }
+            }
+        }
+
+        // 13.2.5.66 DOCTYPE system identifier (single-quoted) state
+        .DoctypeSystemIdentifierSingleQuoted => {
+            let c = next_char(mut t)
+            match c {
+                0x27 => {
+                    t.state = .AfterDoctypeSystemIdentifier
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                    push_cp_wtf8(mut t.doctype_system, 0xFFFD)
+                }
+                0x3E => {
+                    tok_err(mut t, "abrupt-doctype-system-identifier")
+                    t.doctype_force_quirks = true
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    push_cp_wtf8(mut t.doctype_system, c)
+                }
+            }
+        }
+
+        // 13.2.5.67 After DOCTYPE system identifier state
+        .AfterDoctypeSystemIdentifier => {
+            let c = next_char(mut t)
+            match c {
+                0x09 | 0x0A | 0x0C | 0x20 => {}
+                0x3E => {
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-doctype")
+                    t.doctype_force_quirks = true
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {
+                    tok_err(mut t, "unexpected-character-after-doctype-system-identifier")
+                    t.reconsume = true
+                    t.state = .BogusDoctype
+                }
+            }
+        }
+
+        // 13.2.5.68 Bogus DOCTYPE state
+        .BogusDoctype => {
+            let c = next_char(mut t)
+            match c {
+                0x3E => {
+                    t.state = .Data
+                    emit_doctype(mut t)
+                }
+                0x00 => {
+                    tok_err(mut t, "unexpected-null-character")
+                }
+                CP_EOF => {
+                    emit_doctype(mut t)
+                    emit_eof(mut t)
+                }
+                _ => {}
+            }
+        }
+
+        // 13.2.5.69 CDATA section state
+        .CdataSection => {
+            let c = next_char(mut t)
+            match c {
+                0x5D => { // ']'
+                    t.state = .CdataSectionBracket
+                }
+                CP_EOF => {
+                    tok_err(mut t, "eof-in-cdata")
+                    emit_eof(mut t)
+                }
+                _ => {
+                    emit_char(mut t, c)
+                }
+            }
+        }
+
+        // 13.2.5.70 CDATA section bracket state
+        .CdataSectionBracket => {
+            let c = next_char(mut t)
+            if c == 0x5D {
+                t.state = .CdataSectionEnd
+            } else {
+                emit_char(mut t, 0x5D)
+                t.reconsume = true
+                t.state = .CdataSection
+            }
+        }
+
+        // 13.2.5.71 CDATA section end state
+        .CdataSectionEnd => {
+            let c = next_char(mut t)
+            match c {
+                0x5D => {
+                    emit_char(mut t, 0x5D)
+                }
+                0x3E => {
+                    t.state = .Data
+                }
+                _ => {
+                    emit_char(mut t, 0x5D)
+                    emit_char(mut t, 0x5D)
+                    t.reconsume = true
+                    t.state = .CdataSection
+                }
+            }
+        }
+
+        // 13.2.5.72 Character reference state
+        .CharacterReference => {
+            t.temp_buf.clear()
+            t.temp_buf.push_byte('&')
+            let c = next_char(mut t)
+            if is_ascii_alnum_cp(c) {
+                t.reconsume = true
+                t.state = .NamedCharacterReference
+            } else if c == 0x23 { // '#'
+                t.temp_buf.push_byte('#')
+                t.state = .NumericCharacterReference
+            } else {
+                flush_char_ref_temp_buf(mut t)
+                t.reconsume = true
+                t.state = t.return_state
+            }
+        }
+
+        // 13.2.5.73 Named character reference state
+        .NamedCharacterReference => {
+            let start = t.char_start_pos
+            let matched = match_named_entity_at(t.input.view_of(), start)
+            match matched {
+                .Some(m) => {
+                    let count = m.end_pos - start
+                    for _ in 0..count {
+                        let ch = next_char(mut t)
+                        t.temp_buf.push_byte(ch.to_u8())
+                    }
+                    let bs = t.input.view_of()
+                    let blocked_in_attr = is_consumed_in_attr(t.return_state)
+                        && !m.has_semicolon
+                        && t.pos < bs.len()
+                        && (bs[t.pos] == '=' || std.text.is_ascii_alnum(bs[t.pos]))
+                    if blocked_in_attr {
+                        flush_char_ref_temp_buf(mut t)
+                        t.state = t.return_state
+                    } else {
+                        if !m.has_semicolon {
+                            tok_err_at(mut t, "missing-semicolon-after-character-reference", t.next_line, t.next_col)
+                        }
+                        t.temp_buf.clear()
+                        push_entity_utf8(mut t.temp_buf, m.entity_index)
+                        flush_char_ref_temp_buf(mut t)
+                        t.state = t.return_state
+                    }
+                }
+                .None => {
+                    flush_char_ref_temp_buf(mut t)
+                    t.state = .AmbiguousAmpersand
+                }
+            }
+        }
+
+        // 13.2.5.74 Ambiguous ampersand state
+        .AmbiguousAmpersand => {
+            let c = next_char(mut t)
+            if is_ascii_alnum_cp(c) {
+                emit_char_ref_cp(mut t, c)
+            } else if c == 0x3B { // ';'
+                tok_err(mut t, "unknown-named-character-reference")
+                t.reconsume = true
+                t.state = t.return_state
+            } else {
+                t.reconsume = true
+                t.state = t.return_state
+            }
+        }
+
+        // 13.2.5.75 Numeric character reference state
+        .NumericCharacterReference => {
+            t.char_ref_code = 0
+            let c = next_char(mut t)
+            if c == 0x78 || c == 0x58 { // 'x' | 'X'
+                t.temp_buf.push_byte(c.to_u8())
+                t.state = .HexadecimalCharacterReferenceStart
+            } else {
+                t.reconsume = true
+                t.state = .DecimalCharacterReferenceStart
+            }
+        }
+
+        // 13.2.5.76 Hexadecimal character reference start state
+        .HexadecimalCharacterReferenceStart => {
+            let c = next_char(mut t)
+            if c <= 0x7F && std.text.is_ascii_hexdigit(c.to_u8()) {
+                t.reconsume = true
+                t.state = .HexadecimalCharacterReference
+            } else {
+                tok_err(mut t, "absence-of-digits-in-numeric-character-reference")
+                flush_char_ref_temp_buf(mut t)
+                t.reconsume = true
+                t.state = t.return_state
+            }
+        }
+
+        // 13.2.5.77 Decimal character reference start state
+        .DecimalCharacterReferenceStart => {
+            let c = next_char(mut t)
+            if is_ascii_digit_cp(c) {
+                t.reconsume = true
+                t.state = .DecimalCharacterReference
+            } else {
+                tok_err(mut t, "absence-of-digits-in-numeric-character-reference")
+                flush_char_ref_temp_buf(mut t)
+                t.reconsume = true
+                t.state = t.return_state
+            }
+        }
+
+        // 13.2.5.78 Hexadecimal character reference state
+        .HexadecimalCharacterReference => {
+            let c = next_char(mut t)
+            if c <= 0x7F && std.text.is_ascii_hexdigit(c.to_u8()) {
+                let d = std.enc.HEX_VALUES[c.to_u64()].to_u32()
+                if t.char_ref_code < 0x11_0000 {
+                    t.char_ref_code = t.char_ref_code * 16 + d
+                    if t.char_ref_code > 0x11_0000 {
+                        t.char_ref_code = 0x11_0000
+                    }
+                }
+            } else if c == 0x3B { // ';'
+                t.state = .NumericCharacterReferenceEnd
+            } else {
+                tok_err(mut t, "missing-semicolon-after-character-reference")
+                t.reconsume = true
+                t.state = .NumericCharacterReferenceEnd
+            }
+        }
+
+        // 13.2.5.79 Decimal character reference state
+        .DecimalCharacterReference => {
+            let c = next_char(mut t)
+            if is_ascii_digit_cp(c) {
+                let d = c - 0x30
+                if t.char_ref_code < 0x11_0000 {
+                    t.char_ref_code = t.char_ref_code * 10 + d
+                    if t.char_ref_code > 0x11_0000 {
+                        t.char_ref_code = 0x11_0000
+                    }
+                }
+            } else if c == 0x3B {
+                t.state = .NumericCharacterReferenceEnd
+            } else {
+                tok_err(mut t, "missing-semicolon-after-character-reference")
+                t.reconsume = true
+                t.state = .NumericCharacterReferenceEnd
+            }
+        }
+
+        // 13.2.5.80 Numeric character reference end state
+        .NumericCharacterReferenceEnd => {
+            let code = t.char_ref_code
+            if code == 0 {
+                tok_err(mut t, "null-character-reference")
+                code = 0xFFFD
+            } else if code > 0x10_FFFF {
+                tok_err(mut t, "character-reference-outside-unicode-range")
+                code = 0xFFFD
+            } else if is_surrogate_cp(code) {
+                tok_err(mut t, "surrogate-character-reference")
+                code = 0xFFFD
+            } else if is_noncharacter_cp(code) {
+                tok_err(mut t, "noncharacter-character-reference")
+            } else if is_control_char_ref_cp(code) {
+                tok_err(mut t, "control-character-reference")
+                if code >= 0x80 && code <= 0x9F {
+                    code = replace_c1_numeric_ref(code)
+                }
+            }
+            t.temp_buf.clear()
+            push_cp_wtf8(mut t.temp_buf, code)
+            flush_char_ref_temp_buf(mut t)
+            t.state = t.return_state
+        }
+
+        // Processing instruction target start state
+        .ProcessingInstructionTargetStart => {
+            let c = next_char(mut t)
+            if is_ascii_alpha_cp(c) || c == 0x5F { // ASCII alpha or '_'
+                t.pi_target.push_byte(c.to_u8())
+                t.state = .ProcessingInstructionTarget
+            } else if c == CP_EOF {
+                tok_err(mut t, "eof-in-processing-instruction")
+                emit_eof(mut t)
+            } else {
+                tok_err(mut t, "invalid-first-character-of-processing-instruction-target")
+                pi_fallback_to_bogus_comment(mut t)
+            }
+        }
+
+        // Processing instruction target state
+        .ProcessingInstructionTarget => {
+            let c = next_char(mut t)
+            if is_ascii_alnum_cp(c) || c == 0x5F || c == 0x2D { // alnum, '_', '-'
+                t.pi_target.push_byte(c.to_u8())
+            } else if c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20 {
+                if pi_target_starts_with_xml(t) {
+                    pi_fallback_to_bogus_comment(mut t)
+                } else {
+                    t.state = .ProcessingInstructionBeforeData
+                }
+            } else if c == 0x3F { // '?'
+                if pi_target_starts_with_xml(t) {
+                    pi_fallback_to_bogus_comment(mut t)
+                } else {
+                    t.state = .ProcessingInstructionQuestionMark
+                }
+            } else if c == 0x3E { // '>'
+                if pi_target_starts_with_xml(t) {
+                    t.comment_buf.clear()
+                    t.comment_buf.push_byte('?')
+                    t.comment_buf.push_bytes(t.pi_target.view_of())
+                    t.pi_target.clear()
+                    t.pi_data.clear()
+                    emit_comment(mut t)
+                    t.state = .Data
+                } else {
+                    emit_pi(mut t)
+                    t.state = .Data
+                }
+            } else if c == CP_EOF {
+                tok_err(mut t, "eof-in-processing-instruction")
+                t.pi_target.clear()
+                t.pi_data.clear()
+                emit_eof(mut t)
+            } else {
+                pi_fallback_to_bogus_comment(mut t)
+            }
+        }
+
+        // Processing instruction before data state
+        .ProcessingInstructionBeforeData => {
+            let c = next_char(mut t)
+            if c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20 {
+                // Skip leading ASCII whitespace before PI data.
+            } else if c == 0x3E { // '>'
+                emit_pi(mut t)
+                t.state = .Data
+            } else if c == 0x3F { // '?'
+                t.state = .ProcessingInstructionQuestionMark
+            } else if c == CP_EOF {
+                tok_err(mut t, "eof-in-processing-instruction")
+                t.pi_target.clear()
+                t.pi_data.clear()
+                emit_eof(mut t)
+            } else if c == 0x00 {
+                tok_err(mut t, "unexpected-null-character")
+                push_cp_wtf8(mut t.pi_data, 0xFFFD)
+                t.state = .ProcessingInstructionData
+            } else {
+                push_cp_wtf8(mut t.pi_data, c)
+                t.state = .ProcessingInstructionData
+            }
+        }
+
+        // Processing instruction data state
+        .ProcessingInstructionData => {
+            let c = next_char(mut t)
+            if c == 0x3E { // '>'
+                emit_pi(mut t)
+                t.state = .Data
+            } else if c == 0x3F { // '?'
+                t.state = .ProcessingInstructionQuestionMark
+            } else if c == CP_EOF {
+                tok_err(mut t, "eof-in-processing-instruction")
+                t.pi_target.clear()
+                t.pi_data.clear()
+                emit_eof(mut t)
+            } else if c == 0x00 {
+                tok_err(mut t, "unexpected-null-character")
+                push_cp_wtf8(mut t.pi_data, 0xFFFD)
+            } else {
+                push_cp_wtf8(mut t.pi_data, c)
+            }
+        }
+
+        // Processing instruction question mark state
+        .ProcessingInstructionQuestionMark => {
+            let c = next_char(mut t)
+            if c == 0x3E { // '>'
+                emit_pi(mut t)
+                t.state = .Data
+            } else if c == 0x3F { // '?'
+                t.pi_data.push_byte('?')
+            } else if c == CP_EOF {
+                tok_err(mut t, "eof-in-processing-instruction")
+                t.pi_target.clear()
+                t.pi_data.clear()
+                emit_eof(mut t)
+            } else if c == 0x00 {
+                tok_err(mut t, "unexpected-null-character")
+                t.pi_data.push_byte('?')
+                push_cp_wtf8(mut t.pi_data, 0xFFFD)
+                t.state = .ProcessingInstructionData
+            } else {
+                t.pi_data.push_byte('?')
+                push_cp_wtf8(mut t.pi_data, c)
+                t.state = .ProcessingInstructionData
+            }
+        }
+    }
+}
+
+/// Advances the tokenizer and returns the next emitted token (`.Eof` once input is exhausted).
+pub fn Tokenizer.next_token(mut t: Tokenizer) -> Token {
+    if t.pending_head < t.pending.len() {
+        let idx = t.pending_head
+        t.pending_head += 1
+        let tok = std.Vec.replace(mut t.pending, idx, .Eof) ?? .Eof
+        if t.pending_head == t.pending.len() {
+            t.pending.clear()
+            t.pending_head = 0
+        }
+        return tok
+    }
+    while !t.eof_emitted && t.pending.is_empty() {
+        step(mut t)
+    }
+    if t.pending_head < t.pending.len() {
+        let idx = t.pending_head
+        t.pending_head += 1
+        let tok = std.Vec.replace(mut t.pending, idx, .Eof) ?? .Eof
+        if t.pending_head == t.pending.len() {
+            t.pending.clear()
+            t.pending_head = 0
+        }
+        return tok
+    }
+    .Eof
+}
+
+/// Tokenizes `html` using default WHATWG options (`Data` state, coalesced characters).
+pub fn tokenize(html: str) -> TokenizeResult {
+    tokenize_with_options(html, TokenizerOptions.default())
+}
+
+/// Tokenizes `html` with explicit `TokenizerOptions`.
+pub fn tokenize_with_options(html: str, options: TokenizerOptions) -> TokenizeResult {
+    let tok = Tokenizer.with_options(html, options)
+    let tokens: Vec<Token> = Vec.new()
+    loop {
+        let next = tok.next_token()
+        let is_eof = next is .Eof
+        tokens.push(move next)
+        if is_eof { break }
+    }
+    TokenizeResult {
+        tokens: move tokens,
+        errors: move tok.errors_list,
+    }
+}
+
+/// Tokenizes `input` and returns the exact `html5lib-tests` JSON token array string
+/// (excluding EOF, coalescing adjacent Character tokens, supporting `doubleEscaped`,
+/// `initial_state`, and `last_start_tag`).
+pub fn tokenize_for_html5lib_test(
+    input: str,
+    double_escaped: bool,
+    initial_state: TokenizerState,
+    last_start_tag: Option<str>,
+) -> str {
+    let raw_bytes: Vec<u8> = if double_escaped {
+        decode_double_escaped_to_wtf8(input)
+    } else {
+        std.bytes.of_str(input)
+    }
+    let lst_owned: Option<str> = match last_start_tag {
+        .Some(s) => .Some(clone_str_owned(s)),
+        .None => .None,
+    }
+    let opts = TokenizerOptions {
+        initial_state: initial_state,
+        last_start_tag: move lst_owned,
+        cdata_allowed: initial_state == .CdataSection,
+        coalesce_characters: true,
+        emit_errors: true,
+    }
+    let tok = tokenizer_from_bytes(move raw_bytes, opts, true, false, double_escaped)
+    while !tok.eof_emitted {
+        step(mut tok)
+    }
+    tok.json_out.push_byte(']')
+    tok.json_out.into_str_lossy()
+}
+
+/// Tokenizes `input` into lossless WTF-8 `RawTok` items and parse errors for `html5lib-tests`.
+priv fn tokenize_raw_wtf8(
+    input: str,
+    double_escaped: bool,
+    initial_state: TokenizerState,
+    last_start_tag: Option<str>,
+) -> (Vec<RawTok>, Vec<ParseError>) {
+    let raw_bytes: Vec<u8> = if double_escaped {
+        decode_double_escaped_to_wtf8(input)
+    } else {
+        std.bytes.of_str(input)
+    }
+    let lst_owned: Option<str> = match last_start_tag {
+        .Some(s) => .Some(clone_str_owned(s)),
+        .None => .None,
+    }
+    let opts = TokenizerOptions {
+        initial_state: initial_state,
+        last_start_tag: move lst_owned,
+        cdata_allowed: initial_state == .CdataSection,
+        coalesce_characters: true,
+        emit_errors: true,
+    }
+    let tok = tokenizer_from_bytes(move raw_bytes, opts, false, true, double_escaped)
+    while !tok.eof_emitted {
+        step(mut tok)
+    }
+    (move tok.raw_tokens, move tok.errors_list)
+}
+

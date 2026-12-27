@@ -1,0 +1,510 @@
+/// Unit tests for `vein_browser` Phase A (`config`, `history`, `network`, `dom_js_bridge`).
+namespace vein_browser
+
+test "CLI argument parsing covers all browser, JS, Node, and conformance subcommands" {
+    let c_help = parse_cli_args([])?
+    assert c_help == .Help
+
+    let c_ver = parse_cli_args(["--version"])?
+    assert c_ver == .Version
+
+    let c_repl = parse_cli_args(["repl"])?
+    assert c_repl == .Repl
+
+    let c_run = parse_cli_args(["run", "-e", "1+2", "arg1"])?
+    assert c_run is .Run { file_or_code: "1+2", is_eval: true, .. }
+
+    let c_shot = parse_cli_args(["shot", "https://example.com", "out.png", "--size", "800x600", "--ahem", "--dark"])?
+    if c_shot is .Shot { url, out_path, config } {
+        assert url == "https://example.com"
+        assert out_path == "out.png"
+        assert config.width == 800u32 && config.height == 600u32
+        assert config.ahem && config.dark_mode
+    } else {
+        assert false
+    }
+
+    let c_dom = parse_cli_args(["dump-dom", "--html5lib", "--fragment", "div", "a.html"])?
+    if c_dom is .Html { url, html5lib, fragment, .. } {
+        assert url == "a.html" && html5lib && fragment == .Some("div")
+    } else {
+        assert false
+    }
+
+    let c_t262 = parse_cli_args(["--test262", "t.js", "--strict", "--async", "--include", "sta.js"])?
+    if c_t262 is .Test262 { file, strict, is_async, includes, .. } {
+        assert file == "t.js" && strict && is_async && includes.len() == 1u64
+    } else {
+        assert false
+    }
+
+    let c_h5tok = parse_cli_args(["test-html5-tok", "test1.test"])?
+    assert c_h5tok == .TestHtml5Tok { file: "test1.test" }
+
+    let c_h5tree = parse_cli_args(["test-html5-tree", "tests1.dat"])?
+    assert c_h5tree == .TestHtml5Tree { file: "tests1.dat" }
+
+    let c_css = parse_cli_args(["test-css-parse", "stylesheet.json"])?
+    assert c_css == .TestCssParse { file: "stylesheet.json" }
+
+    let c_open = parse_cli_args(["https://example.com", "--profile", "/tmp/p", "--wait", "2500"])?
+    if c_open is .Open { url, config } {
+        assert url == "https://example.com"
+        assert config.profile_dir == .Some("/tmp/p")
+        assert config.wait_ms == 2500u64
+    } else {
+        assert false
+    }
+
+    assert (try parse_size("invalid")).is_err()
+    assert (try parse_size("0x600")).is_err()
+}
+
+test "SessionHistory navigation, back/forward/go, pushState, and replaceState" {
+    let h = SessionHistory.new("http://vein.test/start")
+    assert h.length() == 1u64
+    assert !h.can_go_back() && !h.can_go_forward()
+
+    h.push_state("{\"step\":1}", "Step 1", "/step-1?a=1#h")
+    assert h.length() == 2u64
+    assert h.current_url() == "http://vein.test/step-1?a=1#h"
+    assert h.current_state_json() == "{\"step\":1}"
+    assert h.can_go_back()
+
+    h.replace_state("{\"step\":2}", "Step 2", "/step-2")
+    assert h.length() == 2u64
+    assert h.current_url() == "http://vein.test/step-2"
+    assert h.current_state_json() == "{\"step\":2}"
+
+    h.navigate("/page3", "Page 3")
+    assert h.length() == 3u64
+    assert h.back()
+    assert h.current_url() == "http://vein.test/step-2"
+    assert h.go(-1i32)
+    assert h.current_url() == "http://vein.test/start"
+    assert h.forward()
+    assert h.current_url() == "http://vein.test/step-2"
+
+    // Navigating from middle truncates forward stack
+    h.navigate("/branch", "Branch")
+    assert h.length() == 3u64
+    assert !h.can_go_forward()
+    assert h.current_url() == "http://vein.test/branch"
+}
+
+test "CookieJar matching, HttpOnly filtering, expiry, and MemFs profile persistence" {
+    provide { std.sys.MemFs() } {
+        let jar = CookieJar.new()
+        jar.set_from_header("seen=1; Path=/; Max-Age=3600", "example.com", "/app/index.html")
+        jar.set_from_header("secret=2; HttpOnly; Path=/app", "example.com", "/app/index.html")
+        jar.set_from_header("sub=ok; Domain=.example.com; Path=/", "api.example.com", "/")
+
+        // HTTP request includes HttpOnly cookies
+        let http_hdr = jar.cookie_header("example.com", "/app/page", true)
+        assert http_hdr.contains("seen=1")
+        assert http_hdr.contains("secret=2")
+        assert http_hdr.contains("sub=ok")
+
+        // document.cookie omits HttpOnly cookies
+        let js_hdr = jar.cookie_header("example.com", "/app/page", false)
+        assert js_hdr.contains("seen=1")
+        assert !js_hdr.contains("secret=2")
+
+        // Path scoping excludes /app cookie from /other
+        let other_hdr = jar.cookie_header("example.com", "/other", true)
+        assert other_hdr.contains("seen=1")
+        assert !other_hdr.contains("secret=2")
+
+        // Max-Age=0 expires existing cookie
+        jar.set_from_header("seen=0; Path=/; Max-Age=0", "example.com", "/")
+        assert !jar.cookie_header("example.com", "/", true).contains("seen=")
+
+        // Save and reload via MemFs
+        jar.save_to_profile("/profile")?
+        let jar2 = CookieJar.new()
+        jar2.load_from_profile("/profile")?
+        let reloaded = jar2.cookie_header("example.com", "/app/page", true)
+        assert reloaded.contains("secret=2")
+        assert reloaded.contains("sub=ok")
+    }
+}
+
+test "OriginStorage multi-origin isolation and MemFs persistence" {
+    provide { std.sys.MemFs() } {
+        let st = OriginStorage.new()
+        st.set_item("http://a.test", "k", "v1")
+        st.set_item("http://b.test", "k", "v2")
+        assert st.get_item("http://a.test", "k") == .Some("v1")
+        assert st.get_item("http://b.test", "k") == .Some("v2")
+        assert st.len_for("http://a.test") == 1u64
+
+        st.save_to_profile("/prof", "local_storage.tsv")?
+        let st2 = OriginStorage.new()
+        st2.load_from_profile("/prof", "local_storage.tsv")?
+        assert st2.get_item("http://a.test", "k") == .Some("v1")
+        assert st2.get_item("http://b.test", "k") == .Some("v2")
+
+        st2.remove_item("http://a.test", "k")
+        assert st2.get_item("http://a.test", "k") is .None
+        st2.clear_origin("http://b.test")
+        assert st2.len_for("http://b.test") == 0u64
+    }
+}
+
+test "ResourceLoader load_local_or_data supports data:, file://, and bare paths via MemFs" {
+    provide { std.sys.MemFs() } {
+        let html_str = "<h1>Hello Vein</h1>"
+        let hb: [u8] = html_str
+        let v: Vec<u8> = []
+        for i in 0u64..hb.len() { v.push(hb[i]) }
+        std.sys.Fs.write("/index.html", v)?
+
+        let r_file = load_local_or_data("file:///index.html")?
+        assert r_file.status == 200u16
+        assert r_file.body_str() == "<h1>Hello Vein</h1>"
+        assert r_file.header("content-type") == .Some("text/html; charset=utf-8")
+
+        let r_bare = load_local_or_data("/index.html")?
+        assert r_bare.body_str() == "<h1>Hello Vein</h1>"
+
+        let r_data = load_local_or_data("data:text/html;base64,PGgxPkhpPC9oMT4=")?
+        assert r_data.status == 200u16
+        assert r_data.body_str() == "<h1>Hi</h1>"
+    }
+}
+
+test "BrowserDomBridge preserves 1:1 NodeId<->ObjId identity and live DOM mutations" {
+    let vm = vein_js_vm.Vm.new()
+    let dom = vein_dom.DomArena.new()
+    let bridge = BrowserDomBridge.new("http://vein.test/", 800u32, 600u32)
+    bridge.register_host_fns(mut vm)
+
+    // Create div via native host call
+    let tag_div = vein_js_vm.JsValue.from_str(vm.alloc_string("div"))
+    let div_res = bridge.dispatch_core_dom_call(mut vm, mut dom, HOST_DOM_CREATE_ELEMENT, [tag_div])
+    let .Some(div_val) = div_res else {
+        assert false
+        return
+    }
+    assert div_val.is_obj()
+
+    // Set id="box" and append to document
+    let k_id = vein_js_vm.JsValue.from_str(vm.alloc_string("id"))
+    let v_box = vein_js_vm.JsValue.from_str(vm.alloc_string("box"))
+    let _ = bridge.dispatch_core_dom_call(mut vm, mut dom, HOST_DOM_SET_ATTR, [div_val, k_id, v_box])
+    let .Some(doc_val) = bridge.dispatch_core_dom_call(mut vm, mut dom, HOST_DOM_DOC_NODE, []) else {
+        assert false
+        return
+    }
+    let _ = bridge.dispatch_core_dom_call(mut vm, mut dom, HOST_DOM_APPEND_CHILD, [doc_val, div_val])
+
+    // Look up by id twice — must return the EXACT same JS ObjId!
+    let .Some(found1) = bridge.dispatch_core_dom_call(mut vm, mut dom, HOST_DOM_GET_BY_ID, [v_box]) else {
+        assert false
+        return
+    }
+    let .Some(found2) = bridge.dispatch_core_dom_call(mut vm, mut dom, HOST_DOM_GET_BY_ID, [v_box]) else {
+        assert false
+        return
+    }
+    assert found1 == div_val
+    assert found1 == found2
+
+    // Verify outerHTML serialization round-trip
+    let .Some(outer_val) = bridge.dispatch_core_dom_call(mut vm, mut dom, HOST_DOM_OUTER_HTML, [div_val]) else {
+        assert false
+        return
+    }
+    assert vm.to_utf8(outer_val) == "<div id=\"box\"></div>"
+
+    // Verify window size & history pushState via host dispatch
+    let s1 = vein_js_vm.JsValue.from_str(vm.alloc_string("{\"ok\":1}"))
+    let empty_s = vein_js_vm.JsValue.from_str(vm.alloc_string(""))
+    let u1 = vein_js_vm.JsValue.from_str(vm.alloc_string("/next"))
+    let _ = bridge.dispatch_core_dom_call(mut vm, mut dom, HOST_HIST_PUSH, [s1, empty_s, u1])
+    let .Some(href_val) = bridge.dispatch_core_dom_call(mut vm, mut dom, HOST_LOC_HREF, []) else {
+        assert false
+        return
+    }
+    assert vm.to_utf8(href_val) == "http://vein.test/next"
+}
+
+test "CSS-DOM bridge wires querySelector/All, matches, closest, and getComputedStyle" {
+    let vm = vein_js_vm.Vm.new()
+    let dom = vein_dom.DomArena.new()
+    let html = dom.create_element("html")
+    let head = dom.create_element("head")
+    let style_el = dom.create_element("style")
+    let style_txt = dom.create_text("#card { width: 240px; color: rgb(10, 20, 30); --accent: 24px; } .item { display: flex; }")
+    let _ = dom.append_child(style_el, style_txt)
+    let _ = dom.append_child(head, style_el)
+    let body = dom.create_element("body")
+    let card = dom.create_element("div")
+    dom.set_attr(card, "id", "card")
+    dom.set_attr(card, "class", "box main")
+    let item1 = dom.create_element("span")
+    dom.set_attr(item1, "class", "item active")
+    let item2 = dom.create_element("span")
+    dom.set_attr(item2, "class", "item")
+    let _ = dom.append_child(card, item1)
+    let _ = dom.append_child(card, item2)
+    let _ = dom.append_child(body, card)
+    let _ = dom.append_child(html, head)
+    let _ = dom.append_child(html, body)
+    let _ = dom.append_child(dom.doc(), html)
+
+    let media = vein_css.MediaQueryEnv.default()
+    let styles = vein_css.compute_styles_for_document(dom, [], media, vein_css.ElementState.empty())
+
+    let bridge = BrowserDomBridge.new("http://vein.test/", 800u32, 600u32)
+    bridge.register_host_fns(mut vm)
+
+    let doc_v = vein_js_vm.JsValue.from_obj(bridge.wrap_node(mut vm, dom.doc()))
+    let card_v = vein_js_vm.JsValue.from_obj(bridge.wrap_node(mut vm, card))
+    let item1_v = vein_js_vm.JsValue.from_obj(bridge.wrap_node(mut vm, item1))
+
+    // querySelector & querySelectorAll
+    let sel_card = vein_js_vm.JsValue.from_str(vm.alloc_string("#card > span.active"))
+    let .Some(qs_hit) = dispatch_css_dom_call(mut bridge, mut vm, mut dom, styles, HOST_DOM_QUERY_SELECTOR, [doc_v, sel_card]) else {
+        assert false
+        return
+    }
+    assert qs_hit == item1_v
+
+    let sel_all = vein_js_vm.JsValue.from_str(vm.alloc_string("#card .item"))
+    let .Some(qsa_hit) = dispatch_css_dom_call(mut bridge, mut vm, mut dom, styles, HOST_DOM_QUERY_ALL, [doc_v, sel_all]) else {
+        assert false
+        return
+    }
+    assert qsa_hit.is_obj()
+
+    // matches & closest
+    let sel_m = vein_js_vm.JsValue.from_str(vm.alloc_string("span.item.active"))
+    let .Some(m_res) = dispatch_css_dom_call(mut bridge, mut vm, mut dom, styles, HOST_DOM_MATCHES, [item1_v, sel_m]) else {
+        assert false
+        return
+    }
+    assert vm.to_bool(m_res)
+
+    let sel_cl = vein_js_vm.JsValue.from_str(vm.alloc_string(".main"))
+    let .Some(cl_res) = dispatch_css_dom_call(mut bridge, mut vm, mut dom, styles, HOST_DOM_CLOSEST, [item1_v, sel_cl]) else {
+        assert false
+        return
+    }
+    assert cl_res == card_v
+
+    // getComputedStyle property values (camelCase, kebab-case, and --custom property)
+    assert computed_style_property_value(dom, styles, card, "width") == "240px"
+    assert computed_style_property_value(dom, styles, card, "color") == "rgb(10, 20, 30)"
+    assert computed_style_property_value(dom, styles, card, "--accent") == "24px"
+    assert computed_style_property_value(dom, styles, item1, "--accent") == "24px"
+    assert computed_style_property_value(dom, styles, item1, "display") == "flex"
+}
+
+test "Inline element.style shorthand expansion, invalid rejection, and classList" {
+    let dom = vein_dom.DomArena.new()
+    let el = dom.create_element("div")
+
+    inline_style_set_property(mut dom, el, "margin", "10px 20px")
+    inline_style_set_property(mut dom, el, "backgroundColor", "red")
+    inline_style_set_property(mut dom, el, "--x", "42px")
+    // Invalid value with unmatched paren must be ignored
+    inline_style_set_property(mut dom, el, "width", "nonsense(")
+
+    assert inline_style_get_property(dom, el, "marginTop") == "10px"
+    assert inline_style_get_property(dom, el, "margin-right") == "20px"
+    assert inline_style_get_property(dom, el, "background-color") == "red"
+    assert inline_style_get_property(dom, el, "--x") == "42px"
+    assert inline_style_get_property(dom, el, "width") == ""
+
+    inline_style_remove_property(mut dom, el, "backgroundColor")
+    assert inline_style_get_property(dom, el, "background-color") == ""
+}
+
+test "BrowserSession multi-tab lifecycle, DevTools console, styles, and MemFs profile" {
+    provide { std.sys.MemFs() } {
+        let cfg = BrowserConfig.default()
+        cfg.profile_dir = .Some("/vein-prof")
+        let sess = BrowserSession.new(cfg, "http://vein.test/home")
+        assert sess.tab_count() == 1u64
+        assert sess.active_url() == "http://vein.test/home"
+
+        let t2 = sess.open_tab("http://vein.test/docs")
+        assert sess.tab_count() == 2u64
+        assert sess.active_tab_id() == t2
+        assert sess.active_url() == "http://vein.test/docs"
+
+        sess.navigate_active("/guide", "Guide")
+        assert sess.active_url() == "http://vein.test/guide"
+        assert sess.back()
+        assert sess.active_url() == "http://vein.test/docs"
+        assert sess.forward()
+        assert sess.active_url() == "http://vein.test/guide"
+
+        sess.console_log(.Log, "hello console")
+        sess.console_log(.Warn, "careful")
+        assert sess.console_len() == 2u64
+        assert sess.format_console() == "hello console\ncareful\n"
+        sess.clear_console()
+        assert sess.console_len() == 0u64
+
+        sess.toggle_dark_mode()
+        assert sess.config.dark_mode
+        sess.recompute_active_styles([])
+
+        // Profile persistence
+        sess.cookies.set_from_header("sid=abc; Path=/", "vein.test", "/")
+        sess.local_storage.set_item("http://vein.test", "theme", "dark")
+        sess.save_profile()?
+
+        let sess2 = BrowserSession.new(cfg, "http://vein.test/")
+        sess2.load_profile()?
+        assert sess2.cookies.cookie_header("vein.test", "/", true) == "sid=abc"
+        assert sess2.local_storage.get_item("http://vein.test", "theme") == .Some("dark")
+
+        // Closing active tab switches back cleanly; closing last remaining tab is prevented
+        assert sess.switch_tab(1u32)
+        assert sess.close_tab(t2)
+        assert sess.tab_count() == 1u64
+        assert !sess.close_tab(1u32)
+    }
+}
+
+test "BrowserPage end-to-end HTML5 + CSS + JS mutation + dirty getBoundingClientRect + PNG render" {
+    let cfg = BrowserConfig.default()
+    cfg.width = 400u32
+    cfg.height = 300u32
+    cfg.ahem = true
+    let html = "<!DOCTYPE html><html><head><style>html,body{margin:0;padding:0;} #box{width:100px;height:50px;background:#008000;}</style></head><body><div id='box' data-t='box'></div><div id='frag'></div><script>const b=document.getElementById('box'); const w1=b.getBoundingClientRect().width; b.style.width='180px'; const w2=b.getBoundingClientRect().width; document.getElementById('frag').innerHTML='<b>1<i>2</b>3</i>'; console.log('w:' + w1 + '->' + w2 + ':' + document.getElementById('frag').innerHTML);</script></body></html>"
+
+    let page = BrowserPage.from_html("http://vein.test/index.html", html, cfg)
+    let logs = page.console_output()
+    assert logs.contains("w:100->180:<b>1<i>2</i></b><i>3</i>")
+
+    let rects_json = page.dump_rects_json()
+    assert rects_json.contains("\"width\": 180") || rects_json.contains("\"width\":180")
+
+    let fb = page.render_framebuffer()
+    assert fb.get_pixel(50u32, 25u32) == vein_core.Color.rgb(0u8, 128u8, 0u8)
+    assert fb.get_pixel(150u32, 25u32) == vein_core.Color.rgb(0u8, 128u8, 0u8)
+    assert fb.get_pixel(250u32, 25u32) == vein_core.Color.white()
+
+    let png = page.render_png()
+    assert png.len() > 64u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "BrowserPage end-to-end WHATWG DOM 2.9 events, classList, style, and MutationObserver" {
+    let cfg = BrowserConfig.default()
+    cfg.width = 800u32
+    cfg.height = 600u32
+    let html = "<!DOCTYPE html><html><body><div id='outer'><button id='btn' class='a'>Go</button></div><script>const o=document.getElementById('outer'); const b=document.getElementById('btn'); const seq=[]; o.addEventListener('ping',()=>seq.push('o-cap'),true); b.addEventListener('ping',()=>seq.push('b-bub'),false); b.addEventListener('ping',()=>seq.push('b-cap'),true); o.addEventListener('ping',()=>seq.push('o-bub'),false); b.dispatchEvent(new Event('ping',{bubbles:true})); b.classList.add('active'); console.log('ev:' + seq.join(',') + '|cls:' + b.className);</script></body></html>"
+
+    let page = BrowserPage.from_html("http://vein.test/ev.html", html, cfg)
+    let logs = page.console_output()
+    assert logs.contains("ev:o-cap,b-cap,b-bub,o-bub|cls:a active")
+}
+
+test "BrowserPage.load resolves external stylesheet and external script via MemFs" {
+    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Dns.Live } {
+        std.sys.Fs.make_dir_all("/site")?
+        let html_s = "<!DOCTYPE html><html><head><link rel='stylesheet' href='app.css'></head><body><div id='hero' data-t='hero'></div><script src='app.js'></script></body></html>"
+        let css_s = "html,body{margin:0;padding:0;} #hero{width:120px;height:60px;background:#0000ff;}"
+        let js_s = "document.getElementById('hero').setAttribute('data-loaded', 'yes'); console.log('ext-js-ok');"
+
+        let hb: [u8] = html_s
+        let hv: Vec<u8> = []
+        for i in 0u64..hb.len() { hv.push(hb[i]) }
+        std.sys.Fs.write("/site/index.html", hv)?
+
+        let cb: [u8] = css_s
+        let cv: Vec<u8> = []
+        for i in 0u64..cb.len() { cv.push(cb[i]) }
+        std.sys.Fs.write("/site/app.css", cv)?
+
+        let jb: [u8] = js_s
+        let jv: Vec<u8> = []
+        for i in 0u64..jb.len() { jv.push(jb[i]) }
+        std.sys.Fs.write("/site/app.js", jv)?
+
+        let cfg = BrowserConfig.default()
+        cfg.width = 400u32
+        cfg.height = 300u32
+        let cookies = CookieJar.new()
+        let page = BrowserPage.load("file:///site/index.html", cfg, mut cookies)?
+        assert page.console_output().contains("ext-js-ok")
+        assert page.dom.get_element_by_id("hero") is .Some(_)
+        let fb = page.render_framebuffer()
+        assert fb.get_pixel(50u32, 30u32) == vein_core.Color.rgb(0u8, 0u8, 255u8)
+    }
+}
+
+test "BrowserPage pure HTML5 + CSS Flexbox/Grid + Stacking Context + PNG render (no_js)" {
+    let cfg = BrowserConfig.default()
+    cfg.width = 400u32
+    cfg.height = 300u32
+    cfg.no_js = true
+    cfg.ahem = true
+    let html = "<!DOCTYPE html><html><head><style>html,body{margin:0;padding:0;background:#fff;} .row{display:flex;gap:20px;padding:10px;width:260px;box-sizing:border-box;} .a{width:100px;height:80px;background:#c00;} .b{width:100px;height:80px;background:#008000;}</style></head><body><div class='row' data-t='row'><div class='a' data-t='a'></div><div class='b' data-t='b'></div></div></body></html>"
+
+    let page = BrowserPage.from_html("http://vein.test/flex.html", html, cfg)
+    let rects = page.dump_rects_json()
+    assert rects.contains("\"id\": \"a\"") || rects.contains("\"id\":\"a\"")
+    assert rects.contains("\"id\": \"b\"") || rects.contains("\"id\":\"b\"")
+
+    let fb = page.render_framebuffer()
+    // .a is at [10..110, 10..90] (#cc0000); gap [110..130] (#ffffff); .b at [130..230, 10..90] (#008000)
+    assert fb.get_pixel(50u32, 40u32) == vein_core.Color.rgb(204u8, 0u8, 0u8)
+    assert fb.get_pixel(120u32, 40u32) == vein_core.Color.white()
+    assert fb.get_pixel(180u32, 40u32) == vein_core.Color.rgb(0u8, 128u8, 0u8)
+
+    let png = page.render_png()
+    assert png.len() > 64u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "BrowserPage script execution order, MutationObserver, onclick, live collections, and DOM compat" {
+    let cfg = BrowserConfig.default()
+    cfg.width = 800u32
+    cfg.height = 600u32
+    let html = "<!DOCTYPE html><html><body><div id='first'>1</div><button id='btn' onclick='window._hit=(window._hit||0)+1'></button><script>const seq=[]; seq.push('s1:' + !!document.getElementById('first') + ':' + !!document.getElementById('second')); document.addEventListener('DOMContentLoaded',()=>seq.push('DCL:' + document.readyState)); window.addEventListener('load',()=>{ seq.push('load:' + document.readyState); console.log('ORD=' + seq.join(',')); });</script><div id='second' data-a='1'>hello</div><script>seq.push('s2:' + !!document.getElementById('second')); const t=document.getElementById('second'); const moEv=[]; const mo=new MutationObserver(recs=>{ for(const r of recs) moEv.push(r.type+':'+(r.attributeName||r.addedNodes.length)); }); mo.observe(t,{childList:true,attributes:true,attributeOldValue:true,attributeFilter:['data-a'],characterData:true,subtree:true}); t.setAttribute('data-a','2'); t.setAttribute('data-x','9'); t.appendChild(document.createElement('span')); t.firstChild.data='world'; Promise.resolve().then(()=>console.log('MO=' + moEv.join(','))); document.getElementById('btn').click(); const okProto=(first instanceof HTMLDivElement && document.createElement('foo') instanceof HTMLUnknownElement); let ctorThrew=false; try{ new HTMLDivElement(); }catch(e){ ctorThrew=(e instanceof TypeError); } const d=document.createElement('div'); d.innerHTML='<i></i>'; const liveCh=d.children; d.appendChild(document.createElement('b')); const d2=document.createElement('div'); d2.innerHTML='abcd'; d2.firstChild.splitText(2); const splitLen=d2.childNodes.length; d2.normalize(); const normLen=d2.childNodes.length; localStorage.k='99'; const selHost=document.createElement('div'); selHost.innerHTML='<select><option value=1>a<option value=2 selected>b</select>'; const sel=selHost.firstChild; console.log('COMPAT=' + window._hit + ',' + okProto + ',' + ctorThrew + ',' + liveCh.length + ',' + splitLen + ',' + normLen + ',' + localStorage.getItem('k') + ',' + sel.value + ',' + sel.selectedIndex);</script></body></html>"
+
+    let page = BrowserPage.from_html("http://vein.test/compat.html", html, cfg)
+    let logs = page.console_output()
+    assert page.last_js_error is .None
+    assert logs.contains("ORD=s1:true:false,s2:true,DCL:interactive,load:complete")
+    assert logs.contains("MO=attributes:data-a,childList:1,characterData:0")
+    assert logs.contains("COMPAT=1,true,true,2,2,1,99,2,1")
+}
+
+test "WebAssembly 1.0 MVP binary decode, validate, execute add(a,b), and live JS WebAssembly.instantiate" {
+    // Real Wasm 1.0 MVP binary for: (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+    let add_wasm: [u8; 41] = [
+        0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x07u8, 0x01u8, 0x60u8, 0x02u8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+        0x03u8, 0x02u8, 0x01u8, 0x00u8,
+        0x07u8, 0x07u8, 0x01u8, 0x03u8, 0x61u8, 0x64u8, 0x64u8, 0x00u8, 0x00u8,
+        0x0Au8, 0x09u8, 0x01u8, 0x07u8, 0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Au8, 0x0Bu8,
+    ]
+    assert wasm_validate(add_wasm)
+    let bad: [u8; 4] = [0x00u8, 0x61u8, 0x73u8, 0x00u8]
+    assert !wasm_validate(bad)
+
+    let m = wasm_decode_module(add_wasm)?
+    let inst = wasm_instantiate(m)?
+    let res = wasm_call_export(mut inst, "add", [.I32(19i32), .I32(23i32)])?
+    assert res.len() == 1u64
+    assert res[0] == .I32(42i32)
+
+    // Execute end-to-end inside live BrowserPage via JS `WebAssembly.instantiate(new Uint8Array([...]))`
+    let cfg = BrowserConfig.default()
+    let html = "<!DOCTYPE html><body><script>const bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11]); WebAssembly.instantiate(bytes).then(r => console.log('WASM=' + WebAssembly.validate(bytes) + ':' + r.instance.exports.add(17, 25)));</script></body>"
+    let page = BrowserPage.from_html("http://vein.test/wasm.html", html, cfg)
+    assert page.last_js_error is .None
+    assert page.console_output().contains("WASM=true:42")
+}
+
+
+
+
+

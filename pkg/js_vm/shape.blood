@@ -1,0 +1,137 @@
+/// Hidden Classes (`Shape`) transition tree and prototype invalidation epoch.
+///
+/// Objects start at `ROOT_SHAPE_ID` and advance through deterministic `ShapeTransition`s
+/// on property addition. When an object deletes a property or exceeds `MAX_SHAPE_PROPS`,
+/// it transitions into dictionary mode (`JsObject.is_dict = true`).
+namespace vein_js_vm
+
+// Property descriptor bitflags
+pub const ATTR_WRITABLE: u8 = 1
+pub const ATTR_ENUMERABLE: u8 = 2
+pub const ATTR_CONFIGURABLE: u8 = 4
+pub const ATTR_ACCESSOR: u8 = 8
+
+pub const ATTR_DEFAULT: u8 = 7 // writable | enumerable | configurable
+pub const ATTR_METHOD: u8 = 5  // writable | configurable (non-enumerable)
+pub const ATTR_READONLY: u8 = 0
+
+pub const MAX_SHAPE_PROPS: u32 = 64
+pub const ROOT_SHAPE_ID: ShapeId = ShapeId { raw: 0 }
+
+@derive(Copy, Eq, Show)
+pub struct ShapeTransition {
+    pub prop: vein_core.AtomId
+    pub attrs: u8
+    pub next: ShapeId
+}
+
+@derive(Copy, Eq, Show)
+pub struct PropLookup {
+    pub offset: u32
+    pub attrs: u8
+}
+
+pub struct Shape {
+    pub parent: Option<ShapeId>
+    pub prop: vein_core.AtomId
+    pub attrs: u8
+    pub offset: u32
+    pub prop_count: u32
+    pub is_root: bool
+    pub transitions: Vec<ShapeTransition>
+    pub prop_map: Map<vein_core.AtomId, PropLookup>
+}
+
+pub struct ShapeTable {
+    pub shapes: Vec<Shape>
+    /// Incremented whenever any prototype object mutates or an object's `__proto__` changes.
+    pub proto_epoch: u64
+}
+
+pub fn ShapeTable.new() -> ShapeTable {
+    let root = Shape {
+        parent: .None
+        prop: vein_core.ATOM_EMPTY
+        attrs: 0
+        offset: 0
+        prop_count: 0
+        is_root: true
+        transitions: []
+        prop_map: Map.new()
+    }
+    let shapes: Vec<Shape> = Vec.with_capacity(64)
+    shapes.push(move root)
+    ShapeTable { shapes: move shapes, proto_epoch: 1 }
+}
+
+@inline
+pub fn ShapeTable.root(st: ShapeTable) -> ShapeId {
+    let _ = st.proto_epoch
+    ROOT_SHAPE_ID
+}
+
+@inline
+pub fn ShapeTable.bump_proto_epoch(mut st: ShapeTable) {
+    st.proto_epoch += 1
+}
+
+/// O(1) property lookup on `shape_id`.
+@inline
+pub fn ShapeTable.lookup(st: ShapeTable, shape_id: ShapeId, prop: vein_core.AtomId) -> Option<PropLookup> {
+    let sh = st.shapes[shape_id.raw.to_u64()]
+    if sh.prop_count == 0 {
+        return .None
+    }
+    if sh.prop_map.get_view(prop) is .Some(info) {
+        .Some(PropLookup { offset: info.offset, attrs: info.attrs })
+    } else {
+        .None
+    }
+}
+
+/// Finds an existing transition from `shape_id` on `(prop, attrs)` or creates a new child `Shape`.
+pub fn ShapeTable.transition(mut st: ShapeTable, shape_id: ShapeId, prop: vein_core.AtomId, attrs: u8) -> ShapeId {
+    let idx = shape_id.raw.to_u64()
+    // Fast linear search over transitions (typically 1-4 outgoing edges).
+    let trans_len = st.shapes[idx].transitions.len()
+    for i in 0..trans_len {
+        let tr = st.shapes[idx].transitions[i]
+        if tr.prop == prop && tr.attrs == attrs {
+            return tr.next
+        }
+    }
+    let parent_count = st.shapes[idx].prop_count
+    let new_map = st.shapes[idx].prop_map.clone()
+    let offset = parent_count
+    new_map.insert(prop, PropLookup { offset, attrs })
+    let next_id = ShapeId { raw: st.shapes.len().to_u32() }
+    let child = Shape {
+        parent: .Some(shape_id)
+        prop
+        attrs
+        offset
+        prop_count: parent_count + 1
+        is_root: false
+        transitions: []
+        prop_map: move new_map
+    }
+    st.shapes.push(move child)
+    st.shapes[idx].transitions.push(ShapeTransition { prop, attrs, next: next_id })
+    next_id
+}
+
+/// Returns own property keys in creation order for `shape_id`.
+pub fn ShapeTable.collect_keys(st: ShapeTable, shape_id: ShapeId) -> Vec<vein_core.AtomId> {
+    let rev: Vec<vein_core.AtomId> = []
+    loop (cur: ShapeId = shape_id) {
+        let sh = st.shapes[cur.raw.to_u64()]
+        if sh.is_root { break }
+        rev.push(sh.prop)
+        match sh.parent {
+            .Some(p) => continue(p)
+            .None => break
+        }
+    }
+    rev.reverse()
+    rev
+}

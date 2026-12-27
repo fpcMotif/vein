@@ -1,0 +1,1016 @@
+/// `Object`, `Object.prototype`, `Function`, and `Function.prototype` ES2024 builtins.
+namespace vein_js_vm
+
+pub fn init_object_and_function_builtins(mut vm: Vm) {
+    // Object.prototype methods
+    vm.define_native_method(vm.object_proto, "toString", FN_OBJECT_PROTO_TO_STRING)
+    vm.define_native_method(vm.object_proto, "toLocaleString", FN_OBJECT_PROTO_TO_STRING)
+    vm.define_native_method(vm.object_proto, "valueOf", FN_OBJECT_PROTO_VALUE_OF)
+    vm.define_native_method(vm.object_proto, "hasOwnProperty", FN_OBJECT_PROTO_HAS_OWN)
+    vm.define_native_method(vm.object_proto, "isPrototypeOf", FN_OBJECT_PROTO_IS_PROTO_OF)
+    vm.define_native_method(vm.object_proto, "propertyIsEnumerable", FN_OBJECT_PROTO_PROP_IS_ENUM)
+
+    // Object constructor + static methods
+    let obj_ctor = vm.alloc_native_fn(FN_OBJECT_CTOR)
+    vm.define_native_prop(obj_ctor, "name", JsValue.from_str(vm.alloc_string("Object")), ATTR_CONFIGURABLE)
+    vm.define_native_prop(obj_ctor, "length", JsValue.from_i32(1), ATTR_CONFIGURABLE)
+    vm.define_native_prop(obj_ctor, "prototype", JsValue.from_obj(vm.object_proto), ATTR_READONLY)
+    vm.define_native_prop(vm.object_proto, "constructor", JsValue.from_obj(obj_ctor), ATTR_METHOD)
+    vm.define_native_method(obj_ctor, "keys", FN_OBJECT_KEYS)
+    vm.define_native_method(obj_ctor, "values", FN_OBJECT_VALUES)
+    vm.define_native_method(obj_ctor, "entries", FN_OBJECT_ENTRIES)
+    vm.define_native_method(obj_ctor, "assign", FN_OBJECT_ASSIGN)
+    vm.define_native_method(obj_ctor, "create", FN_OBJECT_CREATE)
+    vm.define_native_method(obj_ctor, "defineProperty", FN_OBJECT_DEFINE_PROPERTY)
+    vm.define_native_method(obj_ctor, "defineProperties", FN_OBJECT_DEFINE_PROPERTIES)
+    vm.define_native_method(obj_ctor, "getOwnPropertyDescriptor", FN_OBJECT_GET_OWN_PROP_DESC)
+    vm.define_native_method(obj_ctor, "getOwnPropertyDescriptors", FN_OBJECT_GET_OWN_PROP_DESCS)
+    vm.define_native_method(obj_ctor, "getOwnPropertyNames", FN_OBJECT_GET_OWN_PROP_NAMES)
+    vm.define_native_method(obj_ctor, "getOwnPropertySymbols", FN_OBJECT_GET_OWN_PROP_SYMS)
+    vm.define_native_method(obj_ctor, "getPrototypeOf", FN_OBJECT_GET_PROTO)
+    vm.define_native_method(obj_ctor, "setPrototypeOf", FN_OBJECT_SET_PROTO)
+    vm.define_native_method(obj_ctor, "freeze", FN_OBJECT_FREEZE)
+    vm.define_native_method(obj_ctor, "seal", FN_OBJECT_SEAL)
+    vm.define_native_method(obj_ctor, "isFrozen", FN_OBJECT_IS_FROZEN)
+    vm.define_native_method(obj_ctor, "isSealed", FN_OBJECT_IS_SEALED)
+    vm.define_native_method(obj_ctor, "preventExtensions", FN_OBJECT_PREVENT_EXT)
+    vm.define_native_method(obj_ctor, "isExtensible", FN_OBJECT_IS_EXT)
+    vm.define_native_method(obj_ctor, "is", FN_OBJECT_IS)
+    vm.define_native_method(obj_ctor, "hasOwn", FN_OBJECT_HAS_OWN)
+    vm.define_native_method(obj_ctor, "fromEntries", FN_OBJECT_FROM_ENTRIES)
+    vm.define_native_method(obj_ctor, "groupBy", FN_OBJECT_GROUP_BY)
+    vm.define_global_builtin("Object", JsValue.from_obj(obj_ctor))
+
+    // Function.prototype + Function constructor
+    vm.define_native_method(vm.function_proto, "call", FN_FUNCTION_PROTO_CALL)
+    vm.define_native_method(vm.function_proto, "apply", FN_FUNCTION_PROTO_APPLY)
+    vm.define_native_method(vm.function_proto, "bind", FN_FUNCTION_PROTO_BIND)
+    vm.define_native_method(vm.function_proto, "toString", FN_FUNCTION_PROTO_TO_STRING)
+    let fn_ctor = vm.alloc_native_fn(FN_FUNCTION_CTOR)
+    vm.define_native_prop(fn_ctor, "name", JsValue.from_str(vm.alloc_string("Function")), ATTR_CONFIGURABLE)
+    vm.define_native_prop(fn_ctor, "length", JsValue.from_i32(1), ATTR_CONFIGURABLE)
+    vm.define_native_prop(fn_ctor, "prototype", JsValue.from_obj(vm.function_proto), ATTR_READONLY)
+    vm.define_native_prop(vm.function_proto, "constructor", JsValue.from_obj(fn_ctor), ATTR_METHOD)
+    vm.define_global_builtin("Function", JsValue.from_obj(fn_ctor))
+
+    // Generator.prototype methods
+    vm.define_native_method(vm.generator_proto, "next", FN_GENERATOR_NEXT)
+    vm.define_native_method(vm.generator_proto, "return", FN_GENERATOR_RETURN)
+    vm.define_native_method(vm.generator_proto, "throw", FN_GENERATOR_THROW)
+}
+
+priv fn parse_sym_prop_key(s: str) -> Option<SymId> {
+    if !s.starts_with("@@sym:") { return .None }
+    let b: [u8] = s
+    let acc: u32 = 0
+    let digits: u32 = 0
+    let i: u64 = 6
+    while i < b.len() && b[i] != 58 {
+        if b[i] < 48 || b[i] > 57 { return .None }
+        acc = acc * 10 + (b[i] - 48).to_u32()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    .Some(SymId { raw: acc })
+}
+
+/// Collects own symbol keys stored as `"@@sym:<id>:<desc>"` properties.
+pub fn collect_own_symbol_keys(vm: Vm, obj_id: ObjId) -> Vec<SymId> {
+    let out: Vec<SymId> = []
+    let oidx = obj_id.raw.to_u64()
+    if !vm.heap.objects[oidx].obj.is_dict {
+        let sh = vm.heap.objects[oidx].obj.shape
+        let atoms = vm.heap.shapes.collect_keys(sh)
+        for i in 0..atoms.len() {
+            if parse_sym_prop_key(vm.atoms.get(atoms[i])) is .Some(sid) {
+                out.push(sid)
+            }
+        }
+    } else {
+        let dlen = vm.heap.objects[oidx].obj.dict.len()
+        for i in 0..dlen {
+            let e = vm.heap.objects[oidx].obj.dict[i]
+            if parse_sym_prop_key(vm.atoms.get(e.key)) is .Some(sid) {
+                out.push(sid)
+            }
+        }
+    }
+    out
+}
+
+/// Collects own string property keys in ES2024 `OwnPropertyKeys` order:
+/// 1) ascending canonical integer indices (`0, 2, 10`), 2) non-index string keys in insertion order.
+/// Excludes symbol keys (`"@@sym:..."`).
+pub fn collect_own_keys_str(mut vm: Vm, obj_id: ObjId, only_enumerable: bool) -> Vec<StrId> {
+    // BUG-JS-4b guard: trigger GC at most once before loop so freshly allocated StrIds stay live under gc_stress.
+    if vm.heap.should_collect() {
+        vm.push_temp_root(JsValue.from_obj(obj_id))
+        vm.gc_collect()
+        vm.pop_temp_root()
+    }
+    let idx_keys: Vec<u32> = []
+    let str_keys: Vec<vein_core.AtomId> = []
+    let oidx = obj_id.raw.to_u64()
+    if vm.heap.objects[oidx].obj.kind is .Array(ai) {
+        let alen = vm.heap.arrays[ai.to_u64()].elems.len()
+        for i in 0..alen {
+            if !vm.heap.arrays[ai.to_u64()].elems[i].is_empty() {
+                idx_keys.push(i.to_u32())
+            }
+        }
+        if !only_enumerable {
+            str_keys.push(vein_core.ATOM_LENGTH)
+        }
+    }
+    let raw_atoms: Vec<vein_core.AtomId> = []
+    if !vm.heap.objects[oidx].obj.is_dict {
+        let sh = vm.heap.objects[oidx].obj.shape
+        let atoms = vm.heap.shapes.collect_keys(sh)
+        for i in 0..atoms.len() {
+            if vm.heap.shapes.lookup(sh, atoms[i]) is .Some(info) {
+                if !only_enumerable || (info.attrs & ATTR_ENUMERABLE) != 0 {
+                    raw_atoms.push(atoms[i])
+                }
+            }
+        }
+    } else {
+        let dlen = vm.heap.objects[oidx].obj.dict.len()
+        for i in 0..dlen {
+            let e = vm.heap.objects[oidx].obj.dict[i]
+            if !only_enumerable || (e.attrs & ATTR_ENUMERABLE) != 0 {
+                raw_atoms.push(e.key)
+            }
+        }
+    }
+    for i in 0..raw_atoms.len() {
+        let ks = vm.atoms.get(raw_atoms[i])
+        if ks.starts_with("@@sym:") {
+            continue
+        }
+        if parse_array_index(ks) is .Some(num_idx) {
+            idx_keys.push(num_idx)
+        } else {
+            str_keys.push(raw_atoms[i])
+        }
+    }
+    // Insertion-sort integer indices ascending (fast for small/nearly-sorted index sets!)
+    for i in 1..idx_keys.len() {
+        let cur = idx_keys[i]
+        let j = i
+        while j > 0 && idx_keys[j - 1] > cur {
+            idx_keys[j] = idx_keys[j - 1]
+            j -= 1
+        }
+        idx_keys[j] = cur
+    }
+    let out: Vec<StrId> = Vec.with_capacity(idx_keys.len() + str_keys.len())
+    for i in 0..idx_keys.len() {
+        if i == 0 || idx_keys[i] != idx_keys[i - 1] {
+            out.push(vm.heap.alloc_str("${idx_keys[i]}"))
+        }
+    }
+    for i in 0..str_keys.len() {
+        let s = JsString.from_atom(vm.atoms, str_keys[i])
+        out.push(vm.heap.alloc_string(move s))
+    }
+    out
+}
+
+priv fn object_to_string_tag(vm: Vm, v: JsValue) -> str {
+    if v.is_undefined() { return "[object Undefined]" }
+    if v.is_null() { return "[object Null]" }
+    if v.is_bool() { return "[object Boolean]" }
+    if v.is_number() { return "[object Number]" }
+    if v.is_str() { return "[object String]" }
+    if v.is_sym() { return "[object Symbol]" }
+    if v.is_bigint() { return "[object BigInt]" }
+    if v.is_obj() {
+        let oid = v.as_obj()
+        let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+        match kind {
+            .Array(_) => return "[object Array]"
+            .Function(_) | .NativeFn(_) | .BoundFn(_) => return "[object Function]"
+            .Error(_) => return "[object Error]"
+            .RegExp(_) => return "[object RegExp]"
+            .Date(_) => return "[object Date]"
+            .Map(_) => return "[object Map]"
+            .Set(_) => return "[object Set]"
+            .Promise(_) => return "[object Promise]"
+            .ArrayBuffer(_) => return "[object ArrayBuffer]"
+            .DataView(_) => return "[object DataView]"
+            .Arguments(_) => return "[object Arguments]"
+            .Generator(_) => return "[object Generator]"
+            .BoxedPrimitive(inner) => {
+                if inner.is_bool() { return "[object Boolean]" }
+                if inner.is_number() { return "[object Number]" }
+                if inner.is_str() { return "[object String]" }
+                if inner.is_sym() { return "[object Symbol]" }
+                if inner.is_bigint() { return "[object BigInt]" }
+            }
+            .TypedArray(ti) => {
+                match vm.heap.typed_arrays[ti.to_u64()].kind {
+                    .Int8 => return "[object Int8Array]"
+                    .Uint8 => return "[object Uint8Array]"
+                    .Uint8Clamped => return "[object Uint8ClampedArray]"
+                    .Int16 => return "[object Int16Array]"
+                    .Uint16 => return "[object Uint16Array]"
+                    .Int32 => return "[object Int32Array]"
+                    .Uint32 => return "[object Uint32Array]"
+                    .Float32 => return "[object Float32Array]"
+                    .Float64 => return "[object Float64Array]"
+                    .BigInt64 => return "[object BigInt64Array]"
+                    .BigUint64 => return "[object BigUint64Array]"
+                }
+            }
+            _ => {}
+        }
+    }
+    "[object Object]"
+}
+
+priv fn apply_define_property(mut vm: Vm, target: ObjId, key_val: JsValue, desc_val: JsValue) -> Result<JsValue, JsValue> {
+    if !desc_val.is_obj() {
+        return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Property description must be an object")))
+    }
+    let desc = desc_val.as_obj()
+    let key_str = vm.to_prop_key(key_val)
+    let atom = vm.atoms.intern(key_str)
+    let existing = vm.heap.get_own_prop(target, atom)
+
+    let has_val = vm.has_prop(desc, vein_core.ATOM_VALUE)
+    let has_w = vm.has_prop(desc, vein_core.ATOM_WRITABLE)
+    let has_e = vm.has_prop(desc, vein_core.ATOM_ENUMERABLE)
+    let has_c = vm.has_prop(desc, vein_core.ATOM_CONFIGURABLE)
+    let has_get = vm.has_prop(desc, vein_core.ATOM_GET)
+    let has_set = vm.has_prop(desc, vein_core.ATOM_SET)
+
+    if (has_get || has_set) && (has_val || has_w) {
+        return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Invalid property descriptor: cannot specify both accessors and value/writable")))
+    }
+
+    // ECMA-262 §10.4.2.4 ArraySetLength for `Object.defineProperty(arr, "length", desc)`
+    if atom == vein_core.ATOM_LENGTH && vm.heap.objects[target.raw.to_u64()].obj.kind is .Array(ai) {
+        if has_get || has_set {
+            return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot redefine property: length")))
+        }
+        if has_e && vm.to_bool(vm.get_prop(desc, vein_core.ATOM_ENUMERABLE)) {
+            return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot redefine property: length")))
+        }
+        if has_c && vm.to_bool(vm.get_prop(desc, vein_core.ATOM_CONFIGURABLE)) {
+            return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot redefine property: length")))
+        }
+        let cur_writable = match existing {
+            .Some(e) => (e.1 & ATTR_WRITABLE) != 0
+            .None => true
+        }
+        let want_writable = if has_w { vm.to_bool(vm.get_prop(desc, vein_core.ATOM_WRITABLE)) } else { cur_writable }
+        if !cur_writable && want_writable {
+            return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot redefine property: length")))
+        }
+        if has_val {
+            let new_v = vm.get_prop(desc, vein_core.ATOM_VALUE)
+            let cur_len = vm.heap.arrays[ai.to_u64()].length
+            let n = vm.to_number_checked(new_v)?
+            let u = vm.to_u32(JsValue.from_number(n))
+            if !n.is_finite() || n < 0.0 || n.trunc() != n || u.to_f64() != n {
+                return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "Invalid array length")))
+            }
+            if !cur_writable && u != cur_len {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot redefine property: length")))
+            }
+            vm.heap.arrays[ai.to_u64()].length = u
+            if u.to_u64() < vm.heap.arrays[ai.to_u64()].elems.len() {
+                vm.heap.arrays[ai.to_u64()].elems.truncate(u.to_u64())
+            }
+        }
+        if !want_writable {
+            let cur_len = vm.heap.arrays[ai.to_u64()].length
+            vm.heap.define_own_prop(target, vein_core.ATOM_LENGTH, JsValue.from_number(cur_len.to_f64()), ATTR_READONLY)
+        }
+        return .Ok(JsValue.from_obj(target))
+    }
+
+    // Array element index `Object.defineProperty(arr, "0", { value: ... })`
+    if !has_get && !has_set && vm.heap.objects[target.raw.to_u64()].obj.kind is .Array(ai) {
+        if parse_array_index(key_str) is .Some(idx) {
+            if !vm.heap.objects[target.raw.to_u64()].obj.extensible {
+                let u = idx.to_u64()
+                let aidx = ai.to_u64()
+                if u >= vm.heap.arrays[aidx].elems.len() || vm.heap.arrays[aidx].elems[u].is_empty() {
+                    return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot define property on non-extensible object")))
+                }
+            }
+            if existing is .None && (!has_w || vm.to_bool(vm.get_prop(desc, vein_core.ATOM_WRITABLE))) && (!has_e || vm.to_bool(vm.get_prop(desc, vein_core.ATOM_ENUMERABLE))) && (!has_c || vm.to_bool(vm.get_prop(desc, vein_core.ATOM_CONFIGURABLE))) {
+                let v = if has_val { vm.get_prop(desc, vein_core.ATOM_VALUE) } else { JS_UNDEFINED }
+                let _ = vm.set_elem(JsValue.from_obj(target), JsValue.from_number(idx.to_f64()), v)
+                return .Ok(JsValue.from_obj(target))
+            }
+        }
+    }
+
+    let cur_val = match existing {
+        .Some(e) => e.0
+        .None => JS_UNDEFINED
+    }
+    let cur_attrs: u8 = match existing {
+        .Some(e) => e.1
+        .None => 0
+    }
+    if existing is .Some(e) {
+        if (e.1 & ATTR_CONFIGURABLE) == 0 {
+            if has_c && vm.to_bool(vm.get_prop(desc, vein_core.ATOM_CONFIGURABLE)) {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot redefine non-configurable property")))
+            }
+            if (e.1 & ATTR_WRITABLE) == 0 && has_val {
+                let nv = vm.get_prop(desc, vein_core.ATOM_VALUE)
+                if !vm.same_value(nv, e.0) {
+                    return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot redefine non-writable property")))
+                }
+            }
+        }
+    } else if !vm.heap.objects[target.raw.to_u64()].obj.extensible {
+        return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot define property on non-extensible object")))
+    }
+
+    let e_bit: u8 = if has_e {
+        if vm.to_bool(vm.get_prop(desc, vein_core.ATOM_ENUMERABLE)) { ATTR_ENUMERABLE } else { 0 }
+    } else {
+        cur_attrs & ATTR_ENUMERABLE
+    }
+    let c_bit: u8 = if has_c {
+        if vm.to_bool(vm.get_prop(desc, vein_core.ATOM_CONFIGURABLE)) { ATTR_CONFIGURABLE } else { 0 }
+    } else {
+        cur_attrs & ATTR_CONFIGURABLE
+    }
+
+    if has_get || has_set {
+        let prev_pair = match existing {
+            .Some(e) if (e.1 & ATTR_ACCESSOR) != 0 => vm.heap.get_accessor_pair(target, e.0)
+            _ => AccessorPair { getter: JS_UNDEFINED, setter: JS_UNDEFINED }
+        }
+        let getter = if has_get { vm.get_prop(desc, vein_core.ATOM_GET) } else { prev_pair.getter }
+        let setter = if has_set { vm.get_prop(desc, vein_core.ATOM_SET) } else { prev_pair.setter }
+        vm.heap.define_accessor(target, atom, getter, setter, e_bit | c_bit)
+        return .Ok(JsValue.from_obj(target))
+    }
+
+    let final_val = if has_val { vm.get_prop(desc, vein_core.ATOM_VALUE) } else { cur_val }
+    let w_bit: u8 = if has_w {
+        if vm.to_bool(vm.get_prop(desc, vein_core.ATOM_WRITABLE)) { ATTR_WRITABLE } else { 0 }
+    } else {
+        cur_attrs & ATTR_WRITABLE
+    }
+    let final_attrs = w_bit | e_bit | c_bit
+    if existing is .Some(_) && final_attrs != cur_attrs {
+        vm.heap.transition_to_dict(target)
+    }
+    vm.heap.define_own_prop(target, atom, final_val, final_attrs)
+    .Ok(JsValue.from_obj(target))
+}
+
+priv fn freeze_or_seal(mut vm: Vm, target: ObjId, freeze: bool) {
+    let oidx = target.raw.to_u64()
+    vm.heap.objects[oidx].obj.extensible = false
+    vm.heap.transition_to_dict(target)
+    let dlen = vm.heap.objects[oidx].obj.dict.len()
+    for i in 0..dlen {
+        let a = vm.heap.objects[oidx].obj.dict[i].attrs
+        let next = if freeze { a & ATTR_ENUMERABLE } else { a & (ATTR_WRITABLE | ATTR_ENUMERABLE) }
+        vm.heap.objects[oidx].obj.dict[i].attrs = next
+    }
+}
+
+priv fn check_frozen_or_sealed(vm: Vm, target: ObjId, check_frozen: bool) -> bool {
+    let oidx = target.raw.to_u64()
+    if vm.heap.objects[oidx].obj.extensible {
+        return false
+    }
+    if !vm.heap.objects[oidx].obj.is_dict {
+        let sh = vm.heap.objects[oidx].obj.shape
+        let keys = vm.heap.shapes.collect_keys(sh)
+        for i in 0..keys.len() {
+            if vm.heap.shapes.lookup(sh, keys[i]) is .Some(info) {
+                if (info.attrs & ATTR_CONFIGURABLE) != 0 { return false }
+                if check_frozen && (info.attrs & ATTR_WRITABLE) != 0 { return false }
+            }
+        }
+        return true
+    }
+    let dlen = vm.heap.objects[oidx].obj.dict.len()
+    for i in 0..dlen {
+        let a = vm.heap.objects[oidx].obj.dict[i].attrs
+        if (a & ATTR_CONFIGURABLE) != 0 { return false }
+        if check_frozen && (a & ATTR_WRITABLE) != 0 { return false }
+    }
+    true
+}
+
+pub fn dispatch_object_fn(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match fn_id {
+        20 => {
+            // Object(v)
+            let v = arg_at(args, 0)
+            if v.is_nullish() {
+                return .Ok(JsValue.from_obj(vm.alloc_object()))
+            }
+            if v.is_obj() { return .Ok(v) }
+            if v.is_str() {
+                let b = vm.alloc_boxed(v, vm.string_proto)
+                let slen = vm.heap.strings[v.as_str().raw.to_u64()].s.len().to_f64()
+                vm.heap.define_own_prop(b, vein_core.ATOM_LENGTH, JsValue.from_number(slen), ATTR_READONLY)
+                return .Ok(JsValue.from_obj(b))
+            }
+            if v.is_number() { return .Ok(JsValue.from_obj(vm.alloc_boxed(v, vm.number_proto))) }
+            if v.is_bool() { return .Ok(JsValue.from_obj(vm.alloc_boxed(v, vm.boolean_proto))) }
+            if v.is_sym() { return .Ok(JsValue.from_obj(vm.alloc_boxed(v, vm.symbol_proto))) }
+            if v.is_bigint() { return .Ok(JsValue.from_obj(vm.alloc_boxed(v, vm.bigint_proto))) }
+            .Ok(JsValue.from_obj(vm.alloc_object()))
+        }
+        21 => {
+            // Object.keys(o)
+            let v = arg_at(args, 0)
+            if v.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            if !v.is_obj() { return .Ok(JsValue.from_obj(vm.alloc_array([]))) }
+            let keys = collect_own_keys_str(mut vm, v.as_obj(), true)
+            let elems: Vec<JsValue> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() { elems.push(JsValue.from_str(keys[i])) }
+            .Ok(JsValue.from_obj(vm.alloc_array(move elems)))
+        }
+        22 => {
+            // Object.values(o)
+            let v = arg_at(args, 0)
+            if v.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            if !v.is_obj() { return .Ok(JsValue.from_obj(vm.alloc_array([]))) }
+            let keys = collect_own_keys_str(mut vm, v.as_obj(), true)
+            let elems: Vec<JsValue> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() {
+                elems.push(vm.get_elem(v, JsValue.from_str(keys[i])))
+            }
+            .Ok(JsValue.from_obj(vm.alloc_array(move elems)))
+        }
+        23 => {
+            // Object.entries(o)
+            let v = arg_at(args, 0)
+            if v.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            if !v.is_obj() { return .Ok(JsValue.from_obj(vm.alloc_array([]))) }
+            let keys = collect_own_keys_str(mut vm, v.as_obj(), true)
+            let elems: Vec<JsValue> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() {
+                let k = JsValue.from_str(keys[i])
+                let pv = vm.get_elem(v, k)
+                let pair = vm.alloc_array([k, pv])
+                elems.push(JsValue.from_obj(pair))
+            }
+            .Ok(JsValue.from_obj(vm.alloc_array(move elems)))
+        }
+        24 => {
+            // Object.assign(target, ...sources)
+            let target = arg_at(args, 0)
+            if target.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            if !target.is_obj() { return .Ok(target) }
+            for si in 1..args.len() {
+                let src = args[si]
+                if src.is_obj() {
+                    let keys = collect_own_keys_str(mut vm, src.as_obj(), true)
+                    for ki in 0..keys.len() {
+                        let k = JsValue.from_str(keys[ki])
+                        let val = vm.get_elem(src, k)
+                        let _ = vm.set_elem(target, k, val)
+                    }
+                }
+            }
+            .Ok(target)
+        }
+        25 => {
+            // Object.create(proto, props?)
+            let pval = arg_at(args, 0)
+            let proto: Option<ObjId> = if pval.is_null() {
+                .None
+            } else if pval.is_obj() {
+                .Some(pval.as_obj())
+            } else {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Object prototype may only be an Object or null")))
+            }
+            let obj = vm.alloc_object_with_proto(proto)
+            let props = arg_at(args, 1)
+            if !props.is_undefined() {
+                if !props.is_obj() {
+                    return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Object.create properties must be an object")))
+                }
+                let keys = collect_own_keys_str(mut vm, props.as_obj(), true)
+                for i in 0..keys.len() {
+                    let k = JsValue.from_str(keys[i])
+                    let d = vm.get_elem(props, k)
+                    let res = apply_define_property(mut vm, obj, k, d)
+                    if res is .Err(e) { return .Err(e) }
+                }
+            }
+            .Ok(JsValue.from_obj(obj))
+        }
+        26 => {
+            // Object.defineProperty(obj, prop, desc)
+            let target = arg_at(args, 0)
+            if !target.is_obj() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Object.defineProperty called on non-object")))
+            }
+            apply_define_property(mut vm, target.as_obj(), arg_at(args, 1), arg_at(args, 2))
+        }
+        27 => {
+            // Object.defineProperties(obj, props)
+            let target = arg_at(args, 0)
+            let props = arg_at(args, 1)
+            if !target.is_obj() || !props.is_obj() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Object.defineProperties called on non-object")))
+            }
+            let keys = collect_own_keys_str(mut vm, props.as_obj(), true)
+            for i in 0..keys.len() {
+                let k = JsValue.from_str(keys[i])
+                let d = vm.get_elem(props, k)
+                let res = apply_define_property(mut vm, target.as_obj(), k, d)
+                if res is .Err(e) { return .Err(e) }
+            }
+            .Ok(target)
+        }
+        28 => {
+            // Object.getOwnPropertyDescriptor(obj, prop)
+            let target = arg_at(args, 0)
+            if target.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            let kstr = vm.to_prop_key(arg_at(args, 1))
+            if target.is_str() {
+                let sidx = target.as_str().raw.to_u64()
+                if kstr == "length" {
+                    let slen = vm.heap.strings[sidx].s.len().to_f64()
+                    let desc = vm.alloc_object()
+                    vm.define_prop(desc, vein_core.ATOM_VALUE, JsValue.from_number(slen), ATTR_DEFAULT)
+                    vm.define_prop(desc, vein_core.ATOM_WRITABLE, JS_FALSE, ATTR_DEFAULT)
+                    vm.define_prop(desc, vein_core.ATOM_ENUMERABLE, JS_FALSE, ATTR_DEFAULT)
+                    vm.define_prop(desc, vein_core.ATOM_CONFIGURABLE, JS_FALSE, ATTR_DEFAULT)
+                    return .Ok(JsValue.from_obj(desc))
+                }
+                if parse_array_index(kstr) is .Some(idx) {
+                    if vm.heap.strings[sidx].s.char_code_at(idx.to_u64()) is .Some(cu) {
+                        let sub = JsString.from_utf16([cu])
+                        let ch = JsValue.from_str(vm.alloc_js_string(move sub))
+                        let desc = vm.alloc_object()
+                        vm.define_prop(desc, vein_core.ATOM_VALUE, ch, ATTR_DEFAULT)
+                        vm.define_prop(desc, vein_core.ATOM_WRITABLE, JS_FALSE, ATTR_DEFAULT)
+                        vm.define_prop(desc, vein_core.ATOM_ENUMERABLE, JS_TRUE, ATTR_DEFAULT)
+                        vm.define_prop(desc, vein_core.ATOM_CONFIGURABLE, JS_FALSE, ATTR_DEFAULT)
+                        return .Ok(JsValue.from_obj(desc))
+                    }
+                }
+                return .Ok(JS_UNDEFINED)
+            }
+            if !target.is_obj() { return .Ok(JS_UNDEFINED) }
+            let oid = target.as_obj()
+            let atom = vm.atoms.intern(kstr)
+            let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+            if kind is .Array(ai) {
+                if atom == vein_core.ATOM_LENGTH {
+                    let cur_w = match vm.heap.get_own_prop(oid, vein_core.ATOM_LENGTH) {
+                        .Some(own_l) => (own_l.1 & ATTR_WRITABLE) != 0
+                        .None => true
+                    }
+                    let alen = vm.heap.arrays[ai.to_u64()].length.to_f64()
+                    let desc = vm.alloc_object()
+                    vm.define_prop(desc, vein_core.ATOM_VALUE, JsValue.from_number(alen), ATTR_DEFAULT)
+                    vm.define_prop(desc, vein_core.ATOM_WRITABLE, JsValue.from_bool(cur_w), ATTR_DEFAULT)
+                    vm.define_prop(desc, vein_core.ATOM_ENUMERABLE, JS_FALSE, ATTR_DEFAULT)
+                    vm.define_prop(desc, vein_core.ATOM_CONFIGURABLE, JS_FALSE, ATTR_DEFAULT)
+                    return .Ok(JsValue.from_obj(desc))
+                }
+                if parse_array_index(kstr) is .Some(idx) {
+                    let u = idx.to_u64()
+                    let aidx = ai.to_u64()
+                    if u < vm.heap.arrays[aidx].elems.len() && !vm.heap.arrays[aidx].elems[u].is_empty() {
+                        if vm.heap.get_own_prop(oid, atom) is .None {
+                            let ev = vm.heap.arrays[aidx].elems[u]
+                            let desc = vm.alloc_object()
+                            vm.define_prop(desc, vein_core.ATOM_VALUE, ev, ATTR_DEFAULT)
+                            vm.define_prop(desc, vein_core.ATOM_WRITABLE, JS_TRUE, ATTR_DEFAULT)
+                            vm.define_prop(desc, vein_core.ATOM_ENUMERABLE, JS_TRUE, ATTR_DEFAULT)
+                            vm.define_prop(desc, vein_core.ATOM_CONFIGURABLE, JS_TRUE, ATTR_DEFAULT)
+                            return .Ok(JsValue.from_obj(desc))
+                        }
+                    }
+                }
+            }
+            if kind is .BoxedPrimitive(inner) && inner.is_str() {
+                if parse_array_index(kstr) is .Some(idx) {
+                    let sidx = inner.as_str().raw.to_u64()
+                    if vm.heap.strings[sidx].s.char_code_at(idx.to_u64()) is .Some(cu) {
+                        let sub = JsString.from_utf16([cu])
+                        let ch = JsValue.from_str(vm.alloc_js_string(move sub))
+                        let desc = vm.alloc_object()
+                        vm.define_prop(desc, vein_core.ATOM_VALUE, ch, ATTR_DEFAULT)
+                        vm.define_prop(desc, vein_core.ATOM_WRITABLE, JS_FALSE, ATTR_DEFAULT)
+                        vm.define_prop(desc, vein_core.ATOM_ENUMERABLE, JS_TRUE, ATTR_DEFAULT)
+                        vm.define_prop(desc, vein_core.ATOM_CONFIGURABLE, JS_FALSE, ATTR_DEFAULT)
+                        return .Ok(JsValue.from_obj(desc))
+                    }
+                }
+            }
+            let .Some(found) = vm.heap.get_own_prop(oid, atom) else {
+                return .Ok(JS_UNDEFINED)
+            }
+            let desc = vm.alloc_object()
+            if (found.1 & ATTR_ACCESSOR) != 0 {
+                let pair = vm.heap.get_accessor_pair(oid, found.0)
+                vm.define_prop(desc, vein_core.ATOM_GET, pair.getter, ATTR_DEFAULT)
+                vm.define_prop(desc, vein_core.ATOM_SET, pair.setter, ATTR_DEFAULT)
+            } else {
+                vm.define_prop(desc, vein_core.ATOM_VALUE, found.0, ATTR_DEFAULT)
+                vm.define_prop(desc, vein_core.ATOM_WRITABLE, JsValue.from_bool((found.1 & ATTR_WRITABLE) != 0), ATTR_DEFAULT)
+            }
+            vm.define_prop(desc, vein_core.ATOM_ENUMERABLE, JsValue.from_bool((found.1 & ATTR_ENUMERABLE) != 0), ATTR_DEFAULT)
+            vm.define_prop(desc, vein_core.ATOM_CONFIGURABLE, JsValue.from_bool((found.1 & ATTR_CONFIGURABLE) != 0), ATTR_DEFAULT)
+            .Ok(JsValue.from_obj(desc))
+        }
+        29 => {
+            // Object.getOwnPropertyNames(obj)
+            let v = arg_at(args, 0)
+            if v.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            if !v.is_obj() { return .Ok(JsValue.from_obj(vm.alloc_array([]))) }
+            if vm.heap.objects[v.as_obj().raw.to_u64()].obj.kind is .Proxy(pid) {
+                return vm.proxy_own_keys(pid)
+            }
+            let keys = collect_own_keys_str(mut vm, v.as_obj(), false)
+            let elems: Vec<JsValue> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() { elems.push(JsValue.from_str(keys[i])) }
+            .Ok(JsValue.from_obj(vm.alloc_array(move elems)))
+        }
+        30 => {
+            // Object.getOwnPropertySymbols(obj)
+            let v = arg_at(args, 0)
+            if v.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            if !v.is_obj() { return .Ok(JsValue.from_obj(vm.alloc_array([]))) }
+            let syms = collect_own_symbol_keys(vm, v.as_obj())
+            let elems: Vec<JsValue> = Vec.with_capacity(syms.len())
+            for i in 0..syms.len() { elems.push(JsValue.from_sym(syms[i])) }
+            .Ok(JsValue.from_obj(vm.alloc_array(move elems)))
+        }
+        31 => {
+            // Object.getPrototypeOf(obj)
+            let v = arg_at(args, 0)
+            if v.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            if v.is_str() { return .Ok(JsValue.from_obj(vm.string_proto)) }
+            if v.is_number() { return .Ok(JsValue.from_obj(vm.number_proto)) }
+            if v.is_bool() { return .Ok(JsValue.from_obj(vm.boolean_proto)) }
+            if v.is_obj() {
+                if vm.heap.objects[v.as_obj().raw.to_u64()].obj.kind is .Proxy(pid) {
+                    return vm.proxy_get_proto(pid)
+                }
+                return match vm.heap.objects[v.as_obj().raw.to_u64()].obj.proto {
+                    .Some(p) => .Ok(JsValue.from_obj(p))
+                    .None => .Ok(JS_NULL)
+                }
+            }
+            .Ok(JS_NULL)
+        }
+        32 => {
+            // Object.setPrototypeOf(obj, proto)
+            let target = arg_at(args, 0)
+            let pval = arg_at(args, 1)
+            if target.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Object.setPrototypeOf called on null or undefined")))
+            }
+            if target.is_obj() && vm.heap.objects[target.as_obj().raw.to_u64()].obj.kind is .Proxy(pid) {
+                let ok = vm.proxy_set_proto(pid, pval)?
+                if !ok {
+                    return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Proxy setPrototypeOf trap returned falsy")))
+                }
+                return .Ok(target)
+            }
+            let proto: Option<ObjId> = if pval.is_null() {
+                .None
+            } else if pval.is_obj() {
+                .Some(pval.as_obj())
+            } else {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Object prototype may only be an Object or null")))
+            }
+            if target.is_obj() {
+                let tid = target.as_obj()
+                let cur_proto = vm.heap.objects[tid.raw.to_u64()].obj.proto
+                let same = match (cur_proto, proto) {
+                    (.None, .None) => true
+                    (.Some(a), .Some(b)) => a == b
+                    _ => false
+                }
+                if !same {
+                    if !vm.heap.objects[tid.raw.to_u64()].obj.extensible {
+                        return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Object is not extensible")))
+                    }
+                    // BUG-JS-8 guard: detect prototype cycle per ECMA-262 §10.1.2.1
+                    let depth: u32 = 0
+                    let cyclic = loop (walk: Option<ObjId> = proto) {
+                        if depth > 128 { break true }
+                        match walk {
+                            .Some(p) => {
+                                if p == tid { break true }
+                                depth += 1
+                                continue(vm.heap.objects[p.raw.to_u64()].obj.proto)
+                            }
+                            .None => break false
+                        }
+                    }
+                    if cyclic {
+                        return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cyclic __proto__ value")))
+                    }
+                    vm.heap.set_proto(tid, proto)
+                }
+            }
+            .Ok(target)
+        }
+        33 => {
+            // Object.freeze(obj)
+            let v = arg_at(args, 0)
+            if v.is_obj() { freeze_or_seal(mut vm, v.as_obj(), true) }
+            .Ok(v)
+        }
+        34 => {
+            // Object.seal(obj)
+            let v = arg_at(args, 0)
+            if v.is_obj() { freeze_or_seal(mut vm, v.as_obj(), false) }
+            .Ok(v)
+        }
+        35 => {
+            // Object.isFrozen(obj)
+            let v = arg_at(args, 0)
+            if !v.is_obj() { return .Ok(JS_TRUE) }
+            .Ok(JsValue.from_bool(check_frozen_or_sealed(vm, v.as_obj(), true)))
+        }
+        36 => {
+            // Object.isSealed(obj)
+            let v = arg_at(args, 0)
+            if !v.is_obj() { return .Ok(JS_TRUE) }
+            .Ok(JsValue.from_bool(check_frozen_or_sealed(vm, v.as_obj(), false)))
+        }
+        37 => {
+            // Object.preventExtensions(obj)
+            let v = arg_at(args, 0)
+            if v.is_obj() { vm.heap.objects[v.as_obj().raw.to_u64()].obj.extensible = false }
+            .Ok(v)
+        }
+        38 => {
+            // Object.isExtensible(obj)
+            let v = arg_at(args, 0)
+            if !v.is_obj() { return .Ok(JS_FALSE) }
+            .Ok(JsValue.from_bool(vm.heap.objects[v.as_obj().raw.to_u64()].obj.extensible))
+        }
+        39 => {
+            // Object.is(a, b)
+            .Ok(JsValue.from_bool(vm.same_value(arg_at(args, 0), arg_at(args, 1))))
+        }
+        40 => {
+            // Object.hasOwn(obj, prop)
+            let v = arg_at(args, 0)
+            if v.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            if !v.is_obj() { return .Ok(JS_FALSE) }
+            let kstr = vm.to_prop_key(arg_at(args, 1))
+            let oid = v.as_obj()
+            if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Array(ai) {
+                if kstr == "length" { return .Ok(JS_TRUE) }
+                if parse_array_index(kstr) is .Some(idx) {
+                    let u = idx.to_u64()
+                    let has = u < vm.heap.arrays[ai.to_u64()].elems.len() && !vm.heap.arrays[ai.to_u64()].elems[u].is_empty()
+                    return .Ok(JsValue.from_bool(has))
+                }
+            }
+            let atom = vm.atoms.intern(kstr)
+            .Ok(JsValue.from_bool(vm.heap.get_own_prop(oid, atom) is .Some(_)))
+        }
+        41 => {
+            // Object.fromEntries(iterable)
+            let iter = arg_at(args, 0)
+            let out = vm.alloc_object()
+            if iter.is_obj() && vm.heap.objects[iter.as_obj().raw.to_u64()].obj.kind is .Array(ai) {
+                let n = vm.heap.arrays[ai.to_u64()].elems.len()
+                for i in 0..n {
+                    let entry = vm.heap.arrays[ai.to_u64()].elems[i]
+                    if entry.is_obj() {
+                        let k = vm.get_elem(entry, JsValue.from_i32(0))
+                        let val = vm.get_elem(entry, JsValue.from_i32(1))
+                        let _ = vm.set_elem(JsValue.from_obj(out), k, val)
+                    }
+                }
+            }
+            .Ok(JsValue.from_obj(out))
+        }
+        42 => {
+            // Object.groupBy(items, callbackFn)
+            let items = arg_at(args, 0)
+            let cb = arg_at(args, 1)
+            let out = vm.alloc_object_with_proto(.None)
+            if items.is_obj() && vm.heap.objects[items.as_obj().raw.to_u64()].obj.kind is .Array(ai) {
+                let n = vm.heap.arrays[ai.to_u64()].length.to_u64()
+                for i in 0..n {
+                    let item = vm.get_elem(items, JsValue.from_number(i.to_f64()))
+                    let key_res = vm.call_sync(cb, JS_UNDEFINED, [item, JsValue.from_number(i.to_f64())])
+                    match key_res {
+                        .Ok(kv) => {
+                            let ks = vm.to_prop_key(kv)
+                            let atom = vm.atoms.intern(ks)
+                            let bucket = vm.get_prop(out, atom)
+                            if bucket.is_obj() && vm.heap.objects[bucket.as_obj().raw.to_u64()].obj.kind is .Array(bai) {
+                                vm.heap.arrays[bai.to_u64()].elems.push(item)
+                                vm.heap.arrays[bai.to_u64()].length += 1
+                            } else {
+                                let arr = vm.alloc_array([item])
+                                vm.define_prop(out, atom, JsValue.from_obj(arr), ATTR_DEFAULT)
+                            }
+                        }
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            .Ok(JsValue.from_obj(out))
+        }
+        43 => {
+            // Object.getOwnPropertyDescriptors(obj)
+            let v = arg_at(args, 0)
+            if v.is_nullish() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
+            }
+            let out = vm.alloc_object()
+            if !v.is_obj() { return .Ok(JsValue.from_obj(out)) }
+            let oid = v.as_obj()
+            let keys = collect_own_keys_str(mut vm, oid, false)
+            for i in 0..keys.len() {
+                let k = JsValue.from_str(keys[i])
+                let desc = dispatch_object_fn(mut vm, FN_OBJECT_GET_OWN_PROP_DESC, JS_UNDEFINED, [v, k])?
+                if !desc.is_undefined() {
+                    let ks = vm.heap.strings[keys[i].raw.to_u64()].s.to_utf8()
+                    let atom = vm.atoms.intern(ks)
+                    vm.define_prop(out, atom, desc, ATTR_DEFAULT)
+                }
+            }
+            let syms = collect_own_symbol_keys(vm, oid)
+            for i in 0..syms.len() {
+                let sv = JsValue.from_sym(syms[i])
+                let desc = dispatch_object_fn(mut vm, FN_OBJECT_GET_OWN_PROP_DESC, JS_UNDEFINED, [v, sv])?
+                if !desc.is_undefined() {
+                    let atom = vm.atoms.intern(vm.to_prop_key(sv))
+                    vm.define_prop(out, atom, desc, ATTR_DEFAULT)
+                }
+            }
+            .Ok(JsValue.from_obj(out))
+        }
+        45 => {
+            // Object.prototype.toString() — respects [Symbol.toStringTag]
+            if this_val.is_obj() {
+                let tag_sym = JsValue.from_sym(ext_get_well_known_sym(mut vm, "toStringTag"))
+                let tag_atom = vm.atoms.intern(vm.to_prop_key(tag_sym))
+                let tag_v = vm.get_prop_checked(this_val, this_val.as_obj(), tag_atom)?
+                if tag_v.is_str() {
+                    let ts = vm.heap.strings[tag_v.as_str().raw.to_u64()].s.to_utf8()
+                    return .Ok(JsValue.from_str(vm.alloc_string("[object $ts]")))
+                }
+            }
+            let tag = object_to_string_tag(vm, this_val)
+            .Ok(JsValue.from_str(vm.alloc_string(tag)))
+        }
+        46 => {
+            // Object.prototype.valueOf()
+            .Ok(this_val)
+        }
+        47 => {
+            // Object.prototype.hasOwnProperty(prop)
+            dispatch_object_fn(mut vm, FN_OBJECT_HAS_OWN, JS_UNDEFINED, [this_val, arg_at(args, 0)])
+        }
+        48 => {
+            // Object.prototype.isPrototypeOf(v)
+            let v = arg_at(args, 0)
+            if !this_val.is_obj() || !v.is_obj() { return .Ok(JS_FALSE) }
+            let want = this_val.as_obj()
+            let depth: u32 = 0
+            let found = loop (cur: Option<ObjId> = vm.heap.objects[v.as_obj().raw.to_u64()].obj.proto) {
+                if depth > 64 { break false }
+                match cur {
+                    .Some(p) => {
+                        if p == want { break true }
+                        depth += 1
+                        continue(vm.heap.objects[p.raw.to_u64()].obj.proto)
+                    }
+                    .None => break false
+                }
+            }
+            .Ok(JsValue.from_bool(found))
+        }
+        49 => {
+            // Object.prototype.propertyIsEnumerable(prop)
+            if !this_val.is_obj() { return .Ok(JS_FALSE) }
+            let kstr = vm.to_prop_key(arg_at(args, 0))
+            let atom = vm.atoms.intern(kstr)
+            let is_enum = match vm.heap.get_own_prop(this_val.as_obj(), atom) {
+                .Some(found) => (found.1 & ATTR_ENUMERABLE) != 0
+                .None => false
+            }
+            .Ok(JsValue.from_bool(is_enum))
+        }
+        60 => {
+            // Function(...params, body) — compiles `(function(p1, p2) {\nbody\n})`
+            let src = std.bytes.Bytes.new()
+            src.push_str("(function(")
+            if args.len() > 1 {
+                for i in 0..(args.len() - 1) {
+                    if i > 0 { src.push_str(", ") }
+                    src.push_str(vm.to_string_checked(args[i])?)
+                }
+            }
+            src.push_str(") {\n")
+            if args.len() > 0 {
+                src.push_str(vm.to_string_checked(args[args.len() - 1])?)
+            }
+            src.push_str("\n})")
+            let code = std.bytes.Bytes.into_str(move src) ?? "(function() {})"
+            match compile_script(mut vm, code, false) {
+                .Ok(pid) => match vm.start_proto(pid) {
+                    .Done(v) => .Ok(v)
+                    .Throw(e) => .Err(e)
+                    .HostCall { .. } => .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Host call not allowed inside Function()")))
+                }
+                .Err(cerr) => .Err(JsValue.from_obj(vm.alloc_error("SyntaxError", cerr.message)))
+            }
+        }
+        61 => {
+            // Function.prototype.call(thisArg, ...args)
+            let call_this = arg_at(args, 0)
+            let call_args: Vec<JsValue> = if args.len() > 1 {
+                let v: Vec<JsValue> = Vec.with_capacity(args.len() - 1)
+                for i in 1..args.len() { v.push(args[i]) }
+                v
+            } else {
+                []
+            }
+            vm.call_sync(this_val, call_this, call_args.view_of())
+        }
+        62 => {
+            // Function.prototype.apply(thisArg, argArray)
+            let call_this = arg_at(args, 0)
+            let arg_arr = arg_at(args, 1)
+            let call_args: Vec<JsValue> = []
+            if arg_arr.is_obj() {
+                let len_v = vm.get_prop(arg_arr.as_obj(), vein_core.ATOM_LENGTH)
+                let len = vm.to_u32(len_v).to_u64()
+                for i in 0..len {
+                    call_args.push(vm.get_elem(arg_arr, JsValue.from_number(i.to_f64())))
+                }
+            }
+            vm.call_sync(this_val, call_this, call_args.view_of())
+        }
+        63 => {
+            // Function.prototype.bind(thisArg, ...boundArgs)
+            if !this_val.is_obj() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Function.prototype.bind called on non-function")))
+            }
+            let target = this_val.as_obj()
+            let bthis = arg_at(args, 0)
+            let bargs: Vec<JsValue> = if args.len() > 1 {
+                let v: Vec<JsValue> = Vec.with_capacity(args.len() - 1)
+                for i in 1..args.len() { v.push(args[i]) }
+                v
+            } else {
+                []
+            }
+            let bcount = bargs.len().to_i32()
+            let tname_v = vm.get_prop(target, vein_core.ATOM_NAME)
+            let tname = if tname_v.is_str() { vm.heap.strings[tname_v.as_str().raw.to_u64()].s.to_utf8() } else { "" }
+            let tlen_v = vm.get_prop(target, vein_core.ATOM_LENGTH)
+            let tlen = if tlen_v.is_number() { tlen_v.as_number().to_i32() } else { 0i32 }
+            let new_len = if tlen > bcount { tlen - bcount } else { 0i32 }
+            let bound = vm.heap.alloc_bound_fn(target, bthis, move bargs, .Some(vm.function_proto))
+            vm.define_prop(bound, vein_core.ATOM_NAME, JsValue.from_str(vm.alloc_string("bound $tname")), ATTR_CONFIGURABLE)
+            vm.define_prop(bound, vein_core.ATOM_LENGTH, JsValue.from_i32(new_len), ATTR_CONFIGURABLE)
+            .Ok(JsValue.from_obj(bound))
+        }
+        64 => {
+            // Function.prototype.toString()
+            .Ok(JsValue.from_str(vm.alloc_string("function () { [native code] }")))
+        }
+        70 => vm.generator_next(this_val, arg_at(args, 0))
+        71 => vm.generator_return(this_val, arg_at(args, 0))
+        72 => vm.generator_throw(this_val, arg_at(args, 0))
+        73 => vm.async_resume_step(this_val, arg_at(args, 0), false)
+        74 => vm.async_resume_step(this_val, arg_at(args, 0), true)
+        _ => .Err(JsValue.from_obj(vm.alloc_error("TypeError", "unknown Object/Function builtin")))
+    }
+}

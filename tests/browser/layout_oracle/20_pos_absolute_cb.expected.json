@@ -1,0 +1,129 @@
+{
+  "viewport": {
+    "width": 800,
+    "height": 600
+  },
+  "elements": [
+    {
+      "id": "cb",
+      "tag": "div",
+      "rect": {
+        "x": 20,
+        "y": 20,
+        "width": 330,
+        "height": 230
+      },
+      "style": {
+        "display": "block",
+        "position": "relative",
+        "boxSizing": "content-box",
+        "width": "300px",
+        "height": "200px",
+        "marginTop": "20px",
+        "marginRight": "20px",
+        "marginBottom": "20px",
+        "marginLeft": "20px",
+        "paddingTop": "10px",
+        "paddingRight": "10px",
+        "paddingBottom": "10px",
+        "paddingLeft": "10px",
+        "borderTopWidth": "5px",
+        "borderRightWidth": "5px",
+        "borderBottomWidth": "5px",
+        "borderLeftWidth": "5px",
+        "zIndex": "auto",
+        "opacity": "1",
+        "visibility": "visible",
+        "overflowX": "visible",
+        "overflowY": "visible",
+        "flexDirection": "row",
+        "flexWrap": "nowrap",
+        "justifyContent": "normal",
+        "alignItems": "normal",
+        "color": "rgb(0, 0, 0)",
+        "backgroundColor": "rgba(0, 0, 0, 0)"
+      }
+    },
+    {
+      "id": "a1",
+      "tag": "div",
+      "rect": {
+        "x": 40,
+        "y": 35,
+        "width": 60,
+        "height": 40
+      },
+      "style": {
+        "display": "block",
+        "position": "absolute",
+        "boxSizing": "content-box",
+        "width": "60px",
+        "height": "40px",
+        "marginTop": "0px",
+        "marginRight": "0px",
+        "marginBottom": "0px",
+        "marginLeft": "0px",
+        "paddingTop": "0px",
+        "paddingRight": "0px",
+        "paddingBottom": "0px",
+        "paddingLeft": "0px",
+        "borderTopWidth": "0px",
+        "borderRightWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderLeftWidth": "0px",
+        "zIndex": "auto",
+        "opacity": "1",
+        "visibility": "visible",
+        "overflowX": "visible",
+        "overflowY": "visible",
+        "flexDirection": "row",
+        "flexWrap": "nowrap",
+        "justifyContent": "normal",
+        "alignItems": "normal",
+        "color": "rgb(0, 0, 0)",
+        "backgroundColor": "rgba(0, 0, 0, 0)"
+      }
+    },
+    {
+      "id": "a2",
+      "tag": "div",
+      "rect": {
+        "x": 270,
+        "y": 195,
+        "width": 60,
+        "height": 40
+      },
+      "style": {
+        "display": "block",
+        "position": "absolute",
+        "boxSizing": "content-box",
+        "width": "60px",
+        "height": "40px",
+        "marginTop": "0px",
+        "marginRight": "0px",
+        "marginBottom": "0px",
+        "marginLeft": "0px",
+        "paddingTop": "0px",
+        "paddingRight": "0px",
+        "paddingBottom": "0px",
+        "paddingLeft": "0px",
+        "borderTopWidth": "0px",
+        "borderRightWidth": "0px",
+        "borderBottomWidth": "0px",
+        "borderLeftWidth": "0px",
+        "zIndex": "auto",
+        "opacity": "1",
+        "visibility": "visible",
+        "overflowX": "visible",
+        "overflowY": "visible",
+        "flexDirection": "row",
+        "flexWrap": "nowrap",
+        "justifyContent": "normal",
+        "alignItems": "normal",
+        "color": "rgb(0, 0, 0)",
+        "backgroundColor": "rgba(0, 0, 0, 0)"
+      }
+    }
+  ],
+  "fixture": "20_pos_absolute_cb.html"
+}

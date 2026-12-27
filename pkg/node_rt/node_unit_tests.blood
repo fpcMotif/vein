@@ -1,0 +1,665 @@
+/// Unit tests for `vein_node_rt` Phase A subsystems (path, buffer, event loop, module resolver, crypto, HTTP/1.1 & querystring).
+namespace vein_node_rt
+
+// ============================================================================
+// 1. node:path tests (POSIX + Win32)
+// ============================================================================
+
+test "path posix normalize join resolve dirname basename extname parse format relative" {
+    assert posix_is_absolute("/a/b")
+    assert !posix_is_absolute("a/b")
+    assert posix_normalize("/foo/bar//baz/asdf/quux/..") == "/foo/bar/baz/asdf"
+    assert posix_normalize("") == "."
+    assert posix_normalize("/") == "/"
+    assert posix_normalize("a/b/../../..") == ".."
+
+    let jp: Vec<str> = Vec.new()
+    jp.push("/foo")
+    jp.push("bar")
+    jp.push("baz/asdf")
+    jp.push("quux")
+    jp.push("..")
+    assert posix_join(jp) == "/foo/bar/baz/asdf"
+
+    let rp: Vec<str> = Vec.new()
+    rp.push("/a/b")
+    rp.push("../c")
+    rp.push("d")
+    assert posix_resolve(rp, "/ignored") == "/a/c/d"
+
+    let rp2: Vec<str> = Vec.new()
+    rp2.push("sub")
+    rp2.push("file.js")
+    assert posix_resolve(rp2, "/work/proj") == "/work/proj/sub/file.js"
+
+    assert posix_dirname("/a/b/c.txt") == "/a/b"
+    assert posix_dirname("/a") == "/"
+    assert posix_dirname("a.txt") == "."
+    assert posix_basename("/a/b/c.txt", "") == "c.txt"
+    assert posix_basename("/a/b/c.txt", ".txt") == "c"
+    assert posix_extname("index.tar.gz") == ".gz"
+    assert posix_extname(".hidden") == ""
+    assert posix_extname("noext") == ""
+
+    let parsed = posix_parse("/home/user/dir/file.txt")
+    assert parsed.root == "/"
+    assert parsed.dir == "/home/user/dir"
+    assert parsed.base == "file.txt"
+    assert parsed.ext == ".txt"
+    assert parsed.name == "file"
+    assert posix_format(parsed) == "/home/user/dir/file.txt"
+
+    assert posix_relative("/data/orandea/test/aaa", "/data/orandea/impl/bbb", "/") == "../../impl/bbb"
+    assert posix_relative("/a/b", "/a/b", "/") == ""
+}
+
+test "path win32 normalize join dirname basename extname" {
+    assert win32_is_absolute("C:\\foo")
+    assert win32_is_absolute("C:/foo")
+    assert !win32_is_absolute("foo\\bar")
+    assert win32_basename("C:\\temp\\myfile.html", "") == "myfile.html"
+    assert win32_basename("C:\\temp\\myfile.html", ".html") == "myfile"
+    assert win32_dirname("C:\\temp\\myfile.html") == "C:\\temp"
+    assert win32_extname("C:\\temp\\myfile.html") == ".html"
+
+    let wp: Vec<str> = Vec.new()
+    wp.push("C:\\a")
+    wp.push("b")
+    wp.push("..")
+    wp.push("c")
+    assert win32_join(wp) == "C:\\a\\c"
+}
+
+// ============================================================================
+// 2. Buffer codecs + LE/BE integer & float tests
+// ============================================================================
+
+test "buffer encodings utf8 ascii latin1 hex base64 base64url" {
+    assert parse_encoding("utf-8")? == .Utf8
+    assert parse_encoding("BASE64URL")? == .Base64Url
+
+    let raw = buffer_from_str("Hello, Vein!", .Utf8)?
+    assert buffer_to_str(raw.view_of(), .Utf8) == "Hello, Vein!"
+
+    let hex_str = buffer_to_str(raw.view_of(), .Hex)
+    let from_hex = buffer_from_str(hex_str, .Hex)?
+    assert buffer_equals(raw.view_of(), from_hex.view_of())
+
+    let b64_str = buffer_to_str(raw.view_of(), .Base64)
+    let from_b64 = buffer_from_str(b64_str, .Base64)?
+    assert buffer_equals(raw.view_of(), from_b64.view_of())
+
+    let special: [u8; 3] = [0xfb, 0xff, 0xfe]
+    let b64u = buffer_to_str(special, .Base64Url)
+    let back = buffer_from_str(b64u, .Base64Url)?
+    assert back.len() == 3 && back[0] == 0xfb && back[1] == 0xff && back[2] == 0xfe
+
+    let lat = buffer_from_str("caf\u{00e9}", .Latin1)?
+    assert lat.len() == 4 && lat[3] == 0xe9
+    assert buffer_to_str(lat.view_of(), .Latin1) == "caf\u{00e9}"
+
+    let hay: [u8] = "foo-bar-baz"
+    let ndl: [u8] = "bar"
+    assert buffer_index_of(hay, ndl, 0) == 4
+    assert buffer_index_of(hay, ndl, 5) == -1
+    assert buffer_compare("abc", "abd") == -1
+    assert buffer_compare("abc", "abc") == 0
+    assert buffer_compare("abd", "abc") == 1
+}
+
+test "buffer integer and float LE BE read write" {
+    let buf: [u8; 32] = [0; 32]
+    let _ = write_i8(mut buf, -42, 0)?
+    let _ = write_u8(mut buf, 250, 1)?
+    let _ = write_i16_le(mut buf, -12345, 2)?
+    let _ = write_i16_be(mut buf, -12345, 4)?
+    let _ = write_u32_le(mut buf, 0x12345678, 6)?
+    let _ = write_u32_be(mut buf, 0x12345678, 10)?
+    let _ = write_i64_le(mut buf, -9876543210123, 14)?
+    let _ = write_f64_le(mut buf, 3.141592653589793, 22)?
+
+    assert read_i8(buf, 0)? == -42
+    assert read_u8(buf, 1)? == 250
+    assert read_i16_le(buf, 2)? == -12345
+    assert read_i16_be(buf, 4)? == -12345
+    assert read_u32_le(buf, 6)? == 0x12345678
+    assert read_u32_be(buf, 10)? == 0x12345678
+    assert buf[6] == 0x78 && buf[10] == 0x12
+    assert read_i64_le(buf, 14)? == -9876543210123
+    assert read_f64_le(buf, 22)? == 3.141592653589793
+
+    let oob: Option<u32> = try read_u32_le(buf, 30)
+    assert oob is .None
+}
+
+// ============================================================================
+// 3. libuv / Node.js Event Loop ordering tests (deterministic Clock.Test)
+// ============================================================================
+
+test "event loop nextTick strictly precedes microtasks and re-drains nested ticks" {
+    let el = EventLoop.new()
+    el.enqueue_microtask(10)
+    el.enqueue_microtask(11)
+    el.enqueue_next_tick(1)
+    el.enqueue_next_tick(2)
+
+    let .Some(c1) = el.pop_microstep() else { assert false; return }
+    assert c1.kind == .NextTick && c1.cb_handle == 1
+    // Nested nextTick scheduled while running tick 1
+    el.enqueue_next_tick(3)
+
+    let .Some(c2) = el.pop_microstep() else { assert false; return }
+    assert c2.kind == .NextTick && c2.cb_handle == 2
+
+    let .Some(c3) = el.pop_microstep() else { assert false; return }
+    assert c3.kind == .NextTick && c3.cb_handle == 3
+
+    // Now first microtask runs, and schedules a nextTick!
+    let .Some(c4) = el.pop_microstep() else { assert false; return }
+    assert c4.kind == .Microtask && c4.cb_handle == 10
+    el.enqueue_next_tick(4)
+
+    // That nextTick MUST run before microtask 11
+    let .Some(c5) = el.pop_microstep() else { assert false; return }
+    assert c5.kind == .NextTick && c5.cb_handle == 4
+
+    let .Some(c6) = el.pop_microstep() else { assert false; return }
+    assert c6.kind == .Microtask && c6.cb_handle == 11
+
+    assert el.pop_microstep() is .None
+}
+
+test "event loop timers min-heap intervals unref and post-io setImmediate priority" {
+    provide { std.sys.Clock.Test } {
+        let el = EventLoop.new()
+        assert !el.has_active_work()
+
+        let t_late = el.set_timeout(100, 50)
+        let t_early = el.set_timeout(101, 10)
+        let t_cancel = el.set_timeout(102, 5)
+        el.clear_timer(t_cancel)
+        let t_unref = el.set_timeout(103, 5000)
+        el.unref_timer(t_unref)
+
+        assert el.has_active_work()
+        // At t=0 no timer due yet
+        assert el.next_ready(false) is .None
+
+        // Advance 10ms -> t_early fires
+        std.sys.Clock.Test.advance(std.time.nanos(10_000_000))
+        let .Some(r1) = el.next_ready(false) else { assert false; return }
+        assert r1.kind == .Timer && r1.cb_handle == 101 && r1.id == t_early.raw
+
+        // Advance 40ms -> t_late fires
+        std.sys.Clock.Test.advance(std.time.nanos(40_000_000))
+        let .Some(r2) = el.next_ready(false) else { assert false; return }
+        assert r2.kind == .Timer && r2.cb_handle == 100 && r2.id == t_late.raw
+
+        // Only t_unref remains -> loop is idle!
+        assert !el.has_active_work()
+
+        // Test post-IO check phase: setImmediate fires BEFORE setTimeout(0)
+        let _t0 = el.set_timeout(200, 0)
+        let _imm = el.set_immediate(201)
+        let .Some(first_io) = el.next_ready(true) else { assert false; return }
+        assert first_io.kind == .Immediate && first_io.cb_handle == 201
+        let .Some(second_io) = el.next_ready(true) else { assert false; return }
+        assert second_io.kind == .Timer && second_io.cb_handle == 200
+        assert !el.has_active_work()
+
+        // Test repeating interval
+        let iv = el.set_interval(300, 20)
+        std.sys.Clock.Test.advance(std.time.nanos(20_000_000))
+        let .Some(iv1) = el.next_ready(false) else { assert false; return }
+        assert iv1.cb_handle == 300
+        std.sys.Clock.Test.advance(std.time.nanos(20_000_000))
+        let .Some(iv2) = el.next_ready(false) else { assert false; return }
+        assert iv2.cb_handle == 300
+        el.clear_timer(iv)
+        assert !el.has_active_work()
+    }
+}
+
+// ============================================================================
+// 4. Module resolver tests (deterministic MemFs)
+// ============================================================================
+
+test "module resolver builtins file urls relative node_modules and package exports" {
+    assert is_builtin_module("fs")
+    assert is_builtin_module("node:fs/promises")
+    assert !is_builtin_module("left-pad")
+    assert file_url_to_path("file:///tmp/hello%20world.js")? == "/tmp/hello world.js"
+    assert path_to_file_url("/tmp/hello world.js", "/") == "file:///tmp/hello%20world.js"
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/node_modules/my-lib/dist")?
+        std.sys.Fs.make_dir_all("/app/node_modules/@acme/tool")?
+
+        let empty_js: Vec<u8> = buffer_from_str("module.exports = 1", .Utf8)?
+        std.sys.Fs.write("/app/src/helper.js", empty_js)?
+        std.sys.Fs.write("/app/src/data.json", buffer_from_str("{\"x\":1}", .Utf8)?)?
+        std.sys.Fs.write("/app/src/mod.mjs", buffer_from_str("export default 1", .Utf8)?)?
+
+        let pkg_json = "{\"name\":\"my-lib\",\"main\":\"dist/cjs.js\",\"exports\":{\".\":{\"import\":\"./dist/esm.mjs\",\"require\":\"./dist/cjs.js\"}}}"
+        std.sys.Fs.write("/app/node_modules/my-lib/package.json", buffer_from_str(pkg_json, .Utf8)?)?
+        std.sys.Fs.write("/app/node_modules/my-lib/dist/cjs.js", empty_js)?
+        std.sys.Fs.write("/app/node_modules/my-lib/dist/esm.mjs", buffer_from_str("export const x = 1", .Utf8)?)?
+
+        let scoped_pkg = "{\"name\":\"@acme/tool\",\"type\":\"module\",\"main\":\"index.js\"}"
+        std.sys.Fs.write("/app/node_modules/@acme/tool/package.json", buffer_from_str(scoped_pkg, .Utf8)?)?
+        std.sys.Fs.write("/app/node_modules/@acme/tool/index.js", buffer_from_str("export const ok = true", .Utf8)?)?
+
+        let r_builtin = resolve_module("node:path", "/app/src", false)?
+        assert r_builtin.kind == .Builtin && r_builtin.resolved == "path"
+
+        let r_rel = resolve_module("./helper", "/app/src", false)?
+        assert r_rel.kind == .CommonJs && r_rel.resolved == "/app/src/helper.js"
+
+        let r_json = resolve_module("./data.json", "/app/src", false)?
+        assert r_json.kind == .Json && r_json.resolved == "/app/src/data.json"
+
+        let r_mjs = resolve_module("./mod.mjs", "/app/src", true)?
+        assert r_mjs.kind == .Esm && r_mjs.resolved == "/app/src/mod.mjs"
+
+        // Conditional exports: require -> cjs.js, import -> esm.mjs
+        let r_cjs_pkg = resolve_module("my-lib", "/app/src", false)?
+        assert r_cjs_pkg.kind == .CommonJs && r_cjs_pkg.resolved == "/app/node_modules/my-lib/dist/cjs.js"
+
+        let r_esm_pkg = resolve_module("my-lib", "/app/src", true)?
+        assert r_esm_pkg.kind == .Esm && r_esm_pkg.resolved == "/app/node_modules/my-lib/dist/esm.mjs"
+
+        // Scoped package with `"type": "module"` classifies `.js` as `.Esm`
+        let r_scoped = resolve_module("@acme/tool", "/app/src", true)?
+        assert r_scoped.kind == .Esm && r_scoped.resolved == "/app/node_modules/@acme/tool/index.js"
+    }
+}
+
+// ============================================================================
+// 5. Crypto RFC / FIPS test vectors
+// ============================================================================
+
+test "crypto sha256 sha512 sha1 md5 hmac timingSafeEqual uuid v4" {
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    assert sha512_hex("abc") == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+
+    assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+    assert md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72"
+    assert md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e"
+
+    assert hmac_sha256_hex("key", "The quick brown fox jumps over the lazy dog")
+        == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    assert hmac_sha1_hex("key", "The quick brown fox jumps over the lazy dog")
+        == "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9"
+
+    assert timing_safe_equal("abcd", "abcd")
+    assert !timing_safe_equal("abcd", "abce")
+    assert !timing_safe_equal("abc", "abcd")
+
+    let sample: [u8; 16] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10]
+    let u = uuid_v4_from_bytes(sample)
+    assert u == "01234567-89ab-4def-bedc-ba9876543210"
+}
+
+// ============================================================================
+// 6. HTTP/1.1 & querystring tests
+// ============================================================================
+
+test "http11 request response content-length chunked keep-alive and querystring" {
+    let raw_req: [u8] = "POST /api/items?a=1 HTTP/1.1\r\nHost: localhost\r\nX-Req: hello\r\nContent-Length: 11\r\n\r\npayload-123"
+    let req = parse_http_request(raw_req)?
+    assert req.method == "POST"
+    assert req.target == "/api/items?a=1"
+    assert req.version == "HTTP/1.1"
+    assert http_get_header(req.headers, "x-req") == .Some("hello")
+    assert buffer_to_str(req.body.view_of(), .Utf8) == "payload-123"
+    assert http_should_keep_alive(req.version, req.headers)
+
+    let wire = serialize_http_request(req)
+    let reparsed = parse_http_request(wire.view_of())?
+    assert reparsed.method == "POST" && reparsed.target == "/api/items?a=1"
+    assert buffer_to_str(reparsed.body.view_of(), .Utf8) == "payload-123"
+
+    // Chunked transfer encoding round-trip
+    let chunked_body = encode_chunked_body("Hello chunked world!", 6)
+    let raw_resp = std.bytes.Bytes.new()
+    raw_resp.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    raw_resp.push_bytes(chunked_body.view_of())
+    let resp = parse_http_response(raw_resp.view_of())?
+    assert resp.status == 200
+    assert buffer_to_str(resp.body.view_of(), .Utf8) == "Hello chunked world!"
+    assert !http_should_keep_alive(resp.version, resp.headers)
+
+    // Querystring parse & stringify
+    let entries = querystring_parse("a=1&b=hello%20world&a=2&c=x+y", "&", "=")
+    assert entries.len() == 4
+    assert entries[0].key == "a" && entries[0].value == "1"
+    assert entries[1].key == "b" && entries[1].value == "hello world"
+    assert entries[2].key == "a" && entries[2].value == "2"
+    assert entries[3].key == "c" && entries[3].value == "x y"
+
+    let out_qs: Vec<QsEntry> = Vec.new()
+    out_qs.push(QsEntry { key: "x", value: "a b" })
+    out_qs.push(QsEntry { key: "y", value: "3" })
+    assert querystring_stringify(out_qs, "&", "=") == "x=a%20b&y=3"
+}
+
+// ============================================================================
+// 7. Phase B tests: Zlib, NodeRuntime HostCall trampoline, MemFs, Test262 host
+// ============================================================================
+
+test "zlib gzip deflate raw round-trips" {
+    let text: [u8] = "Vein pure Blood runtime compression test! Vein pure Blood runtime compression test!"
+    let gz = zlib_gzip(text)
+    assert gz.len() >= 18 && gz[0] == 0x1f && gz[1] == 0x8b
+    let ungz = zlib_gunzip(gz.view_of())?
+    assert buffer_equals(ungz.view_of(), text)
+
+    let zd = zlib_deflate(text)
+    let zi = zlib_inflate(zd.view_of())?
+    assert buffer_equals(zi.view_of(), text)
+
+    let rd = zlib_deflate_raw(text)
+    let ri = zlib_inflate_raw(rd.view_of())?
+    assert buffer_equals(ri.view_of(), text)
+}
+
+test "node runtime host bindings trampoline fs crypto path and test262 host" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let argv: Vec<str> = Vec.new()
+        argv.push("vein")
+        argv.push("app.js")
+        let rt = NodeRuntime.new("/work", move argv)
+        install_test262_host(mut rt)
+
+        // Verify bootstrap JS shims are all present (core, buffer, events/util/assert/stream, node mods, wintertc, net/http)
+        let shims = bootstrap_shim_scripts()
+        assert shims.len() == 6
+
+        // Build a bytecode chunk that calls `print("Test262:AsyncTestComplete")`
+        // and returns `__vein_host.cwd()`
+        let proto = vein_js_vm.FunctionProto.new(rt.vm.atoms.intern("<main>"), 0, 8)
+        let k_msg = proto.chunk.add_const(vein_js_vm.JsValue.from_str(rt.vm.alloc_string("Test262:AsyncTestComplete")))
+        let print_atom = rt.vm.atoms.intern("print")
+        let _ = proto.chunk.emit(vein_js_vm.Op.GetGlobal { dst: 0, atom: print_atom }, 1)
+        let _ = proto.chunk.emit(vein_js_vm.Op.LoadConst { dst: 1, idx: k_msg }, 1)
+        let _ = proto.chunk.emit(vein_js_vm.Op.Call { dst: 2, callee: 0, arg_base: 1, argc: 1 }, 1)
+
+        // Also invoke __vein_host.cwd() via property lookup
+        let host_atom = rt.vm.atoms.intern("__vein_host")
+        let cwd_atom = rt.vm.atoms.intern("cwd")
+        let ic_cwd = proto.chunk.alloc_ic()
+        let _ = proto.chunk.emit(vein_js_vm.Op.GetGlobal { dst: 3, atom: host_atom }, 2)
+        let _ = proto.chunk.emit(vein_js_vm.Op.GetPropIC { dst: 4, obj: 3, atom: cwd_atom, ic: ic_cwd }, 2)
+        let _ = proto.chunk.emit(vein_js_vm.Op.Call { dst: 5, callee: 4, arg_base: 6, argc: 0 }, 2)
+        let _ = proto.chunk.emit(vein_js_vm.Op.Return { src: 5 }, 3)
+
+        let pid = rt.vm.add_proto(move proto)
+
+        // Direct dispatch test of MemFs write + read + full VmYield.HostCall trampoline
+        std.sys.Fs.make_dir_all("/work")?
+        let w_args: Vec<vein_js_vm.JsValue> = Vec.new()
+        w_args.push(vein_js_vm.JsValue.from_str(rt.vm.alloc_string("hello.txt")))
+        let byte_vals: Vec<vein_js_vm.JsValue> = Vec.new()
+        byte_vals.push(vein_js_vm.JsValue.from_i32(72))
+        byte_vals.push(vein_js_vm.JsValue.from_i32(105))
+        w_args.push(vein_js_vm.JsValue.from_obj(rt.vm.alloc_array(move byte_vals)))
+
+        let res_outcome = provide { std.sys.Net.Live, std.sys.SystemProcess } {
+            let _ = dispatch_node_host_call(mut rt, HOST_FS_WRITE_FILE, vein_js_vm.JS_UNDEFINED, w_args)
+            let r_args: Vec<vein_js_vm.JsValue> = Vec.new()
+            r_args.push(vein_js_vm.JsValue.from_str(rt.vm.alloc_string("hello.txt")))
+            let read_out = dispatch_node_host_call(mut rt, HOST_FS_READ_TEXT, vein_js_vm.JS_UNDEFINED, r_args)
+            let .Return(read_val) = read_out else { assert false; return }
+            assert rt.vm.to_utf8(read_val) == "Hi"
+            rt.exec_proto_and_loop(pid)
+        }
+        let .Ok(ret_val) = res_outcome else { assert false; return }
+        assert rt.vm.to_utf8(ret_val) == "/work"
+        assert check_test262_async_status(rt) == .Complete
+    }
+}
+
+// ============================================================================
+// 8. Live Non-Blocking TCP Loopback (`NodeNetTable`) & ESM Graph Loader Tests
+// ============================================================================
+
+test "node net table non-blocking loopback echo and close" {
+    provide { std.sys.Net.Live } {
+        let net = NodeNetTable.new()
+        defer { net.close_all() }
+
+        let srv = net.listen("127.0.0.1", 0)?
+        let port = net.local_port(srv)?
+        assert port > 0u16
+
+        // No client yet -> accept_nonblocking returns None immediately
+        assert net.accept_nonblocking(srv) is .None
+
+        let cli = net.connect("127.0.0.1", port)?
+        net.send(cli, "ping")?
+        net.shutdown_write(cli)?
+
+        // Accept client socket non-blockingly
+        let accepted_opt: Option<u32> = for _i in 0..100 {
+            if net.accept_nonblocking(srv) is .Some(id) { break .Some(id) }
+        } else { .None }
+        let .Some(peer) = accepted_opt else { assert false; return }
+
+        // Read "ping" on server peer and reply "echo:ping"
+        let got_ping = ""
+        for _i in 0..200 {
+            match net.recv_nonblocking(peer, 1024) {
+                .Data(b) => {
+                    got_ping = buffer_to_str(b.view_of(), .Utf8)
+                    break
+                }
+                .WouldBlock => continue
+                _ => break
+            }
+        }
+        assert got_ping == "ping"
+        net.send(peer, "echo:ping")?
+        net.close(peer)
+
+        // Read "echo:ping" on client
+        let got_echo = ""
+        for _i in 0..200 {
+            match net.recv_nonblocking(cli, 1024) {
+                .Data(b) => {
+                    got_echo = buffer_to_str(b.view_of(), .Utf8)
+                    break
+                }
+                .WouldBlock => continue
+                _ => break
+            }
+        }
+        assert got_echo == "echo:ping"
+        net.close(cli)
+        net.close(srv)
+    }
+}
+
+test "esm loader graph resolution circular deps reexports import meta and missing export error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        let base_src = "export const PI = 3.14\nexport default function greet(n) { return n }\n"
+        let reexp_src = "export * from './base.mjs'\nexport { PI as TAU_HALF } from './base.mjs'\n"
+        let cyc_a = "import { bVal } from './b.mjs'\nexport const aVal = 1\n"
+        let cyc_b = "import { aVal } from './a.mjs'\nexport const bVal = 2\n"
+        let entry_src = "import path from 'node:path'\nimport greet from './base.mjs'\nimport { PI, TAU_HALF } from './reexp.mjs'\nimport { aVal } from './a.mjs'\nexport const ok = true\n"
+        let bad_src = "import { doesNotExist } from './base.mjs'\n"
+
+        std.sys.Fs.write("/proj/src/base.mjs", buffer_from_str(base_src, .Utf8)?)?
+        std.sys.Fs.write("/proj/src/reexp.mjs", buffer_from_str(reexp_src, .Utf8)?)?
+        std.sys.Fs.write("/proj/src/a.mjs", buffer_from_str(cyc_a, .Utf8)?)?
+        std.sys.Fs.write("/proj/src/b.mjs", buffer_from_str(cyc_b, .Utf8)?)?
+        std.sys.Fs.write("/proj/src/entry.mjs", buffer_from_str(entry_src, .Utf8)?)?
+        std.sys.Fs.write("/proj/src/bad.mjs", buffer_from_str(bad_src, .Utf8)?)?
+
+        let graph = load_esm_graph("/proj/src/entry.mjs", "/proj")?
+        // 6 modules: entry, node:path, reexp, base, a, b
+        assert graph.modules.len() == 6
+        assert graph.eval_order.len() == 6
+        // Entry module must be evaluated LAST in post-order
+        assert graph.eval_order[5] == graph.entry
+
+        // Check import.meta on entry module
+        let entry_rec = graph.modules[graph.entry.raw.to_u64()]
+        assert entry_rec.meta.url == "file:///proj/src/entry.mjs"
+        assert entry_rec.meta.filename == "/proj/src/entry.mjs"
+        assert entry_rec.meta.dirname == "/proj/src"
+
+        // Check `export *` skips default per ES spec, while forwarding named `PI`
+        let reexp_id_opt: Option<u32> = try graph.path_to_id.get("/proj/src/reexp.mjs")
+        let .Some(reexp_u) = reexp_id_opt else { assert false; return }
+        assert esm_module_has_export(graph, EsmModId { raw: reexp_u }, "PI")
+        assert esm_module_has_export(graph, EsmModId { raw: reexp_u }, "TAU_HALF")
+        assert !esm_module_has_export(graph, EsmModId { raw: reexp_u }, "default")
+
+        // Missing named export must fail at link phase with MissingExport
+        let bad_res: bool = try {
+            let _ = load_esm_graph("/proj/src/bad.mjs", "/proj")?
+            false
+        } catch {
+            EsmLinkError.MissingExport { export_name, .. } => export_name == "doesNotExist"
+            EsmLinkError.ResolveFailed { .. } | EsmLinkError.IoFailed { .. } | EsmLinkError.ParseFailed { .. } => false
+        }
+        assert bad_res
+    }
+}
+
+// ============================================================================
+// 9. BUG-NODE-1 Formal Regression & End-to-End JS Execution Tests
+// ============================================================================
+
+test "BUG-NODE-1 clearImmediate bogus and double cancel preserves live immediate refcount" {
+    let el = EventLoop.new()
+    let live_id = el.set_immediate(101)
+    let cancel_id = el.set_immediate(102)
+
+    // Bogus ID must NOT decrement active_ref_immediates
+    el.clear_immediate(TimerId { raw: 999999 })
+    assert el.has_active_work()
+
+    // Cancel cancel_id twice: second cancel must be a no-op
+    el.clear_immediate(cancel_id)
+    el.clear_immediate(cancel_id)
+    assert el.has_active_work()
+
+    // Live immediate 101 must still be popped and run cleanly
+    let .Some(cb) = el.pop_immediate() else { assert false; return }
+    assert cb.id == live_id.raw && cb.cb_handle == 101
+    // Cancel already-fired live_id must NOT underflow or leave bogus state
+    el.clear_immediate(live_id)
+    assert !el.has_active_work()
+}
+
+test "end to end JS bootstrap require node:path node:crypto and console.log" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.SystemProcess } {
+        let exit = run_js_eval(
+            "const path = require('node:path'); const crypto = require('node:crypto'); console.log(path.join('/a', 'b', '..', 'c') + ':' + crypto.createHash('sha256').update('abc').digest('hex').slice(0, 8));",
+            Vec.new(),
+        )
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out == ""
+        assert exit == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "/a/c:ba7816bf\n"
+    }
+}
+
+test "esm lowerer hoists static imports before TLA and rewrites live bindings and import meta" {
+    let src = "import { counter, inc } from './mod.mjs'\nconst ns = await import('node:os')\nexport let x = counter\nconst u = import.meta.url\n"
+    let lowered = match lower_esm_module_to_js(src) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    // Static import must appear before async TLA wrapper
+    let imp_pos = index_of_str(lowered, "__vein_import__(\"./mod.mjs\")")
+    let async_pos = index_of_str(lowered, "return (async function()")
+    assert imp_pos is .Some(ip) && async_pos is .Some(ap) && ip < ap
+    // Live binding reference + import.meta + dynamic import + live getter export
+    assert index_of_str(lowered, "__vein_imp_0[\"counter\"]") is .Some(_)
+    assert index_of_str(lowered, "__vein_import_meta__.url") is .Some(_)
+    assert index_of_str(lowered, "__vein_dynamic_import__('node:os')") is .Some(_)
+    assert index_of_str(lowered, "Object.defineProperty(__vein_exports__, \"x\", { enumerable: true, get: function() { return x; } });") is .Some(_)
+}
+
+priv fn index_of_str(haystack: str, needle: str) -> Option<u64> {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len() == 0 { return .Some(0) }
+    if nb.len() > hb.len() { return .None }
+    let limit = hb.len() - nb.len()
+    for i in 0..limit + 1 {
+        let ok = true
+        for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+test "wintertc url encodeInto textDecoder formData blob slice eventTarget once and compression streams" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.SystemProcess } {
+        let code = r#"
+const assert = require("node:assert/strict");
+const u = new URL("../x?a=1&b=2#h", "https://u:p@e.com:8080/a/b/c");
+u.searchParams.append("c d", "é&");
+assert.equal(u.href, "https://u:p@e.com:8080/a/x?a=1&b=2&c+d=%C3%A9%26#h");
+assert.equal(u.origin, "https://e.com:8080");
+u.searchParams.delete("a"); u.hash = ""; u.port = "443";
+assert.equal(u.href, "https://u:p@e.com/a/x?b=2&c+d=%C3%A9%26");
+
+const small = new Uint8Array(4);
+const ei = new TextEncoder().encodeInto("aé€", small);
+assert.equal(ei.read, 2);
+assert.equal(ei.written, 3);
+assert.equal(small[0], 97);
+assert.equal(small[3], 0);
+assert.equal(new TextDecoder("utf-16le").decode(new Uint8Array([104, 0, 105, 0])), "hi");
+assert.equal(new TextDecoder("windows-1252").decode(new Uint8Array([0x80])), "€");
+
+const fd = new FormData();
+fd.append("a", "1"); fd.append("a", "2");
+assert.deepStrictEqual(fd.getAll("a"), ["1", "2"]);
+assert.equal(fd.has("b"), false);
+
+const et = new EventTarget();
+let hits = 0;
+et.addEventListener("x", (e) => { hits += e.detail; }, { once: true });
+et.dispatchEvent(new CustomEvent("x", { detail: 3 }));
+et.dispatchEvent(new CustomEvent("x", { detail: 3 }));
+assert.equal(hits, 3);
+
+(async () => {
+  const txt = await new Blob(["ab", new Uint8Array([99])]).slice(1).text();
+  assert.equal(txt, "bc");
+  const gz = await new Response(ReadableStream.from([new TextEncoder().encode("zip:ok")]).pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+  const out = await new Response(ReadableStream.from([new Uint8Array(gz)]).pipeThrough(new DecompressionStream("gzip"))).text();
+  assert.equal(out, "zip:ok");
+  console.log("wintertc_compat:ok");
+})();
+"#
+        let exit = run_js_eval(code, Vec.new())
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out == ""
+        assert exit == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "wintertc_compat:ok\n"
+    }
+}
+
+
+
+
+

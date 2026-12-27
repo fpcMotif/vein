@@ -1,0 +1,1779 @@
+/// ES2024+ Statement, Hoisting, Control-Flow, Try/Finally & Module Bytecode Compiler.
+namespace vein_js_vm
+
+// ============================================================================
+// Hoisting, Lexical TDZ Pre-Declaration & Closure Detection Helpers
+// ============================================================================
+
+/// Collects all bound `AtomId`s inside a `PatId` iteratively into `out`.
+priv fn collect_pat_atoms(prog: vein_js_ast.Program, root: vein_js_ast.PatId, mut out: Vec<vein_core.AtomId>) {
+    let stack: Vec<vein_js_ast.PatId> = Vec.new()
+    stack.push(root)
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        let pid = stack[last]
+        stack.truncate(last)
+        match prog.pat(pid).kind {
+            .Ident(atom) => out.push(atom)
+            .Array { elems, rest } => {
+                for i in 0..elems.len() {
+                    if elems[i] is .Some(eid) {
+                        stack.push(eid)
+                    }
+                }
+                if rest is .Some(rid) {
+                    stack.push(rid)
+                }
+            }
+            .Object { props, rest } => {
+                for i in 0..props.len() {
+                    stack.push(props[i].value)
+                }
+                if rest is .Some(rid) {
+                    stack.push(rid)
+                }
+            }
+            .Assign { left, right: _ } => stack.push(left)
+            .ExprTarget(_) => ()
+        }
+    }
+}
+
+/// Pre-declares all identifiers bound by `pid` as locals in the current scope.
+priv fn predeclare_pat_locals(
+    mut c: Compiler,
+    pid: vein_js_ast.PatId,
+    kind: BindingKind,
+    is_initialized: bool,
+) fails { CompileError } {
+    let names: Vec<vein_core.AtomId> = Vec.new()
+    collect_pat_atoms(c.prog, pid, mut names)
+    let fi = c.fns.len() - 1
+    let cur_depth = c.fns[fi].scope_depth
+    for i in 0..names.len() {
+        let atom = names[i]
+        // Avoid duplicate declaration at exact same scope depth
+        let exists = if find_local_idx(c, fi, atom) is .Some(lidx) {
+            c.fns[fi].locals[lidx].depth == cur_depth
+        } else {
+            false
+        }
+        if !exists {
+            let reg = declare_local(mut c, atom, kind, is_initialized)?
+            if !is_initialized {
+                let eidx = add_const(mut c, JS_EMPTY)
+                let _ = emit(mut c, .LoadConst { dst: reg, idx: eidx })
+            } else {
+                let _ = emit(mut c, .LoadUndef { dst: reg })
+            }
+        }
+    }
+}
+
+/// Recursively walks statements within the current function boundary (not entering nested functions)
+/// to hoist all `var` declarations and top-level `FunctionDeclaration`s.
+priv fn collect_hoisted_vars(
+    prog: vein_js_ast.Program,
+    stmts: Vec<vein_js_ast.StmtId>,
+    mut vars: Vec<vein_core.AtomId>,
+) {
+    let stack: Vec<vein_js_ast.StmtId> = Vec.new()
+    for i in 0..stmts.len() {
+        stack.push(stmts[i])
+    }
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        let sid = stack[last]
+        stack.truncate(last)
+        match prog.stmt(sid).kind {
+            .VarDecl { kind, decls } => {
+                if kind == .Var {
+                    for d in 0..decls.len() {
+                        collect_pat_atoms(prog, decls[d].pat, mut vars)
+                    }
+                }
+            }
+            .Block(bid) => {
+                let bs = prog.block(bid).stmts
+                for i in 0..bs.len() { stack.push(bs[i]) }
+            }
+            .If { cond: _, consequent, alternate } => {
+                stack.push(consequent)
+                if alternate is .Some(alt) { stack.push(alt) }
+            }
+            .Switch { discriminant: _, cases } => {
+                for i in 0..cases.len() {
+                    let cs = cases[i].consequent
+                    for j in 0..cs.len() { stack.push(cs[j]) }
+                }
+            }
+            .For { init, cond: _, update: _, body } => {
+                if init is .Some(fi) {
+                    if fi is .VarDecl { kind, decls } {
+                        if kind == .Var {
+                            for d in 0..decls.len() {
+                                collect_pat_atoms(prog, decls[d].pat, mut vars)
+                            }
+                        }
+                    }
+                }
+                stack.push(body)
+            }
+            .ForIn { left, right: _, body } => {
+                if left is .VarDecl { kind, pat, init: _ } {
+                    if kind == .Var {
+                        collect_pat_atoms(prog, pat, mut vars)
+                    }
+                }
+                stack.push(body)
+            }
+            .ForOf { is_await: _, left, right: _, body } => {
+                if left is .VarDecl { kind, pat, init: _ } {
+                    if kind == .Var {
+                        collect_pat_atoms(prog, pat, mut vars)
+                    }
+                }
+                stack.push(body)
+            }
+            .While { cond: _, body } => stack.push(body)
+            .DoWhile { body, cond: _ } => stack.push(body)
+            .Try { block, handler, finalizer } => {
+                let bs = prog.block(block).stmts
+                for i in 0..bs.len() { stack.push(bs[i]) }
+                if handler is .Some(h) {
+                    let hs = prog.block(h.body).stmts
+                    for i in 0..hs.len() { stack.push(hs[i]) }
+                }
+                if finalizer is .Some(fb) {
+                    let fs = prog.block(fb).stmts
+                    for i in 0..fs.len() { stack.push(fs[i]) }
+                }
+            }
+            .With { object: _, body } => stack.push(body)
+            .Labeled { label: _, body } => stack.push(body)
+            .ExportNamed { decl, specifiers: _, source: _ } => {
+                if decl is .Some(d) { stack.push(d) }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Hoists `var` and `FunctionDeclaration`s and pre-declares direct `let`/`const`/`class` (TDZ)
+/// at script, module, or function body top level.
+priv fn hoist_top_level(
+    mut c: Compiler,
+    mut vm: Vm,
+    stmts: Vec<vein_js_ast.StmtId>,
+    is_script_global: bool,
+) fails { CompileError } {
+    // 1. Hoist all `var` declarations across nested blocks
+    let var_names: Vec<vein_core.AtomId> = Vec.new()
+    collect_hoisted_vars(c.prog, stmts, mut var_names)
+    let fi = c.fns.len() - 1
+    let undef_r: Option<u16> = if is_script_global && var_names.len() > 0 {
+        let r = alloc_reg(mut c)?
+        let _ = emit(mut c, .LoadUndef { dst: r })
+        .Some(r)
+    } else {
+        .None
+    }
+    let cur_depth = c.fns[fi].scope_depth
+    for i in 0..var_names.len() {
+        let atom = var_names[i]
+        if is_script_global {
+            // ECMA-262 §16.1.7: global `var` bindings are non-configurable (`delete x === false`) if not already present!
+            if undef_r is .Some(ur) {
+                let mark = reg_mark(c)
+                let g_r = alloc_reg(mut c)?
+                let k_r = alloc_reg(mut c)?
+                let has_r = alloc_reg(mut c)?
+                let _ = emit(mut c, .GetGlobal { dst: g_r, atom: vein_core.ATOM_GLOBAL_THIS })
+                let k_idx = add_const(mut c, JsValue.from_str(vm.alloc_string_from_atom(atom)))
+                let _ = emit(mut c, .LoadConst { dst: k_r, idx: k_idx })
+                let _ = emit(mut c, .In { dst: has_r, prop: k_r, obj: g_r })
+                let exists_j = emit_jump(mut c, .JumpIfTrue { cond: has_r, target: 0 })
+                emit_define_prop_desc(mut c, mut vm, g_r, k_r, ur, true, true, false)?
+                patch_jump_here(mut c, exists_j)
+                free_to(mut c, mark)
+            }
+        } else {
+            let exists_here = if find_local_idx(c, fi, atom) is .Some(lidx) {
+                c.fns[fi].locals[lidx].depth == cur_depth
+            } else {
+                false
+            }
+            if !exists_here {
+                let reg = declare_local(mut c, atom, .Var, true)?
+                if cur_depth > 0 {
+                    // Body of non-simple-param function: if param with same name exists, copy its value!
+                    if find_local_idx(c, fi, atom) is .Some(new_idx) {
+                        let copied = false
+                        let j = new_idx
+                        while j > 0 {
+                            j -= 1
+                            if c.fns[fi].locals[j].name == atom {
+                                let _ = emit(mut c, .Move { dst: reg, src: c.fns[fi].locals[j].reg })
+                                copied = true
+                                break
+                            }
+                        }
+                        if !copied {
+                            let _ = emit(mut c, .LoadUndef { dst: reg })
+                        }
+                    } else {
+                        let _ = emit(mut c, .LoadUndef { dst: reg })
+                    }
+                } else {
+                    let _ = emit(mut c, .LoadUndef { dst: reg })
+                }
+            }
+        }
+    }
+    if undef_r is .Some(ur) {
+        free_to(mut c, ur)
+    }
+
+    // 2. Pre-declare direct lexical bindings (`let`, `const`, `class`, `import`) with TDZ (`JS_EMPTY`)
+    predeclare_block_lexicals(mut c, mut vm, stmts, true)?
+
+    // 3. Pre-declare & hoist direct `FunctionDeclaration`s (including `export function`!)
+    //    First pass allocates all function local slots so mutually recursive functions see each other!
+    let hoisted_fns: Vec<(vein_core.AtomId, vein_js_ast.FuncId)> = Vec.new()
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        let fn_opt: Option<vein_js_ast.FuncId> = match c.prog.stmt(sid).kind {
+            .FnDecl(fid) => .Some(fid)
+            .ExportNamed { decl, specifiers: _, source: _ } => {
+                if decl is .Some(dsid) {
+                    match c.prog.stmt(dsid).kind {
+                        .FnDecl(fid) => .Some(fid)
+                        _ => .None
+                    }
+                } else { .None }
+            }
+            _ => .None
+        }
+        if fn_opt is .Some(fid) {
+            if c.prog.func(fid).name is .Some(atom) {
+                if !is_script_global {
+                    if find_local_idx(c, fi, atom) is .None {
+                        let reg = declare_local(mut c, atom, .Function, true)?
+                        let _ = emit(mut c, .LoadUndef { dst: reg })
+                    }
+                }
+                hoisted_fns.push((atom, fid))
+            }
+        }
+    }
+
+    // Second pass compiles and binds each hoisted function closure!
+    for i in 0..hoisted_fns.len() {
+        let pair = hoisted_fns[i]
+        let proto = compile_function(mut c, mut vm, pair.1, .Some(pair.0))?
+        if is_script_global {
+            let tmp = alloc_reg(mut c)?
+            let _ = emit(mut c, .NewClosure { dst: tmp, proto })
+            let _ = emit(mut c, .DefGlobal { atom: pair.0, val: tmp })
+            free_to(mut c, tmp)
+        } else {
+            if find_local_idx(c, fi, pair.0) is .Some(lidx) {
+                let reg = c.fns[fi].locals[lidx].reg
+                let _ = emit(mut c, .NewClosure { dst: reg, proto })
+                c.fns[fi].locals[lidx].is_initialized = true
+            }
+        }
+    }
+}
+
+/// Pre-declares direct `let`/`const`/`class`/`FnDecl` lexical bindings in a block scope with TDZ.
+/// Two-pass: pass 1 allocates ALL lexical TDZ slots + fn slots; pass 2 compiles block-scoped `FnDecl`s
+/// so closures inside the block properly capture sibling `let`/`const`/`class` bindings as upvalues!
+priv fn predeclare_block_lexicals(
+    mut c: Compiler,
+    mut vm: Vm,
+    stmts: Vec<vein_js_ast.StmtId>,
+    skip_fn_decls: bool,
+) fails { CompileError } {
+    let fi = c.fns.len() - 1
+    let cur_depth = c.fns[fi].scope_depth
+    let block_fns: Vec<(vein_core.AtomId, u16, vein_js_ast.FuncId)> = Vec.new()
+
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        let tag: u8 = match c.prog.stmt(sid).kind {
+            .VarDecl { kind, decls: _ } => if kind == .Let { 1 } else if kind == .Const { 2 } else { 0 }
+            .ClassDecl(_) => 3
+            .FnDecl(_) => if skip_fn_decls { 0 } else { 4 }
+            .ImportDecl { .. } => 5
+            .ExportNamed { decl, specifiers: _, source: _ } => {
+                if decl is .Some(dsid) {
+                    match c.prog.stmt(dsid).kind {
+                        .VarDecl { kind, decls: _ } => if kind == .Let { 11 } else if kind == .Const { 12 } else { 0 }
+                        .ClassDecl(_) => 13
+                        _ => 0
+                    }
+                } else { 0 }
+            }
+            _ => 0
+        }
+        if tag == 1 || tag == 2 {
+            let kind: BindingKind = if tag == 1 { .Let } else { .Const }
+            let decls = match c.prog.stmt(sid).kind {
+                .VarDecl { kind: _, decls } => decls.clone()
+                _ => Vec.new()
+            }
+            for d in 0..decls.len() {
+                predeclare_pat_locals(mut c, decls[d].pat, kind, false)?
+            }
+        } else if tag == 3 {
+            let cid = match c.prog.stmt(sid).kind { .ClassDecl(cl) => cl, _ => vein_js_ast.ClassId { raw: 0 } }
+            if c.prog.class(cid).name is .Some(atom) {
+                let reg = declare_local(mut c, atom, .Let, false)?
+                let eidx = add_const(mut c, JS_EMPTY)
+                let _ = emit(mut c, .LoadConst { dst: reg, idx: eidx })
+            }
+        } else if tag == 4 {
+            // Pass 1: allocate slot first; compile closure in Pass 2 after all sibling TDZ locals exist!
+            let fid = match c.prog.stmt(sid).kind { .FnDecl(f) => f, _ => vein_js_ast.FuncId { raw: 0 } }
+            if c.prog.func(fid).name is .Some(atom) {
+                let reg = declare_local(mut c, atom, .Function, true)?
+                let _ = emit(mut c, .LoadUndef { dst: reg })
+                block_fns.push((atom, reg, fid))
+            }
+        } else if tag == 5 {
+            let specs = match c.prog.stmt(sid).kind {
+                .ImportDecl { specifiers, source: _ } => specifiers.clone()
+                _ => Vec.new()
+            }
+            for k in 0..specs.len() {
+                let loc = match specs[k] {
+                    .Named { imported: _, local, span: _ } => local
+                    .Default { local, span: _ } => local
+                    .Namespace { local, span: _ } => local
+                }
+                let reg = declare_local(mut c, loc, .Const, true)?
+                let _ = emit(mut c, .LoadUndef { dst: reg })
+            }
+        } else if tag == 11 || tag == 12 {
+            let dsid = match c.prog.stmt(sid).kind {
+                .ExportNamed { decl, specifiers: _, source: _ } => match decl { .Some(d) => d, .None => sid }
+                _ => sid
+            }
+            let kind: BindingKind = if tag == 11 { .Let } else { .Const }
+            let decls = match c.prog.stmt(dsid).kind {
+                .VarDecl { kind: _, decls } => decls.clone()
+                _ => Vec.new()
+            }
+            for d in 0..decls.len() {
+                predeclare_pat_locals(mut c, decls[d].pat, kind, false)?
+            }
+        } else if tag == 13 {
+            let dsid = match c.prog.stmt(sid).kind {
+                .ExportNamed { decl, specifiers: _, source: _ } => match decl { .Some(d) => d, .None => sid }
+                _ => sid
+            }
+            let cid = match c.prog.stmt(dsid).kind { .ClassDecl(cl) => cl, _ => vein_js_ast.ClassId { raw: 0 } }
+            if c.prog.class(cid).name is .Some(atom) {
+                let reg = declare_local(mut c, atom, .Let, false)?
+                let eidx = add_const(mut c, JS_EMPTY)
+                let _ = emit(mut c, .LoadConst { dst: reg, idx: eidx })
+            }
+        }
+    }
+
+    // Pass 2: compile block-scoped FunctionDeclaration closures now that all sibling TDZ locals are visible!
+    for i in 0..block_fns.len() {
+        let entry = block_fns[i]
+        let proto = compile_function(mut c, mut vm, entry.2, .Some(entry.0))?
+        let _ = emit(mut c, .NewClosure { dst: entry.1, proto })
+    }
+    let _ = cur_depth
+}
+
+/// Fast conservative check: returns `true` if `stmt` contains any nested function/arrow/class literal
+/// that might capture per-iteration `for (let ...)` variables.
+priv fn stmt_may_capture(prog: vein_js_ast.Program, root_stmt: vein_js_ast.StmtId) -> bool {
+    let sstack: Vec<vein_js_ast.StmtId> = Vec.new()
+    let estack: Vec<vein_js_ast.ExprId> = Vec.new()
+    sstack.push(root_stmt)
+
+    while sstack.len() > 0 || estack.len() > 0 {
+        if sstack.len() > 0 {
+            let last = sstack.len() - 1
+            let sid = sstack[last]
+            sstack.truncate(last)
+            match prog.stmt(sid).kind {
+                .FnDecl(_) | .ClassDecl(_) => return true
+                .Block(bid) => {
+                    let bs = prog.block(bid).stmts
+                    for i in 0..bs.len() { sstack.push(bs[i]) }
+                }
+                .ExprStmt(e) => estack.push(e)
+                .VarDecl { kind: _, decls } => {
+                    for i in 0..decls.len() {
+                        if decls[i].init is .Some(e) { estack.push(e) }
+                    }
+                }
+                .If { cond, consequent, alternate } => {
+                    estack.push(cond)
+                    sstack.push(consequent)
+                    if alternate is .Some(a) { sstack.push(a) }
+                }
+                .Switch { discriminant, cases } => {
+                    estack.push(discriminant)
+                    for i in 0..cases.len() {
+                        if cases[i].cond is .Some(ce) { estack.push(ce) }
+                        let cs = cases[i].consequent
+                        for j in 0..cs.len() { sstack.push(cs[j]) }
+                    }
+                }
+                .For { init, cond, update, body } => {
+                    if init is .Some(fi) {
+                        match fi {
+                            .Expr(e) => estack.push(e)
+                            .VarDecl { kind: _, decls } => {
+                                for i in 0..decls.len() {
+                                    if decls[i].init is .Some(e) { estack.push(e) }
+                                }
+                            }
+                        }
+                    }
+                    if cond is .Some(e) { estack.push(e) }
+                    if update is .Some(e) { estack.push(e) }
+                    sstack.push(body)
+                }
+                .ForIn { left: _, right, body } => {
+                    estack.push(right)
+                    sstack.push(body)
+                }
+                .ForOf { is_await: _, left: _, right, body } => {
+                    estack.push(right)
+                    sstack.push(body)
+                }
+                .While { cond, body } => {
+                    estack.push(cond)
+                    sstack.push(body)
+                }
+                .DoWhile { body, cond } => {
+                    estack.push(cond)
+                    sstack.push(body)
+                }
+                .Return(arg) => if arg is .Some(e) { estack.push(e) }
+                .Throw(e) => estack.push(e)
+                .Try { block, handler, finalizer } => {
+                    let bs = prog.block(block).stmts
+                    for i in 0..bs.len() { sstack.push(bs[i]) }
+                    if handler is .Some(h) {
+                        let hs = prog.block(h.body).stmts
+                        for i in 0..hs.len() { sstack.push(hs[i]) }
+                    }
+                    if finalizer is .Some(fb) {
+                        let fs = prog.block(fb).stmts
+                        for i in 0..fs.len() { sstack.push(fs[i]) }
+                    }
+                }
+                .With { object, body } => {
+                    estack.push(object)
+                    sstack.push(body)
+                }
+                .Labeled { label: _, body } => sstack.push(body)
+                _ => ()
+            }
+        } else {
+            let last = estack.len() - 1
+            let eid = estack[last]
+            estack.truncate(last)
+            match prog.expr(eid).kind {
+                .ArrowFn(_) | .FnExpr(_) | .ClassExpr(_) => return true
+                .ArrayLit(elems) => {
+                    for i in 0..elems.len() {
+                        match elems[i] {
+                            .Expr(e) | .Spread(e) => estack.push(e)
+                            .Hole => ()
+                        }
+                    }
+                }
+                .ObjectLit(props) => {
+                    for i in 0..props.len() {
+                        match props[i] {
+                            .Method { .. } | .Getter { .. } | .Setter { .. } => return true
+                            .Prop { key: _, value, shorthand: _, span: _ } => estack.push(value)
+                            .Spread { arg, span: _ } => estack.push(arg)
+                        }
+                    }
+                }
+                .Unary { op: _, arg } => estack.push(arg)
+                .Update { op: _, arg, prefix: _ } => estack.push(arg)
+                .Binary { op: _, left, right } => { estack.push(left); estack.push(right) }
+                .Logical { op: _, left, right } => { estack.push(left); estack.push(right) }
+                .Assign { op: _, target: _, value } => estack.push(value)
+                .Conditional { cond, consequent, alternate } => {
+                    estack.push(cond); estack.push(consequent); estack.push(alternate)
+                }
+                .Sequence(xs) => for i in 0..xs.len() { estack.push(xs[i]) }
+                .Member { object, property, optional: _ } => {
+                    estack.push(object)
+                    if property is .Computed(ke) { estack.push(ke) }
+                }
+                .Call { callee, args, optional: _ } => {
+                    estack.push(callee)
+                    for i in 0..args.len() {
+                        match args[i] { .Expr(e) | .Spread(e) => estack.push(e) }
+                    }
+                }
+                .New { callee, args } => {
+                    estack.push(callee)
+                    for i in 0..args.len() {
+                        match args[i] { .Expr(e) | .Spread(e) => estack.push(e) }
+                    }
+                }
+                .OptionalChain(e) => estack.push(e)
+                .TemplateLit { quasis: _, exprs } => for i in 0..exprs.len() { estack.push(exprs[i]) }
+                .TaggedTemplate { tag, quasis: _, exprs } => {
+                    estack.push(tag)
+                    for i in 0..exprs.len() { estack.push(exprs[i]) }
+                }
+                .Yield { arg, delegate: _ } => if arg is .Some(e) { estack.push(e) }
+                .Await(e) => estack.push(e)
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Finally Unwind Helper (for Abrupt `return` / `break` / `continue`)
+// ============================================================================
+
+/// Emits `LeaveTry` and inline `finally` blocks for all active `try_ctxs` from top down to `target_try_depth`.
+priv fn emit_unwind_try_ctxs(mut c: Compiler, mut vm: Vm, target_try_depth: u32) fails { CompileError } {
+    let fi = c.fns.len() - 1
+    let cur_len = c.fns[fi].try_ctxs.len().to_u32()
+    if cur_len <= target_try_depth {
+        return
+    }
+    // Snapshot contexts to unwind in reverse (innermost first), temporarily truncating `try_ctxs`
+    // while compiling each `finally` block so a `return`/`break` inside `finally` doesn't re-enter itself!
+    let saved: Vec<TryCtx> = Vec.new()
+    let i = cur_len
+    while i > target_try_depth {
+        i -= 1
+        saved.push(c.fns[fi].try_ctxs[i.to_u64()])
+    }
+    for k in 0..saved.len() {
+        let ctx = saved[k]
+        let new_depth = cur_len - 1 - k.to_u32()
+        c.fns[fi].try_ctxs.truncate(new_depth.to_u64())
+        if ctx.has_handler {
+            let _ = emit(mut c, .LeaveTry)
+        }
+        if ctx.finally_block is .Some(fbid) {
+            compile_block_inline(mut c, mut vm, fbid, false)?
+        }
+    }
+    // Restore `try_ctxs` for the remaining code after this jump/return!
+    let r = saved.len()
+    while r > 0 {
+        r -= 1
+        c.fns[fi].try_ctxs.push(saved[r])
+    }
+}
+
+// ============================================================================
+// Statement Compiler
+// ============================================================================
+
+priv fn compile_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    track_completion: bool,
+) fails { CompileError } {
+    compile_stmt_labeled(mut c, mut vm, sid, track_completion, .None)?
+}
+
+priv fn compile_stmt_labeled(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    track_completion: bool,
+    pending_label: Option<vein_core.AtomId>,
+) fails { CompileError } {
+    let tag: u8 = match c.prog.stmt(sid).kind {
+        .Block(_) => 1
+        .Empty => 2
+        .ExprStmt(_) => 3
+        .VarDecl { .. } => 4
+        .FnDecl(_) => 5
+        .ClassDecl(_) => 6
+        .If { .. } => 7
+        .Switch { .. } => 8
+        .For { .. } => 9
+        .ForIn { .. } => 10
+        .ForOf { .. } => 11
+        .While { .. } => 12
+        .DoWhile { .. } => 13
+        .Return(_) => 14
+        .Break(_) => 15
+        .Continue(_) => 16
+        .Throw(_) => 17
+        .Try { .. } => 18
+        .With { .. } => 19
+        .Labeled { .. } => 20
+        .Debugger => 21
+        .ImportDecl { .. } => 22
+        .ExportNamed { .. } => 23
+        .ExportDefault(_) => 24
+        .ExportAll { .. } => 25
+    }
+
+    match tag {
+        1 => {
+            let bid = match c.prog.stmt(sid).kind { .Block(b) => b, _ => vein_js_ast.BlockId { raw: 0 } }
+            compile_block_inline(mut c, mut vm, bid, track_completion)?
+        }
+        2 => () // Empty statement
+        3 => {
+            let eid = match c.prog.stmt(sid).kind { .ExprStmt(e) => e, _ => vein_js_ast.ExprId { raw: 0 } }
+            let fi = c.fns.len() - 1
+            if track_completion && c.fns[fi].completion_reg is .Some(comp_r) {
+                compile_expr(mut c, mut vm, eid, comp_r)?
+            } else {
+                let mark = reg_mark(c)
+                let tmp = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, eid, tmp)?
+                free_to(mut c, mark)
+            }
+        }
+        4 => compile_var_decl_stmt(mut c, mut vm, sid)?
+        5 => () // Already hoisted at top of function/script/block!
+        6 => compile_class_decl_stmt(mut c, mut vm, sid)?
+        7 => compile_if_stmt(mut c, mut vm, sid, track_completion)?
+        8 => compile_switch_stmt(mut c, mut vm, sid, pending_label)?
+        9 => compile_for_stmt(mut c, mut vm, sid, pending_label)?
+        10 => compile_for_in_stmt(mut c, mut vm, sid, pending_label)?
+        11 => compile_for_of_stmt(mut c, mut vm, sid, pending_label)?
+        12 => compile_while_stmt(mut c, mut vm, sid, pending_label)?
+        13 => compile_do_while_stmt(mut c, mut vm, sid, pending_label)?
+        14 => compile_return_stmt(mut c, mut vm, sid)?
+        15 => compile_break_stmt(mut c, mut vm, sid)?
+        16 => compile_continue_stmt(mut c, mut vm, sid)?
+        17 => {
+            let arg = match c.prog.stmt(sid).kind { .Throw(e) => e, _ => vein_js_ast.ExprId { raw: 0 } }
+            let mark = reg_mark(c)
+            let tmp = alloc_reg(mut c)?
+            compile_expr(mut c, mut vm, arg, tmp)?
+            let _ = emit(mut c, .Throw { src: tmp })
+            free_to(mut c, mark)
+        }
+        18 => compile_try_stmt(mut c, mut vm, sid, track_completion)?
+        19 => {
+            let (obj_e, body) = match c.prog.stmt(sid).kind {
+                .With { object, body } => (object, body)
+                _ => (vein_js_ast.ExprId { raw: 0 }, sid)
+            }
+            let mark = reg_mark(c)
+            let tmp = alloc_reg(mut c)?
+            compile_expr(mut c, mut vm, obj_e, tmp)?
+            free_to(mut c, mark)
+            compile_stmt(mut c, mut vm, body, track_completion)?
+        }
+        20 => compile_labeled_stmt(mut c, mut vm, sid, track_completion)?
+        21 => {
+            let _ = emit(mut c, .Nop)
+        }
+        22 => compile_import_stmt(mut c, mut vm, sid)?
+        23 => compile_export_named_stmt(mut c, mut vm, sid)?
+        24 => compile_export_default_stmt(mut c, mut vm, sid)?
+        25 => () // ExportAll handled by module linker
+        _ => ()
+    }
+}
+
+priv fn compile_block_inline(
+    mut c: Compiler,
+    mut vm: Vm,
+    bid: vein_js_ast.BlockId,
+    track_completion: bool,
+) fails { CompileError } {
+    enter_scope(mut c)
+    let stmts = c.prog.block(bid).stmts.clone()
+    predeclare_block_lexicals(mut c, mut vm, stmts, false)?
+    for i in 0..stmts.len() {
+        compile_stmt(mut c, mut vm, stmts[i], track_completion)?
+    }
+    exit_scope(mut c)
+}
+
+priv fn compile_var_decl_stmt(mut c: Compiler, mut vm: Vm, sid: vein_js_ast.StmtId) fails { CompileError } {
+    let (vkind, decls): (vein_js_ast.VarKind, Vec<vein_js_ast.VarDeclarator>) = match c.prog.stmt(sid).kind {
+        .VarDecl { kind, decls } => (kind, decls.clone())
+        _ => (vein_js_ast.VarKind.Var, Vec.new())
+    }
+    let bkind: BindingKind = match vkind {
+        .Var => .Var
+        .Let => .Let
+        .Const => .Const
+    }
+    let mark = reg_mark(c)
+    let val_r = alloc_reg(mut c)?
+
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if d.init is .Some(init_e) {
+            let inferred: Option<vein_core.AtomId> = match c.prog.pat(d.pat).kind {
+                .Ident(a) => .Some(a)
+                _ => .None
+            }
+            compile_expr_named(mut c, mut vm, init_e, val_r, inferred)?
+            compile_pat_assign(mut c, mut vm, d.pat, val_r, true, bkind)?
+        } else if bkind == .Let {
+            // `let x;` initializes `x` to `undefined` and ends TDZ!
+            let _ = emit(mut c, .LoadUndef { dst: val_r })
+            compile_pat_assign(mut c, mut vm, d.pat, val_r, true, bkind)?
+        }
+    }
+    free_to(mut c, mark)
+}
+
+priv fn compile_class_decl_stmt(mut c: Compiler, mut vm: Vm, sid: vein_js_ast.StmtId) fails { CompileError } {
+    let cid = match c.prog.stmt(sid).kind { .ClassDecl(cl) => cl, _ => vein_js_ast.ClassId { raw: 0 } }
+    let name_opt = c.prog.class(cid).name
+    let mark = reg_mark(c)
+    let cls_r = alloc_reg(mut c)?
+    compile_class(mut c, mut vm, cid, cls_r)?
+    if name_opt is .Some(atom) {
+        let fi = c.fns.len() - 1
+        if find_local_idx(c, fi, atom) is .Some(lidx) {
+            let lreg = c.fns[fi].locals[lidx].reg
+            let _ = emit(mut c, .Move { dst: lreg, src: cls_r })
+            c.fns[fi].locals[lidx].is_initialized = true
+        } else {
+            let _ = emit(mut c, .DefGlobal { atom, val: cls_r })
+        }
+    }
+    free_to(mut c, mark)
+}
+
+priv fn compile_if_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    track_completion: bool,
+) fails { CompileError } {
+    let (cond, cons, alt): (vein_js_ast.ExprId, vein_js_ast.StmtId, Option<vein_js_ast.StmtId>) = match c.prog.stmt(sid).kind {
+        .If { cond, consequent, alternate } => (cond, consequent, alternate)
+        _ => (vein_js_ast.ExprId { raw: 0 }, sid, .None)
+    }
+    let else_j = compile_cond_jump(mut c, mut vm, cond, false, 0)?
+    compile_stmt(mut c, mut vm, cons, track_completion)?
+    if alt is .Some(alt_stmt) {
+        let end_j = emit_jump(mut c, .Jump { target: 0 })
+        patch_jump_here(mut c, else_j)
+        compile_stmt(mut c, mut vm, alt_stmt, track_completion)?
+        patch_jump_here(mut c, end_j)
+    } else {
+        patch_jump_here(mut c, else_j)
+    }
+}
+
+priv fn compile_switch_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    pending_label: Option<vein_core.AtomId>,
+) fails { CompileError } {
+    let (disc, cases): (vein_js_ast.ExprId, Vec<vein_js_ast.SwitchCase>) = match c.prog.stmt(sid).kind {
+        .Switch { discriminant, cases } => (discriminant, cases.clone())
+        _ => (vein_js_ast.ExprId { raw: 0 }, Vec.new())
+    }
+    enter_scope(mut c)
+    let fi = c.fns.len() - 1
+    let disc_r = alloc_reg(mut c)?
+    compile_expr(mut c, mut vm, disc, disc_r)?
+
+    // Pre-declare switch-block lexical declarations across all case clauses
+    let all_stmts: Vec<vein_js_ast.StmtId> = Vec.new()
+    for i in 0..cases.len() {
+        for j in 0..cases[i].consequent.len() {
+            all_stmts.push(cases[i].consequent[j])
+        }
+    }
+    predeclare_block_lexicals(mut c, mut vm, all_stmts, false)?
+
+    c.fns[fi].loops.push(LoopTarget {
+        label: pending_label
+        is_switch: true
+        is_label_only: false
+        scope_depth: c.fns[fi].scope_depth
+        try_depth: c.fns[fi].try_ctxs.len().to_u32()
+        iter_reg: .None
+        break_jumps: Vec.new()
+        continue_jumps: Vec.new()
+        continue_target: .None
+    })
+
+    // Phase 1: Dispatch table (`case e:` strict-equality tests, then jump to `default:` or end)
+    let case_jumps: Vec<u32> = Vec.new()
+    let default_idx: Option<u64> = .None
+    let mark = reg_mark(c)
+    let test_r = alloc_reg(mut c)?
+    let cmp_r = alloc_reg(mut c)?
+
+    for i in 0..cases.len() {
+        if cases[i].cond is .Some(ce) {
+            compile_expr(mut c, mut vm, ce, test_r)?
+            let _ = emit(mut c, .StrictEq { dst: cmp_r, lhs: disc_r, rhs: test_r })
+            let j = emit_jump(mut c, .JumpIfTrue { cond: cmp_r, target: 0 })
+            case_jumps.push(j)
+        } else {
+            default_idx = .Some(i)
+            case_jumps.push(0)
+        }
+    }
+    free_to(mut c, mark)
+
+    let default_j = emit_jump(mut c, .Jump { target: 0 })
+
+    // Phase 2: Emit case bodies sequentially (naturally supporting fallthrough!)
+    let default_pc: Option<u32> = .None
+    for i in 0..cases.len() {
+        let body_pc = cur_pc(c)
+        if default_idx is .Some(di) {
+            if i == di {
+                default_pc = .Some(body_pc)
+            } else {
+                patch_jump(mut c, case_jumps[i], body_pc)
+            }
+        } else {
+            patch_jump(mut c, case_jumps[i], body_pc)
+        }
+        let cons = cases[i].consequent
+        for j in 0..cons.len() {
+            compile_stmt(mut c, mut vm, cons[j], false)?
+        }
+    }
+
+    let end_pc = cur_pc(c)
+    match default_pc {
+        .Some(dpc) => patch_jump(mut c, default_j, dpc)
+        .None => patch_jump(mut c, default_j, end_pc)
+    }
+
+    let lidx = c.fns[fi].loops.len() - 1
+    let breaks = c.fns[fi].loops[lidx].break_jumps.clone()
+    c.fns[fi].loops.truncate(lidx)
+    for i in 0..breaks.len() {
+        patch_jump(mut c, breaks[i], end_pc)
+    }
+    exit_scope(mut c)
+}
+
+priv fn compile_for_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    pending_label: Option<vein_core.AtomId>,
+) fails { CompileError } {
+    let (init_opt, cond_opt, update_opt, body): (Option<vein_js_ast.ForInit>, Option<vein_js_ast.ExprId>, Option<vein_js_ast.ExprId>, vein_js_ast.StmtId) = match c.prog.stmt(sid).kind {
+        .For { init, cond, update, body } => {
+            let init_clone: Option<vein_js_ast.ForInit> = match init {
+                .Some(fi) => match fi {
+                    .Expr(e) => .Some(.Expr(e))
+                    .VarDecl { kind, decls } => .Some(.VarDecl { kind, decls: decls.clone() })
+                }
+                .None => .None
+            }
+            (move init_clone, cond, update, body)
+        }
+        _ => (.None, .None, .None, sid)
+    }
+
+    enter_scope(mut c)
+    let fi = c.fns.len() - 1
+
+    // Track lexical `for (let ...)` bindings for per-iteration closure capture!
+    let lex_loop_vars: Vec<(vein_core.AtomId, u16, BindingKind)> = Vec.new()
+
+    if init_opt is .Some(for_init) {
+        match for_init {
+            .Expr(e) => {
+                let mark = reg_mark(c)
+                let tmp = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, e, tmp)?
+                free_to(mut c, mark)
+            }
+            .VarDecl { kind, decls } => {
+                let bkind: BindingKind = match kind { .Var => .Var, .Let => .Let, .Const => .Const }
+                if bkind == .Let || bkind == .Const {
+                    for d in 0..decls.len() {
+                        predeclare_pat_locals(mut c, decls[d].pat, bkind, false)?
+                    }
+                }
+                let mark = reg_mark(c)
+                let val_r = alloc_reg(mut c)?
+                for d in 0..decls.len() {
+                    if decls[d].init is .Some(ie) {
+                        compile_expr(mut c, mut vm, ie, val_r)?
+                        compile_pat_assign(mut c, mut vm, decls[d].pat, val_r, true, bkind)?
+                    } else if bkind == .Let {
+                        let _ = emit(mut c, .LoadUndef { dst: val_r })
+                        compile_pat_assign(mut c, mut vm, decls[d].pat, val_r, true, bkind)?
+                    }
+                    if bkind == .Let || bkind == .Const {
+                        let names: Vec<vein_core.AtomId> = Vec.new()
+                        collect_pat_atoms(c.prog, decls[d].pat, mut names)
+                        for k in 0..names.len() {
+                            if find_local_idx(c, fi, names[k]) is .Some(lidx) {
+                                lex_loop_vars.push((names[k], c.fns[fi].locals[lidx].reg, bkind))
+                            }
+                        }
+                    }
+                }
+                free_to(mut c, mark)
+            }
+        }
+    }
+
+    let need_per_iter = lex_loop_vars.len() > 0 && stmt_may_capture(c.prog, body)
+
+    // Inverted loop layout: `Jump -> test_pc; body_pc: ...; continue_pc: update; test_pc: LtJump -> body_pc`!
+    let init_jump: Option<u32> = if cond_opt is .Some(_) {
+        .Some(emit_jump(mut c, .Jump { target: 0 }))
+    } else {
+        .None
+    }
+
+    let body_pc = cur_pc(c)
+
+    if need_per_iter {
+        enter_scope(mut c)
+        let iter_regs: Vec<u16> = Vec.with_capacity(lex_loop_vars.len())
+        for k in 0..lex_loop_vars.len() {
+            let lv = lex_loop_vars[k]
+            let ir = declare_local(mut c, lv.0, lv.2, true)?
+            let _ = emit(mut c, .Move { dst: ir, src: lv.1 })
+            iter_regs.push(ir)
+        }
+
+        c.fns[fi].loops.push(LoopTarget {
+            label: pending_label
+            is_switch: false
+            is_label_only: false
+            scope_depth: c.fns[fi].scope_depth
+            try_depth: c.fns[fi].try_ctxs.len().to_u32()
+        iter_reg: .None
+            break_jumps: Vec.new()
+            continue_jumps: Vec.new()
+            continue_target: .None
+        })
+
+        compile_stmt(mut c, mut vm, body, false)?
+
+        // `continue` lands here: copy mutated iteration vars back to outer vars, then close upvalues!
+        let cont_pc = cur_pc(c)
+        let lidx = c.fns[fi].loops.len() - 1
+        let conts = c.fns[fi].loops[lidx].continue_jumps.clone()
+        for k in 0..conts.len() {
+            patch_jump(mut c, conts[k], cont_pc)
+        }
+        for k in 0..lex_loop_vars.len() {
+            let lv = lex_loop_vars[k]
+            if lv.2 != .Const {
+                let _ = emit(mut c, .Move { dst: lv.1, src: iter_regs[k] })
+            }
+        }
+        exit_scope(mut c)
+
+        if update_opt is .Some(ue) {
+            let mark = reg_mark(c)
+            let tmp = alloc_reg(mut c)?
+            compile_expr(mut c, mut vm, ue, tmp)?
+            free_to(mut c, mark)
+        }
+
+        if init_jump is .Some(ij) {
+            patch_jump_here(mut c, ij)
+        }
+        if cond_opt is .Some(ce) {
+            let _ = compile_cond_jump(mut c, mut vm, ce, true, body_pc)?
+        } else {
+            let _ = emit(mut c, .Jump { target: body_pc })
+        }
+
+        let end_pc = cur_pc(c)
+        let breaks = c.fns[fi].loops[lidx].break_jumps.clone()
+        c.fns[fi].loops.truncate(lidx)
+        for k in 0..breaks.len() {
+            patch_jump(mut c, breaks[k], end_pc)
+        }
+    } else {
+        // Hot numeric loop fast path (zero per-iter moves, single fused `LtJump`!)
+        c.fns[fi].loops.push(LoopTarget {
+            label: pending_label
+            is_switch: false
+            is_label_only: false
+            scope_depth: c.fns[fi].scope_depth
+            try_depth: c.fns[fi].try_ctxs.len().to_u32()
+        iter_reg: .None
+            break_jumps: Vec.new()
+            continue_jumps: Vec.new()
+            continue_target: .None
+        })
+
+        compile_stmt(mut c, mut vm, body, false)?
+
+        let cont_pc = cur_pc(c)
+        let lidx = c.fns[fi].loops.len() - 1
+        let conts = c.fns[fi].loops[lidx].continue_jumps.clone()
+        for k in 0..conts.len() {
+            patch_jump(mut c, conts[k], cont_pc)
+        }
+
+        if update_opt is .Some(ue) {
+            let mark = reg_mark(c)
+            let tmp = alloc_reg(mut c)?
+            compile_expr(mut c, mut vm, ue, tmp)?
+            free_to(mut c, mark)
+        }
+
+        if init_jump is .Some(ij) {
+            patch_jump_here(mut c, ij)
+        }
+        if cond_opt is .Some(ce) {
+            let _ = compile_cond_jump(mut c, mut vm, ce, true, body_pc)?
+        } else {
+            let _ = emit(mut c, .Jump { target: body_pc })
+        }
+
+        let end_pc = cur_pc(c)
+        let breaks = c.fns[fi].loops[lidx].break_jumps.clone()
+        c.fns[fi].loops.truncate(lidx)
+        for k in 0..breaks.len() {
+            patch_jump(mut c, breaks[k], end_pc)
+        }
+    }
+
+    exit_scope(mut c)
+}
+
+priv fn compile_for_in_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    pending_label: Option<vein_core.AtomId>,
+) fails { CompileError } {
+    let (left, right, body) = match c.prog.stmt(sid).kind {
+        .ForIn { left, right, body } => (left, right, body)
+        _ => (vein_js_ast.ForHead.Target(.Expr(vein_js_ast.ExprId { raw: 0 })), vein_js_ast.ExprId { raw: 0 }, sid)
+    }
+    enter_scope(mut c)
+    let fi = c.fns.len() - 1
+
+    // Annex B §B.3.6: sloppy `for (var a = init in right)` evaluates `init` and assigns to `a` BEFORE evaluating `right`!
+    if left is .VarDecl { kind, pat, init } {
+        if init is .Some(init_e) {
+            let mark = reg_mark(c)
+            let init_r = alloc_reg(mut c)?
+            compile_expr(mut c, mut vm, init_e, init_r)?
+            let bkind: BindingKind = match kind { .Var => .Var, .Let => .Let, .Const => .Const }
+            compile_pat_assign(mut c, mut vm, pat, init_r, true, bkind)?
+            free_to(mut c, mark)
+        }
+    }
+
+    let obj_r = alloc_reg(mut c)?
+    let iter_r = alloc_reg(mut c)?
+    let key_r = alloc_reg(mut c)?
+    compile_expr(mut c, mut vm, right, obj_r)?
+    let _ = emit(mut c, .ForInInit { dst: iter_r, obj: obj_r })
+
+    let loop_pc = cur_pc(c)
+    let done_j = emit_jump(mut c, .ForInNext { dst: key_r, iter: iter_r, done_target: 0 })
+
+    enter_scope(mut c)
+    compile_for_head_assign(mut c, mut vm, left, key_r)?
+
+    c.fns[fi].loops.push(LoopTarget {
+        label: pending_label
+        is_switch: false
+        is_label_only: false
+        scope_depth: c.fns[fi].scope_depth
+        try_depth: c.fns[fi].try_ctxs.len().to_u32()
+        iter_reg: .None
+        break_jumps: Vec.new()
+        continue_jumps: Vec.new()
+        continue_target: .Some(loop_pc)
+    })
+
+    compile_stmt(mut c, mut vm, body, false)?
+    exit_scope(mut c)
+    let _ = emit(mut c, .Jump { target: loop_pc })
+
+    let end_pc = cur_pc(c)
+    patch_jump(mut c, done_j, end_pc)
+    let lidx = c.fns[fi].loops.len() - 1
+    let breaks = c.fns[fi].loops[lidx].break_jumps.clone()
+    let conts = c.fns[fi].loops[lidx].continue_jumps.clone()
+    c.fns[fi].loops.truncate(lidx)
+    for k in 0..breaks.len() { patch_jump(mut c, breaks[k], end_pc) }
+    for k in 0..conts.len() { patch_jump(mut c, conts[k], loop_pc) }
+    exit_scope(mut c)
+}
+
+priv fn compile_for_of_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    pending_label: Option<vein_core.AtomId>,
+) fails { CompileError } {
+    let (is_await, left, right, body) = match c.prog.stmt(sid).kind {
+        .ForOf { is_await, left, right, body } => (is_await, left, right, body)
+        _ => (false, vein_js_ast.ForHead.Target(.Expr(vein_js_ast.ExprId { raw: 0 })), vein_js_ast.ExprId { raw: 0 }, sid)
+    }
+    enter_scope(mut c)
+    let fi = c.fns.len() - 1
+    let obj_r = alloc_reg(mut c)?
+    let iter_r = alloc_reg(mut c)?
+    let val_r = alloc_reg(mut c)?
+    compile_expr(mut c, mut vm, right, obj_r)?
+    if is_await {
+        // ECMA-262 GetIterator(obj, async): check `obj[Symbol.asyncIterator]()` first, then fall back to `IterInit`!
+        let mark = reg_mark(c)
+        let sym_ctor_r = alloc_reg(mut c)?
+        let async_sym_r = alloc_reg(mut c)?
+        let async_fn_r = alloc_reg(mut c)?
+        let sym_atom = vm.atoms.intern("Symbol")
+        let aiter_atom = vm.atoms.intern("asyncIterator")
+        let _ = emit(mut c, .GetGlobal { dst: sym_ctor_r, atom: sym_atom })
+        let sic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst: async_sym_r, obj: sym_ctor_r, atom: aiter_atom, ic: sic })
+        let _ = emit(mut c, .GetElem { dst: async_fn_r, obj: obj_r, key: async_sym_r })
+        let no_async_iter_j = emit_jump(mut c, .JumpIfNullish { cond: async_fn_r, target: 0 })
+        let empty_args = alloc_reg(mut c)?
+        let _ = emit(mut c, .NewArr { dst: empty_args, start: empty_args, count: 0 })
+        let _ = emit(mut c, .CallSpread { dst: iter_r, callee: async_fn_r, this_reg: obj_r, args_arr: empty_args })
+        let got_iter_j = emit_jump(mut c, .Jump { target: 0 })
+        patch_jump_here(mut c, no_async_iter_j)
+        let _ = emit(mut c, .IterInit { dst: iter_r, obj: obj_r })
+        patch_jump_here(mut c, got_iter_j)
+        free_to(mut c, mark)
+    } else {
+        let _ = emit(mut c, .IterInit { dst: iter_r, obj: obj_r })
+    }
+
+    let loop_pc = cur_pc(c)
+    let done_jumps: Vec<u32> = Vec.new()
+
+    if is_await {
+        // Async iterable protocol (`for await`): if `iter_r` has `.next`, call `step = await iter_r.next()`!
+        let mark = reg_mark(c)
+        let next_fn_r = alloc_reg(mut c)?
+        let step_r = alloc_reg(mut c)?
+        let done_r = alloc_reg(mut c)?
+        let gic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst: next_fn_r, obj: iter_r, atom: vein_core.ATOM_NEXT, ic: gic })
+        let sync_fb_j = emit_jump(mut c, .JumpIfNullish { cond: next_fn_r, target: 0 })
+
+        let cic = alloc_ic(mut c)
+        let _ = emit(mut c, .CallMethod { dst: step_r, obj: iter_r, atom: vein_core.ATOM_NEXT, arg_base: step_r, argc: 0, ic: cic })
+        let _ = emit(mut c, .Await { dst: step_r, val: step_r })
+        let dic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst: done_r, obj: step_r, atom: vein_core.ATOM_DONE, ic: dic })
+        let async_done_j = emit_jump(mut c, .JumpIfTrue { cond: done_r, target: 0 })
+        done_jumps.push(async_done_j)
+        let vic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst: val_r, obj: step_r, atom: vein_core.ATOM_VALUE, ic: vic })
+        let got_val_j = emit_jump(mut c, .Jump { target: 0 })
+
+        patch_jump_here(mut c, sync_fb_j)
+        let sync_done_j = emit_jump(mut c, .IterNext { dst: val_r, iter: iter_r, done_target: 0 })
+        done_jumps.push(sync_done_j)
+        let _ = emit(mut c, .Await { dst: val_r, val: val_r })
+        patch_jump_here(mut c, got_val_j)
+        free_to(mut c, mark)
+    } else {
+        let done_j = emit_jump(mut c, .IterNext { dst: val_r, iter: iter_r, done_target: 0 })
+        done_jumps.push(done_j)
+    }
+
+    enter_scope(mut c)
+    compile_for_head_assign(mut c, mut vm, left, val_r)?
+
+    c.fns[fi].loops.push(LoopTarget {
+        label: pending_label
+        is_switch: false
+        is_label_only: false
+        scope_depth: c.fns[fi].scope_depth
+        try_depth: c.fns[fi].try_ctxs.len().to_u32()
+        iter_reg: .Some(iter_r)
+        break_jumps: Vec.new()
+        continue_jumps: Vec.new()
+        continue_target: .Some(loop_pc)
+    })
+
+    compile_stmt(mut c, mut vm, body, false)?
+    exit_scope(mut c)
+    let _ = emit(mut c, .Jump { target: loop_pc })
+
+    let end_pc = cur_pc(c)
+    for k in 0..done_jumps.len() { patch_jump(mut c, done_jumps[k], end_pc) }
+    let lidx = c.fns[fi].loops.len() - 1
+    let breaks = c.fns[fi].loops[lidx].break_jumps.clone()
+    let conts = c.fns[fi].loops[lidx].continue_jumps.clone()
+    c.fns[fi].loops.truncate(lidx)
+    for k in 0..breaks.len() { patch_jump(mut c, breaks[k], end_pc) }
+    for k in 0..conts.len() { patch_jump(mut c, conts[k], loop_pc) }
+    exit_scope(mut c)
+}
+
+priv fn compile_for_head_assign(
+    mut c: Compiler,
+    mut vm: Vm,
+    head: vein_js_ast.ForHead,
+    val_r: u16,
+) fails { CompileError } {
+    match head {
+        .VarDecl { kind, pat, init: _ } => {
+            let bkind: BindingKind = match kind { .Var => .Var, .Let => .Let, .Const => .Const }
+            if bkind == .Let || bkind == .Const {
+                predeclare_pat_locals(mut c, pat, bkind, true)?
+            }
+            compile_pat_assign(mut c, mut vm, pat, val_r, true, bkind)?
+        }
+        .Target(target) => {
+            match target {
+                .Pat(pid) => compile_pat_assign(mut c, mut vm, pid, val_r, false, .Var)?
+                .Expr(eid) => {
+                    let ident_opt: Option<vein_core.AtomId> = match c.prog.expr(eid).kind {
+                        .Ident(a) => .Some(a)
+                        _ => .None
+                    }
+                    if ident_opt is .Some(atom) {
+                        emit_set_var(mut c, mut vm, atom, val_r)?
+                    } else {
+                        let mem_opt: Option<(vein_js_ast.ExprId, vein_js_ast.MemberProp)> = match c.prog.expr(eid).kind {
+                            .Member { object, property, optional: _ } => .Some((object, property))
+                            _ => .None
+                        }
+                        if mem_opt is .Some(pair) {
+                            let mark = reg_mark(c)
+                            let obj_r = alloc_reg(mut c)?
+                            compile_expr(mut c, mut vm, pair.0, obj_r)?
+                            match pair.1 {
+                                .Ident(atom) => {
+                                    let ic = alloc_ic(mut c)
+                                    let _ = emit(mut c, .SetPropIC { obj: obj_r, atom, val: val_r, ic })
+                                }
+                                .Private(atom) => {
+                                    let patom = private_prop_atom(mut vm, atom)
+                                    let ic = alloc_ic(mut c)
+                                    let _ = emit(mut c, .SetPropIC { obj: obj_r, atom: patom, val: val_r, ic })
+                                }
+                                .Computed(ke) => {
+                                    let kr = alloc_reg(mut c)?
+                                    compile_expr(mut c, mut vm, ke, kr)?
+                                    let _ = emit(mut c, .SetElem { obj: obj_r, key: kr, val: val_r })
+                                }
+                            }
+                            free_to(mut c, mark)
+                        } else {
+                            // Annex B web-compat: `for (f() in obj)` / `for (f() of arr)` evaluates `f()` then throws ReferenceError!
+                            let mark = reg_mark(c)
+                            let tmp = alloc_reg(mut c)?
+                            compile_expr(mut c, mut vm, eid, tmp)?
+                            emit_throw_invalid_lhs(mut c, mut vm)?
+                            free_to(mut c, mark)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn compile_while_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    pending_label: Option<vein_core.AtomId>,
+) fails { CompileError } {
+    let (cond, body) = match c.prog.stmt(sid).kind {
+        .While { cond, body } => (cond, body)
+        _ => (vein_js_ast.ExprId { raw: 0 }, sid)
+    }
+    let fi = c.fns.len() - 1
+    let init_j = emit_jump(mut c, .Jump { target: 0 })
+    let body_pc = cur_pc(c)
+
+    c.fns[fi].loops.push(LoopTarget {
+        label: pending_label
+        is_switch: false
+        is_label_only: false
+        scope_depth: c.fns[fi].scope_depth
+        try_depth: c.fns[fi].try_ctxs.len().to_u32()
+        iter_reg: .None
+        break_jumps: Vec.new()
+        continue_jumps: Vec.new()
+        continue_target: .None
+    })
+
+    compile_stmt(mut c, mut vm, body, false)?
+
+    let test_pc = cur_pc(c)
+    patch_jump(mut c, init_j, test_pc)
+    let _ = compile_cond_jump(mut c, mut vm, cond, true, body_pc)?
+
+    let end_pc = cur_pc(c)
+    let lidx = c.fns[fi].loops.len() - 1
+    let breaks = c.fns[fi].loops[lidx].break_jumps.clone()
+    let conts = c.fns[fi].loops[lidx].continue_jumps.clone()
+    c.fns[fi].loops.truncate(lidx)
+    for k in 0..breaks.len() { patch_jump(mut c, breaks[k], end_pc) }
+    for k in 0..conts.len() { patch_jump(mut c, conts[k], test_pc) }
+}
+
+priv fn compile_do_while_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    pending_label: Option<vein_core.AtomId>,
+) fails { CompileError } {
+    let (body, cond) = match c.prog.stmt(sid).kind {
+        .DoWhile { body, cond } => (body, cond)
+        _ => (sid, vein_js_ast.ExprId { raw: 0 })
+    }
+    let fi = c.fns.len() - 1
+    let body_pc = cur_pc(c)
+
+    c.fns[fi].loops.push(LoopTarget {
+        label: pending_label
+        is_switch: false
+        is_label_only: false
+        scope_depth: c.fns[fi].scope_depth
+        try_depth: c.fns[fi].try_ctxs.len().to_u32()
+        iter_reg: .None
+        break_jumps: Vec.new()
+        continue_jumps: Vec.new()
+        continue_target: .None
+    })
+
+    compile_stmt(mut c, mut vm, body, false)?
+
+    let test_pc = cur_pc(c)
+    let _ = compile_cond_jump(mut c, mut vm, cond, true, body_pc)?
+
+    let end_pc = cur_pc(c)
+    let lidx = c.fns[fi].loops.len() - 1
+    let breaks = c.fns[fi].loops[lidx].break_jumps.clone()
+    let conts = c.fns[fi].loops[lidx].continue_jumps.clone()
+    c.fns[fi].loops.truncate(lidx)
+    for k in 0..breaks.len() { patch_jump(mut c, breaks[k], end_pc) }
+    for k in 0..conts.len() { patch_jump(mut c, conts[k], test_pc) }
+}
+
+priv fn compile_return_stmt(mut c: Compiler, mut vm: Vm, sid: vein_js_ast.StmtId) fails { CompileError } {
+    let arg: Option<vein_js_ast.ExprId> = match c.prog.stmt(sid).kind { .Return(a) => a, _ => .None }
+    let fi = c.fns.len() - 1
+    let mark = reg_mark(c)
+    let ret_r = alloc_reg(mut c)?
+    if arg is .Some(ae) {
+        compile_expr(mut c, mut vm, ae, ret_r)?
+    } else if c.fns[fi].is_derived_ctor {
+        compile_this_expr(mut c, mut vm, ret_r)?
+    } else {
+        let _ = emit(mut c, .LoadUndef { dst: ret_r })
+    }
+    // Close any enclosing `for..of` iterators before returning!
+    let lcnt = c.fns[fi].loops.len()
+    let li = lcnt
+    while li > 0 {
+        li -= 1
+        if c.fns[fi].loops[li].iter_reg is .Some(ir) {
+            emit_iterator_close(mut c, mut vm, ir)?
+        }
+    }
+    // Run any enclosing `finally` blocks before returning!
+    emit_unwind_try_ctxs(mut c, mut vm, 0)?
+    let _ = emit(mut c, .Return { src: ret_r })
+    free_to(mut c, mark)
+}
+
+priv fn compile_break_stmt(mut c: Compiler, mut vm: Vm, sid: vein_js_ast.StmtId) fails { CompileError } {
+    let label: Option<vein_core.AtomId> = match c.prog.stmt(sid).kind { .Break(l) => l, _ => .None }
+    let fi = c.fns.len() - 1
+    let target_idx: Option<u64> = .None
+    let i = c.fns[fi].loops.len()
+    while i > 0 {
+        i -= 1
+        let lp = c.fns[fi].loops[i]
+        match label {
+            .Some(want) => {
+                if lp.label is .Some(have) {
+                    if have == want {
+                        target_idx = .Some(i)
+                        break
+                    }
+                }
+            }
+            .None => {
+                if !lp.is_label_only {
+                    target_idx = .Some(i)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(idx) = target_idx else {
+        fail CompileError.new("Invalid break target", c.prog.stmt(sid).span)
+    }
+    let target_depth = c.fns[fi].loops[idx].scope_depth
+    let target_try = c.fns[fi].loops[idx].try_depth
+    // Close active `for..of` iterators from innermost loop down to and including `idx`!
+    let li = c.fns[fi].loops.len()
+    while li > idx {
+        li -= 1
+        if c.fns[fi].loops[li].iter_reg is .Some(ir) {
+            emit_iterator_close(mut c, mut vm, ir)?
+        }
+    }
+    emit_close_upvals_to_depth(mut c, target_depth)
+    emit_unwind_try_ctxs(mut c, mut vm, target_try)?
+    let jpc = emit_jump(mut c, .Jump { target: 0 })
+    c.fns[fi].loops[idx].break_jumps.push(jpc)
+}
+
+priv fn compile_continue_stmt(mut c: Compiler, mut vm: Vm, sid: vein_js_ast.StmtId) fails { CompileError } {
+    let label: Option<vein_core.AtomId> = match c.prog.stmt(sid).kind { .Continue(l) => l, _ => .None }
+    let fi = c.fns.len() - 1
+    let target_idx: Option<u64> = .None
+    let i = c.fns[fi].loops.len()
+    while i > 0 {
+        i -= 1
+        let lp = c.fns[fi].loops[i]
+        if lp.is_switch || lp.is_label_only {
+            continue
+        }
+        match label {
+            .Some(want) => {
+                if lp.label is .Some(have) {
+                    if have == want {
+                        target_idx = .Some(i)
+                        break
+                    }
+                }
+            }
+            .None => {
+                target_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = target_idx else {
+        fail CompileError.new("Invalid continue target", c.prog.stmt(sid).span)
+    }
+    let target_depth = c.fns[fi].loops[idx].scope_depth
+    let target_try = c.fns[fi].loops[idx].try_depth
+    emit_close_upvals_to_depth(mut c, target_depth)
+    emit_unwind_try_ctxs(mut c, mut vm, target_try)?
+    let jpc = emit_jump(mut c, .Jump { target: 0 })
+    c.fns[fi].loops[idx].continue_jumps.push(jpc)
+}
+
+priv fn compile_labeled_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    track_completion: bool,
+) fails { CompileError } {
+    let (label, body) = match c.prog.stmt(sid).kind {
+        .Labeled { label, body } => (label, body)
+        _ => (vein_core.ATOM_EMPTY, sid)
+    }
+    // If labeling a loop or switch, pass `label` directly to it so both `break lbl` and `continue lbl` work!
+    let is_loop_or_switch = match c.prog.stmt(body).kind {
+        .For { .. } | .ForIn { .. } | .ForOf { .. } | .While { .. } | .DoWhile { .. } | .Switch { .. } => true
+        _ => false
+    }
+    if is_loop_or_switch {
+        compile_stmt_labeled(mut c, mut vm, body, track_completion, .Some(label))?
+        return
+    }
+    // Labeled block or statement (`lbl: { ... break lbl; }`)
+    let fi = c.fns.len() - 1
+    c.fns[fi].loops.push(LoopTarget {
+        label: .Some(label)
+        is_switch: false
+        is_label_only: true
+        scope_depth: c.fns[fi].scope_depth
+        try_depth: c.fns[fi].try_ctxs.len().to_u32()
+        iter_reg: .None
+        break_jumps: Vec.new()
+        continue_jumps: Vec.new()
+        continue_target: .None
+    })
+    compile_stmt(mut c, mut vm, body, track_completion)?
+    let end_pc = cur_pc(c)
+    let lidx = c.fns[fi].loops.len() - 1
+    let breaks = c.fns[fi].loops[lidx].break_jumps.clone()
+    c.fns[fi].loops.truncate(lidx)
+    for k in 0..breaks.len() {
+        patch_jump(mut c, breaks[k], end_pc)
+    }
+}
+
+/// Compiles `try { ... } catch (e) { ... } finally { ... }` with full abrupt-completion support!
+priv fn compile_try_stmt(
+    mut c: Compiler,
+    mut vm: Vm,
+    sid: vein_js_ast.StmtId,
+    track_completion: bool,
+) fails { CompileError } {
+    let (try_block, handler, finalizer): (vein_js_ast.BlockId, Option<vein_js_ast.CatchClause>, Option<vein_js_ast.BlockId>) = match c.prog.stmt(sid).kind {
+        .Try { block, handler, finalizer } => (block, handler, finalizer)
+        _ => (vein_js_ast.BlockId { raw: 0 }, .None, .None)
+    }
+    let fi = c.fns.len() - 1
+
+    if finalizer is .Some(fin_block) {
+        // Use VM's native `finally_pc` + `EndFinally` so both uncaught throws AND `generator.return()` run `finally`!
+        let outer_try_start = cur_pc(c)
+        let outer_hidx = add_handler(mut c, ExceptionHandler {
+            try_start: outer_try_start
+            try_end: outer_try_start
+            catch_pc: .None
+            catch_reg: 0
+            finally_pc: .None
+        })
+        let _ = emit(mut c, .EnterTry { handler_idx: outer_hidx })
+        c.fns[fi].try_ctxs.push(TryCtx {
+            has_handler: true
+            finally_block: .Some(fin_block)
+            scope_depth: c.fns[fi].scope_depth
+        })
+
+        // Inner try/catch (if handler is present) or plain try block
+        compile_try_catch_core(mut c, mut vm, try_block, handler, track_completion)?
+
+        // Normal completion: leave outer try, pop context, fall through into shared finally + EndFinally!
+        let _ = emit(mut c, .LeaveTry)
+        let outer_try_end = cur_pc(c)
+        let tlen = c.fns[fi].try_ctxs.len()
+        c.fns[fi].try_ctxs.truncate(tlen - 1)
+
+        let fin_pc = cur_pc(c)
+        c.fns[fi].proto.chunk.handlers[outer_hidx.to_u64()] = ExceptionHandler {
+            try_start: outer_try_start
+            try_end: outer_try_end
+            catch_pc: .None
+            catch_reg: 0
+            finally_pc: .Some(fin_pc)
+        }
+        compile_block_inline(mut c, mut vm, fin_block, false)?
+        let _ = emit(mut c, .EndFinally)
+    } else {
+        compile_try_catch_core(mut c, mut vm, try_block, handler, track_completion)?
+    }
+}
+
+priv fn compile_try_catch_core(
+    mut c: Compiler,
+    mut vm: Vm,
+    try_block: vein_js_ast.BlockId,
+    handler: Option<vein_js_ast.CatchClause>,
+    track_completion: bool,
+) fails { CompileError } {
+    let .Some(h) = handler else {
+        compile_block_inline(mut c, mut vm, try_block, track_completion)?
+        return
+    }
+    let fi = c.fns.len() - 1
+    let err_r = alloc_reg(mut c)?
+    let try_start = cur_pc(c)
+    let hidx = add_handler(mut c, ExceptionHandler {
+        try_start
+        try_end: try_start
+        catch_pc: .None
+        catch_reg: err_r
+        finally_pc: .None
+    })
+    let _ = emit(mut c, .EnterTry { handler_idx: hidx })
+    c.fns[fi].try_ctxs.push(TryCtx {
+        has_handler: true
+        finally_block: .None
+        scope_depth: c.fns[fi].scope_depth
+    })
+
+    compile_block_inline(mut c, mut vm, try_block, track_completion)?
+
+    let _ = emit(mut c, .LeaveTry)
+    let try_end = cur_pc(c)
+    let tlen = c.fns[fi].try_ctxs.len()
+    c.fns[fi].try_ctxs.truncate(tlen - 1)
+    let skip_catch_j = emit_jump(mut c, .Jump { target: 0 })
+
+    let catch_pc = cur_pc(c)
+    c.fns[fi].proto.chunk.handlers[hidx.to_u64()] = ExceptionHandler {
+        try_start
+        try_end
+        catch_pc: .Some(catch_pc)
+        catch_reg: err_r
+        finally_pc: .None
+    }
+
+    enter_scope(mut c)
+    if h.param is .Some(ppid) {
+        predeclare_pat_locals(mut c, ppid, .Let, true)?
+        compile_pat_assign(mut c, mut vm, ppid, err_r, true, .Let)?
+    }
+    let cstmts = c.prog.block(h.body).stmts.clone()
+    predeclare_block_lexicals(mut c, mut vm, cstmts, false)?
+    for i in 0..cstmts.len() {
+        compile_stmt(mut c, mut vm, cstmts[i], track_completion)?
+    }
+    exit_scope(mut c)
+
+    patch_jump_here(mut c, skip_catch_j)
+    free_to(mut c, err_r)
+}
+
+// ============================================================================
+// ES Module Import / Export Lowering
+// ============================================================================
+
+priv fn export_name_atom(mut vm: Vm, name: vein_js_ast.ModuleExportName) -> vein_core.AtomId {
+    match name {
+        .Ident(a) => a
+        .Str(s) => vm.atoms.intern(s)
+    }
+}
+
+priv fn compile_import_stmt(mut c: Compiler, mut vm: Vm, sid: vein_js_ast.StmtId) fails { CompileError } {
+    let (specs, src): (Vec<vein_js_ast.ImportSpecifier>, str) = match c.prog.stmt(sid).kind {
+        .ImportDecl { specifiers, source } => (specifiers.clone(), source.clone())
+        _ => (Vec.new(), "")
+    }
+    // Lower `import` to `__vein_import__(specifier)` runtime hook if present!
+    let mark = reg_mark(c)
+    let fn_r = alloc_reg(mut c)?
+    let arg_r = alloc_reg(mut c)?
+    let mod_r = alloc_reg(mut c)?
+    let imp_atom = vm.atoms.intern("__vein_import__")
+    let _ = emit(mut c, .GetGlobal { dst: fn_r, atom: imp_atom })
+    let sidx = add_const(mut c, JsValue.from_str(vm.alloc_string(src)))
+    let _ = emit(mut c, .LoadConst { dst: arg_r, idx: sidx })
+    let _ = emit(mut c, .Call { dst: mod_r, callee: fn_r, arg_base: arg_r, argc: 1 })
+
+    let fi = c.fns.len() - 1
+    for i in 0..specs.len() {
+        match specs[i] {
+            .Namespace { local, span: _ } => {
+                if find_local_idx(c, fi, local) is .Some(lidx) {
+                    let lreg = c.fns[fi].locals[lidx].reg
+                    let _ = emit(mut c, .Move { dst: lreg, src: mod_r })
+                }
+            }
+            .Default { local, span: _ } => {
+                if find_local_idx(c, fi, local) is .Some(lidx) {
+                    let lreg = c.fns[fi].locals[lidx].reg
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .GetPropIC { dst: lreg, obj: mod_r, atom: vein_core.ATOM_DEFAULT, ic })
+                }
+            }
+            .Named { imported, local, span: _ } => {
+                if find_local_idx(c, fi, local) is .Some(lidx) {
+                    let lreg = c.fns[fi].locals[lidx].reg
+                    let imp_atom_k = export_name_atom(mut vm, imported)
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .GetPropIC { dst: lreg, obj: mod_r, atom: imp_atom_k, ic })
+                }
+            }
+        }
+    }
+    free_to(mut c, mark)
+}
+
+priv fn emit_set_module_export(mut c: Compiler, mut vm: Vm, export_atom: vein_core.AtomId, val_r: u16) {
+    let fi = c.fns.len() - 1
+    let exp_obj_atom = vm.atoms.intern("__vein_exports__")
+    if find_local_idx(c, fi, exp_obj_atom) is .Some(eidx) {
+        let ereg = c.fns[fi].locals[eidx].reg
+        let ic = alloc_ic(mut c)
+        let _ = emit(mut c, .SetPropIC { obj: ereg, atom: export_atom, val: val_r, ic })
+    }
+}
+
+priv fn compile_export_named_stmt(mut c: Compiler, mut vm: Vm, sid: vein_js_ast.StmtId) fails { CompileError } {
+    let (decl, specs): (Option<vein_js_ast.StmtId>, Vec<vein_js_ast.ExportSpecifier>) = match c.prog.stmt(sid).kind {
+        .ExportNamed { decl, specifiers, source: _ } => (decl, specifiers.clone())
+        _ => (.None, Vec.new())
+    }
+    if decl is .Some(dsid) {
+        compile_stmt(mut c, mut vm, dsid, false)?
+        // Mirror bound names onto `__vein_exports__`
+        let exported: Vec<vein_core.AtomId> = Vec.new()
+        match c.prog.stmt(dsid).kind {
+            .VarDecl { kind: _, decls } => {
+                for d in 0..decls.len() {
+                    collect_pat_atoms(c.prog, decls[d].pat, mut exported)
+                }
+            }
+            .FnDecl(fid) => {
+                if c.prog.func(fid).name is .Some(a) { exported.push(a) }
+            }
+            .ClassDecl(cid) => {
+                if c.prog.class(cid).name is .Some(a) { exported.push(a) }
+            }
+            _ => ()
+        }
+        let mark = reg_mark(c)
+        let tmp = alloc_reg(mut c)?
+        for i in 0..exported.len() {
+            emit_get_var(mut c, mut vm, exported[i], tmp)?
+            emit_set_module_export(mut c, mut vm, exported[i], tmp)
+        }
+        free_to(mut c, mark)
+        return
+    }
+
+    let mark = reg_mark(c)
+    let tmp = alloc_reg(mut c)?
+    for i in 0..specs.len() {
+        let loc_atom = export_name_atom(mut vm, specs[i].local)
+        let exp_atom = export_name_atom(mut vm, specs[i].exported)
+        emit_get_var(mut c, mut vm, loc_atom, tmp)?
+        emit_set_module_export(mut c, mut vm, exp_atom, tmp)
+    }
+    free_to(mut c, mark)
+}
+
+priv fn compile_export_default_stmt(mut c: Compiler, mut vm: Vm, sid: vein_js_ast.StmtId) fails { CompileError } {
+    let def_decl = match c.prog.stmt(sid).kind {
+        .ExportDefault(d) => d
+        _ => vein_js_ast.ExportDefaultDecl.Expr(vein_js_ast.ExprId { raw: 0 })
+    }
+    let mark = reg_mark(c)
+    let val_r = alloc_reg(mut c)?
+    match def_decl {
+        .Expr(e) => compile_expr(mut c, mut vm, e, val_r)?
+        .FnDecl(fid) => {
+            let proto = compile_function(mut c, mut vm, fid, .Some(vein_core.ATOM_DEFAULT))?
+            let _ = emit(mut c, .NewClosure { dst: val_r, proto })
+            if c.prog.func(fid).name is .Some(a) {
+                let reg = declare_local(mut c, a, .Function, true)?
+                let _ = emit(mut c, .Move { dst: reg, src: val_r })
+            }
+        }
+        .ClassDecl(cid) => {
+            compile_class(mut c, mut vm, cid, val_r)?
+            if c.prog.class(cid).name is .Some(a) {
+                let reg = declare_local(mut c, a, .Let, true)?
+                let _ = emit(mut c, .Move { dst: reg, src: val_r })
+            }
+        }
+    }
+    emit_set_module_export(mut c, mut vm, vein_core.ATOM_DEFAULT, val_r)
+    free_to(mut c, mark)
+}

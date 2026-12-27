@@ -1,0 +1,138 @@
+/// Cross-package CLI command adapters isolating JS, Test262, Browser, and Conformance entry points
+/// for clean Wave 3 snap-in.
+namespace vein
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ok: bool = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_stderr(s: str) needs { std.sys.Stdio } {
+    let _ok: bool = try {
+        std.sys.Stdio.write_err_bytes(s)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn basename_of(path: str) -> str from {} {
+    let bytes: [u8] = path
+    let last_slash: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == 47 || bytes[i] == 92 {
+            last_slash = .Some(i)
+        }
+    }
+    let start = match last_slash {
+        .Some(p) => p + 1
+        .None => 0
+    }
+    let slice: view str = path[start..bytes.len()]
+    let sb: [u8] = slice
+    std.text.from_utf8_slice(sb) ?? ""
+}
+
+priv fn read_file_text_or_err(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read file: $path")
+    }
+    .Ok(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// Evaluates a single REPL line against `vm` using `vein_js_vm.eval_js_sync`.
+priv fn eval_repl_line(mut vm: vein_js_vm.Vm, line: str) -> Result<str, str> {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 {
+        return .Ok("undefined")
+    }
+    match vein_js_vm.eval_js_sync(mut vm, trimmed, false) {
+        .Ok(val) => .Ok(vm.to_utf8(val))
+        .Err(err) => .Err(vm.to_utf8(err))
+    }
+}
+
+/// Runs `vein run [-e] FILE|CODE [ARGS]` and forwards `process.exitCode`.
+priv fn run_js_cli(file_or_code: str, is_eval: bool, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let owned_args: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0..args.len() { owned_args.push(args[i].clone()) }
+    if is_eval {
+        return vein_node_rt.run_js_eval(file_or_code, move owned_args)
+    }
+    vein_node_rt.run_js_file(file_or_code, move owned_args)
+}
+
+/// Runs `vein --test262 <file.js> [--strict] [--module] [--raw] [--async] [--harness-dir DIR] [--include F ...]`.
+priv fn run_test262_cli(
+    file: str,
+    strict: bool,
+    is_module: bool,
+    raw: bool,
+    is_async: bool,
+    harness_dir: Option<str>,
+    includes: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let owned_includes: Vec<str> = Vec.with_capacity(includes.len())
+    for i in 0..includes.len() { owned_includes.push(includes[i].clone()) }
+    let hdir: Option<str> = match harness_dir {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let opts = vein_node_rt.Test262Options {
+        strict
+        is_module
+        is_raw: raw
+        is_async
+        harness_dir: move hdir
+        includes: move owned_includes
+    }
+    vein_node_rt.run_test262_case(file, opts)
+}
+
+/// Runs native conformance test runners (`test-css-parse`, `test-html5-tok`, `test-html5-tree`).
+priv fn run_conformance_cli(kind: str, file: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = match read_file_text_or_err(file) {
+        .Ok(t) => t
+        .Err(msg) => {
+            write_stderr("vein $kind: $msg\n")
+            return 1u8
+        }
+    }
+    if kind == "test-css-parse" {
+        let name = basename_of(file)
+        let json_out = vein_css.run_css_parsing_test_json(name, text)
+        write_stdout(json_out)
+        write_stdout("\n")
+        return 0u8
+    }
+    if kind == "test-html5-tok" {
+        let name = basename_of(file)
+        let json_out = vein_html.run_html5_tok_test_json_named(name, text)
+        write_stdout(json_out)
+        write_stdout("\n")
+        return 0u8
+    }
+    if kind == "test-html5-tree" {
+        let name = basename_of(file)
+        let json_out = vein_html.run_html5_tree_test_dat_named(name, text)
+        write_stdout(json_out)
+        write_stdout("\n")
+        return 0u8
+    }
+    write_stderr("vein: unknown conformance runner '$kind'\n")
+    1u8
+}
+
+/// Runs browser commands (`open`, `shot`, `html`, `dump-layout`, `dump-rects`, `dump-display-list`, `eval`).
+priv fn run_browser_cli(cmd: vein_browser.CliCommand) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    match cmd {
+        .Open { url, config } => vein_browser.run_open_interactive(url, config)
+        .Shot { url, out_path, config } => vein_browser.run_shot(url, out_path, config)
+        .Html { url, html5lib, fragment: _, config } => vein_browser.run_html(url, html5lib, config)
+        .DumpLayout { url, config } => vein_browser.run_dump_layout(url, config)
+        .DumpRects { url, config } => vein_browser.run_dump_rects(url, config)
+        .DumpDisplayList { url, config } => vein_browser.run_dump_display_list(url, config)
+        .Eval { url, code, config } => vein_browser.run_eval(url, code, config)
+        _ => 1u8
+    }
+}

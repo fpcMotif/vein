@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "description": "Monotonic ratchet manifest for Vein Browser Conformance suites (17,215 / 17,221 = 99.97%, 7/8 suites at 100.0%). Run `python3 tools/browser_conformance.py --vein <bin> --suite all --update-expectations` to promote newly passing tests.",
+  "external_suites": {
+    "html5_tokenizer": "/tmp/html5lib-tests/tokenizer",
+    "html5_tree": "/tmp/wpt-html-tree/html/syntax/parsing/resources",
+    "css_parse": "/tmp/css-parsing-tests"
+  },
+  "suites": {
+    "html5-tok": {
+      "total": 6820,
+      "passed": 6820,
+      "skip": [
+        "xmlViolation.test"
+      ],
+      "known_failures": []
+    },
+    "html5-tree": {
+      "total": 1952,
+      "passed": 1946,
+      "skip": [],
+      "known_failures": [
+        "scripted_adoption01.dat#0",
+        "scripted_ark.dat#0",
+        "scripted_foster01.dat#0",
+        "scripted_foster01.dat#1",
+        "scripted_webkit01.dat#0",
+        "scripted_webkit01.dat#1"
+      ]
+    },
+    "css-parse": {
+      "total": 8366,
+      "passed": 8366,
+      "skip": [],
+      "known_failures": []
+    },
+    "layout-golden": {
+      "total": 4,
+      "passed": 4,
+      "skip": [],
+      "known_failures": []
+    },
+    "chrome-layout": {
+      "total": 48,
+      "passed": 48,
+      "skip": [],
+      "known_failures": []
+    },
+    "reftest": {
+      "total": 14,
+      "passed": 14,
+      "skip": [],
+      "known_failures": []
+    },
+    "dom-text": {
+      "total": 14,
+      "passed": 14,
+      "skip": [],
+      "known_failures": []
+    },
+    "vein-compat": {
+      "total": 3,
+      "passed": 3,
+      "skip": [],
+      "known_failures": []
+    }
+  }
+}

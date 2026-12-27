@@ -1,0 +1,38 @@
+/// Vein pure-Blood Browser, JavaScript Engine, and Node.js Runtime CLI entrypoint.
+namespace vein
+
+priv fn dispatch_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let cmd = try { vein_browser.parse_cli_args(args)? } catch {
+        vein_browser.CliParseError.Message(msg) => {
+            write_stderr("vein: $msg\n\n")
+            write_stderr(vein_browser.usage_text())
+            return 2u8
+        }
+    }
+    match cmd {
+        .Help => {
+            write_stdout(vein_browser.usage_text())
+            0u8
+        }
+        .Version => {
+            write_stdout("vein 0.1.0 (pure blood)\n")
+            0u8
+        }
+        .Repl => run_repl()
+        .Run { file_or_code, is_eval, args: script_args } => {
+            run_js_cli(file_or_code, is_eval, script_args.view_of())
+        }
+        .Test262 { file, strict, is_module, raw, is_async, harness_dir, includes } => {
+            run_test262_cli(file, strict, is_module, raw, is_async, harness_dir, includes.view_of())
+        }
+        .TestCssParse { file } => run_conformance_cli("test-css-parse", file)
+        .TestHtml5Tok { file } => run_conformance_cli("test-html5-tok", file)
+        .TestHtml5Tree { file } => run_conformance_cli("test-html5-tree", file)
+        other => run_browser_cli(other)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let args = std.os.args()
+    dispatch_cli_args(args.view_of())
+}

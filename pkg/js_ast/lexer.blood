@@ -1,0 +1,1595 @@
+/// Zero-copy byte-slice ES2024+ JavaScript Lexer.
+namespace vein_js_ast
+
+/// O(1) save/restore point for speculative lookahead in the parser.
+@derive(Copy, Eq, Show)
+pub struct LexerCheckpoint {
+    pub pos: u64
+    pub line_terminator_before: bool
+}
+
+/// Streaming ECMA-262 (ES2024+) lexer operating directly on UTF-8 bytes.
+pub struct Lexer {
+    pub src: str
+    pub pos: u64
+    pub len: u64
+    pub is_module: bool
+    pub line_terminator_before: bool
+}
+
+pub fn Lexer.new(src: str, is_module: bool) -> Lexer {
+    let bytes: [u8] = src
+    let n = bytes.len()
+    let start: u64 = 0
+    // Hashbang comment `#!...` allowed only at byte offset 0.
+    if n >= 2 && bytes[0] == 35 && bytes[1] == 33 {
+        let i: u64 = 2
+        while i < n {
+            let b = bytes[i]
+            if b == 10 || b == 13 {
+                break
+            }
+            if b == 0xE2 && i + 2 < n && bytes[i + 1] == 0x80
+                && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+                break
+            }
+            i += 1
+        }
+        start = i
+    }
+    let owned = std.text.from_utf8_slice(bytes) ?? ""
+    Lexer {
+        src: move owned
+        pos: start
+        len: n
+        is_module
+        line_terminator_before: false
+    }
+}
+
+@inline
+pub fn Lexer.checkpoint(lex: Lexer) -> LexerCheckpoint {
+    LexerCheckpoint {
+        pos: lex.pos
+        line_terminator_before: lex.line_terminator_before
+    }
+}
+
+@inline
+pub fn Lexer.restore(mut lex: Lexer, cp: LexerCheckpoint) {
+    lex.pos = cp.pos
+    lex.line_terminator_before = cp.line_terminator_before
+}
+
+priv fn lex_err(lex: Lexer, start: u64, end: u64, msg: str) -> ParseError {
+    ParseError.from_src(msg, vein_core.Span.new(start.to_u32(), end.to_u32()), lex.src)
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+@inline
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+@inline
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_u32()
+    } else if b >= 65 && b <= 70 {
+        (b - 55).to_u32()
+    } else {
+        (b - 87).to_u32()
+    }
+}
+
+@inline
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95 || b == 36
+}
+
+@inline
+priv fn is_ascii_ident_continue(b: u8) -> bool {
+    (b >= 97 && b <= 122)
+        || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57)
+        || b == 95
+        || b == 36
+}
+
+/// Decodes a UTF-8 scalar at `bytes[i]`, returning `(scalar, byte_len)`.
+priv fn decode_utf8(bytes: [u8], i: u64) -> (u32, u64) {
+    let n = bytes.len()
+    let b0 = bytes[i]
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+        let cp = ((b0 & 0x1F).to_u32() << 6) | (bytes[i + 1] & 0x3F).to_u32()
+        return (cp, 2)
+    }
+    if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+        let cp = ((b0 & 0x0F).to_u32() << 12)
+            | ((bytes[i + 1] & 0x3F).to_u32() << 6)
+            | (bytes[i + 2] & 0x3F).to_u32()
+        return (cp, 3)
+    }
+    if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+        let cp = ((b0 & 0x07).to_u32() << 18)
+            | ((bytes[i + 1] & 0x3F).to_u32() << 12)
+            | ((bytes[i + 2] & 0x3F).to_u32() << 6)
+            | (bytes[i + 3] & 0x3F).to_u32()
+        return (cp, 4)
+    }
+    (0xFFFD, 1)
+}
+
+priv fn is_unicode_whitespace(cp: u32) -> bool {
+    cp == 0x00A0
+        || cp == 0xFEFF
+        || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x202F
+        || cp == 0x205F
+        || cp == 0x3000
+}
+
+priv fn is_unicode_ident_start(cp: u32) -> bool {
+    if cp < 0x80 {
+        return is_ascii_ident_start(cp.to_u8())
+    }
+    if cp == 0x2028 || cp == 0x2029 || is_unicode_whitespace(cp) {
+        return false
+    }
+    // Reject surrogates, non-characters, and common ASCII-adjacent punctuation blocks.
+    if cp >= 0xD800 && cp <= 0xDFFF {
+        return false
+    }
+    if (cp >= 0x0080 && cp <= 0x00A9) || cp == 0x00AB || cp == 0x00AC || cp == 0x00AD
+        || (cp >= 0x00AE && cp <= 0x00B4) || (cp >= 0x00B6 && cp <= 0x00B9)
+        || cp == 0x00BB || (cp >= 0x00BC && cp <= 0x00BF) || cp == 0x00D7 || cp == 0x00F7 {
+        return false
+    }
+    if cp >= 0x2000 && cp <= 0x206F {
+        return false
+    }
+    cp <= 0x10FFFF
+}
+
+priv fn is_unicode_ident_continue(cp: u32) -> bool {
+    if cp < 0x80 {
+        return is_ascii_ident_continue(cp.to_u8())
+    }
+    // ZWNJ / ZWJ are valid ID_Continue in ES.
+    if cp == 0x200C || cp == 0x200D {
+        return true
+    }
+    is_unicode_ident_start(cp)
+}
+
+/// Pushes a Unicode code point into `Bytes` (combining UTF-8; lone surrogates map to U+FFFD).
+priv fn push_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp >= 0xD800 && cp <= 0xDFFF {
+        let _ = out.push_scalar(0xFFFD)
+    } else if cp <= 0x10FFFF {
+        let _ = out.push_scalar(cp)
+    } else {
+        let _ = out.push_scalar(0xFFFD)
+    }
+}
+
+/// Skips whitespace, line terminators, `//`, `/* ... */`, and Annex B HTML comments.
+/// Returns `true` if any line terminator was skipped.
+priv fn skip_trivia(mut lex: Lexer) -> bool fails { ParseError } {
+    let bytes: [u8] = lex.src
+    let n = lex.len
+    let i = lex.pos
+    let at_file_start = i == 0
+    let saw_lt = false
+
+    while i < n {
+        let b = bytes[i]
+        // Fast ASCII whitespace
+        if b == 32 || b == 9 || b == 11 || b == 12 {
+            i += 1
+            continue
+        }
+        // LF
+        if b == 10 {
+            saw_lt = true
+            i += 1
+            continue
+        }
+        // CR / CRLF
+        if b == 13 {
+            saw_lt = true
+            if i + 1 < n && bytes[i + 1] == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        // Comments starting with `/`
+        if b == 47 && i + 1 < n {
+            let b1 = bytes[i + 1]
+            if b1 == 47 {
+                // Single-line comment
+                i += 2
+                while i < n {
+                    let c = bytes[i]
+                    if c == 10 || c == 13 {
+                        break
+                    }
+                    if c == 0xE2 && i + 2 < n && bytes[i + 1] == 0x80
+                        && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if b1 == 42 {
+                // Multi-line comment
+                let comment_start = i
+                i += 2
+                let closed = false
+                while i + 1 < n {
+                    let c = bytes[i]
+                    if c == 42 && bytes[i + 1] == 47 {
+                        i += 2
+                        closed = true
+                        break
+                    }
+                    if c == 10 {
+                        saw_lt = true
+                        i += 1
+                    } else if c == 13 {
+                        saw_lt = true
+                        if i + 1 < n && bytes[i + 1] == 10 {
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                    } else if c == 0xE2 && i + 2 < n && bytes[i + 1] == 0x80
+                        && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+                        saw_lt = true
+                        i += 3
+                    } else {
+                        i += 1
+                    }
+                }
+                if !closed {
+                    lex.pos = n
+                    fail lex_err(lex, comment_start, n, "Unterminated multi-line comment")
+                }
+                continue
+            }
+        }
+        // Annex B HTML open comment `<!--` in Script mode
+        if !lex.is_module && b == 60 && i + 3 < n
+            && bytes[i + 1] == 33 && bytes[i + 2] == 45 && bytes[i + 3] == 45 {
+            i += 4
+            while i < n {
+                let c = bytes[i]
+                if c == 10 || c == 13 {
+                    break
+                }
+                if c == 0xE2 && i + 2 < n && bytes[i + 1] == 0x80
+                    && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        // Annex B HTML close comment `-->` at start of line in Script mode
+        if !lex.is_module && (saw_lt || at_file_start) && b == 45 && i + 2 < n
+            && bytes[i + 1] == 45 && bytes[i + 2] == 62 {
+            i += 3
+            while i < n {
+                let c = bytes[i]
+                if c == 10 || c == 13 {
+                    break
+                }
+                if c == 0xE2 && i + 2 < n && bytes[i + 1] == 0x80
+                    && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        // Unicode whitespace & LS/PS line terminators
+        if b >= 0x80 {
+            let (cp, step) = decode_utf8(bytes, i)
+            if cp == 0x2028 || cp == 0x2029 {
+                saw_lt = true
+                i += step
+                continue
+            }
+            if is_unicode_whitespace(cp) {
+                i += step
+                continue
+            }
+        }
+        break
+    }
+
+    lex.pos = i
+    lex.line_terminator_before = saw_lt
+    saw_lt
+}
+
+/// Parses a `\uHHHH` or `\u{H+}` escape sequence starting at `bytes[i]` (the `\`).
+/// Returns `(code_point, new_pos)`.
+priv fn read_unicode_escape(lex: Lexer, bytes: [u8], i: u64) -> (u32, u64) fails { ParseError } {
+    let n = lex.len
+    if i + 1 >= n || bytes[i + 1] != 117 {
+        fail lex_err(lex, i, i + 1, "Invalid Unicode escape sequence")
+    }
+    let j = i + 2
+    if j >= n {
+        fail lex_err(lex, i, n, "Unterminated Unicode escape sequence")
+    }
+    if bytes[j] == 123 { // '{'
+        j += 1
+        if j >= n || !is_ascii_hex(bytes[j]) {
+            fail lex_err(lex, i, j, "Invalid Unicode code point escape")
+        }
+        let cp: u32 = 0
+        while j < n && bytes[j] != 125 {
+            let b = bytes[j]
+            if !is_ascii_hex(b) {
+                fail lex_err(lex, i, j + 1, "Invalid hex digit in Unicode escape")
+            }
+            if cp <= 0x10FFFF {
+                cp = (cp << 4) | hex_val(b)
+            }
+            j += 1
+        }
+        if j >= n || bytes[j] != 125 {
+            fail lex_err(lex, i, n, "Unterminated Unicode code point escape")
+        }
+        if cp > 0x10FFFF {
+            fail lex_err(lex, i, j + 1, "Unicode code point out of range (> 0x10FFFF)")
+        }
+        return (cp, j + 1)
+    }
+    if j + 4 > n {
+        fail lex_err(lex, i, n, "Incomplete \\uHHHH Unicode escape")
+    }
+    let b0 = bytes[j]
+    let b1 = bytes[j + 1]
+    let b2 = bytes[j + 2]
+    let b3 = bytes[j + 3]
+    if !is_ascii_hex(b0) || !is_ascii_hex(b1) || !is_ascii_hex(b2) || !is_ascii_hex(b3) {
+        fail lex_err(lex, i, j + 4, "Invalid hex digit in \\uHHHH Unicode escape")
+    }
+    let cp = (hex_val(b0) << 12) | (hex_val(b1) << 8) | (hex_val(b2) << 4) | hex_val(b3)
+    (cp, j + 4)
+}
+
+/// Scans an identifier or keyword starting at `lex.pos`.
+priv fn scan_identifier(
+    mut lex: Lexer,
+    mut atoms: vein_core.AtomTable,
+    start: u64,
+    lt_before: bool,
+    is_private: bool,
+) -> Token fails { ParseError } {
+    let bytes: [u8] = lex.src
+    let n = lex.len
+    let i = lex.pos
+
+    // Fast path: pure ASCII identifier with no escapes and no non-ASCII bytes.
+    if i < n && is_ascii_ident_start(bytes[i]) {
+        let j = i + 1
+        while j < n && is_ascii_ident_continue(bytes[j]) {
+            j += 1
+        }
+        if j >= n || (bytes[j] != 92 && bytes[j] < 0x80) {
+            lex.pos = j
+            let slice: view str = lex.src[i..j]
+            let span = vein_core.Span.new(start.to_u32(), j.to_u32())
+            if is_private {
+                let atom = atoms.intern(slice)
+                let tok = Token.simple(.PrivateIdent, span, lt_before)
+                tok.atom = atom
+                return tok
+            }
+            if lookup_keyword(slice) is .Some(kw) {
+                return Token.simple(kw, span, lt_before)
+            }
+            let atom = atoms.intern(slice)
+            let tok = Token.simple(.Ident, span, lt_before)
+            tok.atom = atom
+            return tok
+        }
+    }
+
+    // Slow path: Unicode characters or `\u` escape sequences in identifier.
+    let buf = std.bytes.Bytes.with_capacity(16)
+    let has_escape = false
+    let first = true
+    while i < n {
+        let b = bytes[i]
+        if b == 92 { // '\'
+            has_escape = true
+            let esc = read_unicode_escape(lex, bytes, i)?
+            let cp = esc.0
+            let next_i = esc.1
+            if first {
+                if !is_unicode_ident_start(cp) {
+                    fail lex_err(lex, i, next_i, "Invalid Unicode escape at start of identifier")
+                }
+            } else {
+                if !is_unicode_ident_continue(cp) {
+                    fail lex_err(lex, i, next_i, "Invalid Unicode escape in identifier")
+                }
+            }
+            push_codepoint(mut buf, cp)
+            i = next_i
+            first = false
+            continue
+        }
+        if b < 0x80 {
+            if first {
+                if !is_ascii_ident_start(b) {
+                    fail lex_err(lex, start, i + 1, "Invalid identifier start")
+                }
+            } else {
+                if !is_ascii_ident_continue(b) {
+                    break
+                }
+            }
+            buf.push_byte(b)
+            i += 1
+            first = false
+            continue
+        }
+        let (cp, step) = decode_utf8(bytes, i)
+        if first {
+            if !is_unicode_ident_start(cp) {
+                fail lex_err(lex, start, i + step, "Unexpected character")
+            }
+        } else {
+            if !is_unicode_ident_continue(cp) {
+                break
+            }
+        }
+        push_codepoint(mut buf, cp)
+        i += step
+        first = false
+    }
+
+    if first {
+        fail lex_err(lex, start, i, "Expected identifier")
+    }
+
+    lex.pos = i
+    let span = vein_core.Span.new(start.to_u32(), i.to_u32())
+    let ident_str = buf.into_str_lossy()
+
+    if is_private {
+        let atom = atoms.intern(ident_str)
+        let tok = Token.simple(.PrivateIdent, span, lt_before)
+        tok.atom = atom
+        tok.has_escape = has_escape
+        return tok
+    }
+
+    if !has_escape {
+        if lookup_keyword(ident_str) is .Some(kw) {
+            return Token.simple(kw, span, lt_before)
+        }
+    }
+
+    let atom = atoms.intern(ident_str)
+    let tok = Token.simple(.Ident, span, lt_before)
+    tok.atom = atom
+    tok.has_escape = has_escape
+    tok
+}
+
+/// Checks that a numeric literal is not immediately followed by an identifier start.
+priv fn check_no_ident_after_number(lex: Lexer, bytes: [u8], i: u64, start: u64) fails { ParseError } {
+    if i < lex.len {
+        let b = bytes[i]
+        if is_ascii_ident_start(b) || is_ascii_digit(b) || b == 92 {
+            fail lex_err(lex, start, i + 1, "Identifier directly after numeric literal")
+        }
+        if b >= 0x80 {
+            let (cp, _) = decode_utf8(bytes, i)
+            if is_unicode_ident_start(cp) {
+                fail lex_err(lex, start, i + 1, "Identifier directly after numeric literal")
+            }
+        }
+    }
+}
+
+priv fn is_radix_digit(b: u8, radix: u32) -> bool {
+    if radix == 2 {
+        b == 48 || b == 49
+    } else if radix == 8 {
+        b >= 48 && b <= 55
+    } else {
+        is_ascii_hex(b)
+    }
+}
+
+/// Scans a radix integer (`0x`, `0b`, `0o`) or BigInt.
+priv fn scan_radix_number(
+    mut lex: Lexer,
+    bytes: [u8],
+    start: u64,
+    radix: u32,
+    prefix_char: u8,
+    lt_before: bool,
+) -> Token fails { ParseError } {
+    let n = lex.len
+    let i = start + 2
+    if i >= n || !is_radix_digit(bytes[i], radix) {
+        fail lex_err(lex, start, i, "Expected digit after radix prefix")
+    }
+    let digits = std.bytes.Bytes.with_capacity(24)
+    digits.push_byte(48) // '0'
+    digits.push_byte(prefix_char)
+
+    let prev_sep = false
+    let uval: u64 = 0
+    let overflow = false
+    let fval: f64 = 0.0
+    let fradix: f64 = radix.to_f64()
+
+    while i < n {
+        let b = bytes[i]
+        if b == 95 { // '_'
+            if prev_sep {
+                fail lex_err(lex, start, i + 1, "Multiple consecutive numeric separators")
+            }
+            prev_sep = true
+            i += 1
+            continue
+        }
+        if is_radix_digit(b, radix) {
+            prev_sep = false
+            digits.push_byte(b)
+            let d = hex_val(b)
+            fval = fval * fradix + d.to_f64()
+            if !overflow {
+                let max_before = 9007199254740991 / radix.to_u64()
+                if uval > max_before {
+                    overflow = true
+                } else {
+                    let next_u = uval * radix.to_u64() + d.to_u64()
+                    if next_u > 9007199254740991 {
+                        overflow = true
+                    } else {
+                        uval = next_u
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        break
+    }
+
+    if prev_sep {
+        fail lex_err(lex, start, i, "Trailing numeric separator")
+    }
+
+    // BigInt suffix `n`
+    if i < n && bytes[i] == 110 { // 'n'
+        i += 1
+        check_no_ident_after_number(lex, bytes, i, start)?
+        lex.pos = i
+        let span = vein_core.Span.new(start.to_u32(), i.to_u32())
+        let tok = Token.simple(.BigIntLit, span, lt_before)
+        tok.str_val = digits.into_str_lossy()
+        return tok
+    }
+
+    check_no_ident_after_number(lex, bytes, i, start)?
+    lex.pos = i
+    let span = vein_core.Span.new(start.to_u32(), i.to_u32())
+    if !overflow {
+        let tok = Token.simple(.IntLit, span, lt_before)
+        tok.int_val = uval.to_i64()
+        tok.num_val = uval.to_f64()
+        tok
+    } else {
+        let tok = Token.simple(.NumLit, span, lt_before)
+        tok.num_val = fval
+        tok
+    }
+}
+
+/// Scans a decimal, float, legacy octal, or BigInt numeric literal.
+priv fn scan_number(mut lex: Lexer, start: u64, lt_before: bool) -> Token fails { ParseError } {
+    let bytes: [u8] = lex.src
+    let n = lex.len
+    let i = start
+
+    // Check radix prefix `0x`, `0b`, `0o`
+    if bytes[i] == 48 && i + 1 < n {
+        let p = bytes[i + 1]
+        if p == 120 || p == 88 {
+            return scan_radix_number(mut lex, bytes, start, 16, 120, lt_before)?
+        }
+        if p == 98 || p == 66 {
+            return scan_radix_number(mut lex, bytes, start, 2, 98, lt_before)?
+        }
+        if p == 111 || p == 79 {
+            return scan_radix_number(mut lex, bytes, start, 8, 111, lt_before)?
+        }
+        if p == 95 {
+            fail lex_err(lex, start, i + 2, "Numeric separator cannot follow leading 0")
+        }
+    }
+
+    let cleaned = std.bytes.Bytes.with_capacity(24)
+    let is_float = false
+    let legacy_octal = false
+    let all_octal_digits = true
+    let leading_zero_multi = false
+
+    // Integer part
+    if bytes[i] == 48 && i + 1 < n && is_ascii_digit(bytes[i + 1]) {
+        // Legacy octal (0755) or non-octal decimal (08, 09) — numeric separators forbidden!
+        leading_zero_multi = true
+        legacy_octal = true
+        while i < n && is_ascii_digit(bytes[i]) {
+            let b = bytes[i]
+            if b > 55 {
+                all_octal_digits = false
+            }
+            cleaned.push_byte(b)
+            i += 1
+        }
+        if i < n && bytes[i] == 95 {
+            fail lex_err(lex, start, i + 1, "Numeric separator not allowed in legacy octal literal")
+        }
+        // If followed by `.` or `e`/`E`, treat as decimal float (still flagged legacy_octal for strict error).
+        if i < n && (bytes[i] == 46 || bytes[i] == 101 || bytes[i] == 69) {
+            all_octal_digits = false
+        }
+    } else if is_ascii_digit(bytes[i]) {
+        let prev_sep = false
+        while i < n {
+            let b = bytes[i]
+            if b == 95 {
+                if prev_sep {
+                    fail lex_err(lex, start, i + 1, "Multiple consecutive numeric separators")
+                }
+                prev_sep = true
+                i += 1
+                continue
+            }
+            if is_ascii_digit(b) {
+                prev_sep = false
+                cleaned.push_byte(b)
+                i += 1
+                continue
+            }
+            break
+        }
+        if prev_sep {
+            fail lex_err(lex, start, i, "Trailing numeric separator")
+        }
+    }
+
+    // Legacy octal integer value (only if no `.`, no `e`, no `n`, all digits 0-7)
+    if leading_zero_multi && all_octal_digits {
+        if i < n && bytes[i] == 110 {
+            fail lex_err(lex, start, i + 1, "Legacy octal literal cannot have BigInt suffix")
+        }
+        check_no_ident_after_number(lex, bytes, i, start)?
+        let oct_s = cleaned.into_str_lossy()
+        let oct_bytes: [u8] = oct_s
+        let uval: u64 = 0
+        let fval: f64 = 0.0
+        let overflow = false
+        for k in 0..oct_bytes.len() {
+            let d = (oct_bytes[k] - 48).to_u64()
+            fval = fval * 8.0 + d.to_f64()
+            if !overflow {
+                if uval > 9007199254740991 / 8 {
+                    overflow = true
+                } else {
+                    let next_u = uval * 8 + d
+                    if next_u > 9007199254740991 {
+                        overflow = true
+                    } else {
+                        uval = next_u
+                    }
+                }
+            }
+        }
+        lex.pos = i
+        let span = vein_core.Span.new(start.to_u32(), i.to_u32())
+        if !overflow {
+            let tok = Token.simple(.IntLit, span, lt_before)
+            tok.int_val = uval.to_i64()
+            tok.num_val = uval.to_f64()
+            tok.legacy_octal = true
+            return tok
+        } else {
+            let tok = Token.simple(.NumLit, span, lt_before)
+            tok.num_val = fval
+            tok.legacy_octal = true
+            return tok
+        }
+    }
+
+    // Fractional part
+    if i < n && bytes[i] == 46 { // '.'
+        is_float = true
+        cleaned.push_byte(46)
+        i += 1
+        if i < n && bytes[i] == 95 {
+            fail lex_err(lex, start, i + 1, "Numeric separator cannot immediately follow decimal point")
+        }
+        let prev_sep = false
+        while i < n {
+            let b = bytes[i]
+            if b == 95 {
+                if prev_sep {
+                    fail lex_err(lex, start, i + 1, "Multiple consecutive numeric separators")
+                }
+                prev_sep = true
+                i += 1
+                continue
+            }
+            if is_ascii_digit(b) {
+                prev_sep = false
+                cleaned.push_byte(b)
+                i += 1
+                continue
+            }
+            break
+        }
+        if prev_sep {
+            fail lex_err(lex, start, i, "Trailing numeric separator")
+        }
+    }
+
+    // Exponent part
+    if i < n && (bytes[i] == 101 || bytes[i] == 69) { // 'e' | 'E'
+        is_float = true
+        cleaned.push_byte(bytes[i])
+        i += 1
+        if i < n && (bytes[i] == 43 || bytes[i] == 45) { // '+' | '-'
+            cleaned.push_byte(bytes[i])
+            i += 1
+        }
+        if i >= n || !is_ascii_digit(bytes[i]) {
+            fail lex_err(lex, start, i, "Missing exponent digits in numeric literal")
+        }
+        let prev_sep = false
+        while i < n {
+            let b = bytes[i]
+            if b == 95 {
+                if prev_sep {
+                    fail lex_err(lex, start, i + 1, "Multiple consecutive numeric separators")
+                }
+                prev_sep = true
+                i += 1
+                continue
+            }
+            if is_ascii_digit(b) {
+                prev_sep = false
+                cleaned.push_byte(b)
+                i += 1
+                continue
+            }
+            break
+        }
+        if prev_sep {
+            fail lex_err(lex, start, i, "Trailing numeric separator")
+        }
+    }
+
+    // BigInt suffix `n`
+    if i < n && bytes[i] == 110 { // 'n'
+        if is_float || leading_zero_multi {
+            fail lex_err(lex, start, i + 1, "Invalid BigInt literal")
+        }
+        i += 1
+        check_no_ident_after_number(lex, bytes, i, start)?
+        lex.pos = i
+        let span = vein_core.Span.new(start.to_u32(), i.to_u32())
+        let tok = Token.simple(.BigIntLit, span, lt_before)
+        tok.str_val = cleaned.into_str_lossy()
+        return tok
+    }
+
+    check_no_ident_after_number(lex, bytes, i, start)?
+    lex.pos = i
+    let span = vein_core.Span.new(start.to_u32(), i.to_u32())
+    let num_str = cleaned.into_str_lossy()
+
+    if !is_float {
+        let parsed_u: Option<u64> = try std.text.parse_u64(num_str)
+        if parsed_u is .Some(u) {
+            if u <= 9007199254740991 {
+                let tok = Token.simple(.IntLit, span, lt_before)
+                tok.int_val = u.to_i64()
+                tok.num_val = u.to_f64()
+                tok.legacy_octal = legacy_octal
+                return tok
+            }
+        }
+    }
+
+    let parsed_f: Option<f64> = try std.num.parse_f64(num_str)
+    let fval = if parsed_f is .Some(f) { f } else { std.f64.INFINITY }
+    let tok = Token.simple(.NumLit, span, lt_before)
+    tok.num_val = fval
+    tok.legacy_octal = legacy_octal
+    tok
+}
+
+/// Decodes a string/template escape sequence starting at `bytes[i]` (where `bytes[i] == '\\'`).
+/// Returns `(new_pos, is_legacy_octal, ok)`. When `allow_invalid` is true (template literals),
+/// invalid escapes return `ok = false` instead of failing.
+priv fn scan_escape_into(
+    lex: Lexer,
+    bytes: [u8],
+    i: u64,
+    mut out: std.bytes.Bytes,
+    allow_invalid: bool,
+) -> (u64, bool, bool) fails { ParseError } {
+    let n = lex.len
+    if i + 1 >= n {
+        if allow_invalid {
+            return (n, false, false)
+        }
+        fail lex_err(lex, i, n, "Unterminated escape sequence")
+    }
+    let c = bytes[i + 1]
+    // Line continuations
+    if c == 10 {
+        return (i + 2, false, true)
+    }
+    if c == 13 {
+        if i + 2 < n && bytes[i + 2] == 10 {
+            return (i + 3, false, true)
+        }
+        return (i + 2, false, true)
+    }
+    if c == 0xE2 && i + 3 < n && bytes[i + 2] == 0x80
+        && (bytes[i + 3] == 0xA8 || bytes[i + 3] == 0xA9) {
+        return (i + 4, false, true)
+    }
+    match c {
+        110 => { out.push_byte(10); return (i + 2, false, true) } // \n
+        114 => { out.push_byte(13); return (i + 2, false, true) } // \r
+        116 => { out.push_byte(9); return (i + 2, false, true) }  // \t
+        98 => { out.push_byte(8); return (i + 2, false, true) }   // \b
+        102 => { out.push_byte(12); return (i + 2, false, true) } // \f
+        118 => { out.push_byte(11); return (i + 2, false, true) } // \v
+        92 => { out.push_byte(92); return (i + 2, false, true) }  // \\
+        39 => { out.push_byte(39); return (i + 2, false, true) }  // \'
+        34 => { out.push_byte(34); return (i + 2, false, true) }  // \"
+        120 => { // \xHH
+            if i + 3 < n && is_ascii_hex(bytes[i + 2]) && is_ascii_hex(bytes[i + 3]) {
+                let cp = (hex_val(bytes[i + 2]) << 4) | hex_val(bytes[i + 3])
+                push_codepoint(mut out, cp)
+                return (i + 4, false, true)
+            }
+            if allow_invalid {
+                return (i + 2, false, false)
+            }
+            fail lex_err(lex, i, i + 2, "Invalid hexadecimal escape sequence")
+        }
+        117 => { // \uHHHH or \u{H+}
+            let res: Result<(u32, u64), ParseError> = try read_unicode_escape(lex, bytes, i)
+            match res {
+                .Ok(pair) => {
+                    let cp = pair.0
+                    let next_i = pair.1
+                    // Combine UTF-16 surrogate pair `\uD800..\uDBFF` followed by `\uDC00..\uDFFF`.
+                    if cp >= 0xD800 && cp <= 0xDBFF
+                        && next_i + 1 < n && bytes[next_i] == 92 && bytes[next_i + 1] == 117 {
+                        let res2: Result<(u32, u64), ParseError> = try read_unicode_escape(lex, bytes, next_i)
+                        if res2 is .Ok(pair2) {
+                            let lo = pair2.0
+                            if lo >= 0xDC00 && lo <= 0xDFFF {
+                                let combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                                push_codepoint(mut out, combined)
+                                return (pair2.1, false, true)
+                            }
+                        }
+                    }
+                    push_codepoint(mut out, cp)
+                    return (next_i, false, true)
+                }
+                .Err(e) => {
+                    if allow_invalid {
+                        return (i + 2, false, false)
+                    }
+                    fail e
+                }
+            }
+        }
+        48 => { // \0 or legacy octal \0N
+            if i + 2 < n && is_ascii_digit(bytes[i + 2]) {
+                if allow_invalid {
+                    return (i + 2, true, false)
+                }
+                // Legacy octal escape starting with 0
+                if bytes[i + 2] <= 55 {
+                    let val: u32 = (bytes[i + 2] - 48).to_u32()
+                    let j = i + 3
+                    if j < n && bytes[j] >= 48 && bytes[j] <= 55 {
+                        val = (val << 3) | (bytes[j] - 48).to_u32()
+                        j += 1
+                    }
+                    push_codepoint(mut out, val)
+                    return (j, true, true)
+                } else {
+                    // \08 or \09: NUL followed by 8/9 in sloppy mode, still legacy octal!
+                    out.push_byte(0)
+                    return (i + 2, true, true)
+                }
+            }
+            out.push_byte(0)
+            return (i + 2, false, true)
+        }
+        49 | 50 | 51 | 52 | 53 | 54 | 55 => { // \1..\7 legacy octal
+            if allow_invalid {
+                return (i + 2, true, false)
+            }
+            let val: u32 = (c - 48).to_u32()
+            let j = i + 2
+            if j < n && bytes[j] >= 48 && bytes[j] <= 55 {
+                let next_val = (val << 3) | (bytes[j] - 48).to_u32()
+                if next_val <= 255 {
+                    val = next_val
+                    j += 1
+                    if j < n && bytes[j] >= 48 && bytes[j] <= 55 {
+                        let next_val2 = (val << 3) | (bytes[j] - 48).to_u32()
+                        if next_val2 <= 255 {
+                            val = next_val2
+                            j += 1
+                        }
+                    }
+                }
+            }
+            push_codepoint(mut out, val)
+            return (j, true, true)
+        }
+        56 | 57 => { // \8, \9 (NonOctalDecimalEscapeSequence — forbidden in strict/templates)
+            if allow_invalid {
+                return (i + 2, true, false)
+            }
+            out.push_byte(c)
+            return (i + 2, true, true)
+        }
+        _ => {
+            if c < 0x80 {
+                out.push_byte(c)
+                return (i + 2, false, true)
+            }
+            let (cp, step) = decode_utf8(bytes, i + 1)
+            push_codepoint(mut out, cp)
+            return (i + 1 + step, false, true)
+        }
+    }
+}
+
+priv fn push_utf16_cp(mut units: Vec<u16>, cp: u32) {
+    if cp <= 0xFFFF {
+        units.push(cp.to_u16())
+    } else if cp <= 0x10FFFF {
+        let adj = cp - 0x10000
+        units.push((0xD800 + (adj >> 10)).to_u16())
+        units.push((0xDC00 + (adj & 0x3FF)).to_u16())
+    }
+}
+
+priv fn push_utf8_bytes_as_utf16(mut units: Vec<u16>, bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let (cp, step) = decode_utf8(bytes, i)
+        push_utf16_cp(mut units, cp)
+        i += step
+    }
+}
+
+/// Scans a single- or double-quoted string literal.
+priv fn scan_string(mut lex: Lexer, start: u64, quote: u8, lt_before: bool) -> Token fails { ParseError } {
+    let bytes: [u8] = lex.src
+    let n = lex.len
+    let i = start + 1
+
+    // Fast path: scan until closing quote, backslash, or unescaped newline.
+    let fast_i = i
+    while fast_i < n {
+        let b = bytes[fast_i]
+        if b == quote {
+            let slice: view str = lex.src[i..fast_i]
+            let sbytes: [u8] = slice
+            let owned = std.text.from_utf8_slice(sbytes) ?? ""
+            lex.pos = fast_i + 1
+            let span = vein_core.Span.new(start.to_u32(), (fast_i + 1).to_u32())
+            let tok = Token.simple(.StrLit, span, lt_before)
+            tok.str_val = move owned
+            return tok
+        }
+        if b == 92 || b == 10 || b == 13 {
+            break
+        }
+        fast_i += 1
+    }
+
+    // Slow path: decode escapes into `Bytes`, preserving lossless UTF-16 if a lone surrogate is encountered!
+    let out = std.bytes.Bytes.with_capacity(32)
+    let has_escape = false
+    let legacy_octal = false
+    let has_lone_surrogate = false
+    let u16_buf: Vec<u16> = Vec.new()
+
+    while i < n {
+        let b = bytes[i]
+        if b == quote {
+            lex.pos = i + 1
+            let span = vein_core.Span.new(start.to_u32(), (i + 1).to_u32())
+            let tok = Token.simple(.StrLit, span, lt_before)
+            tok.str_val = out.into_str_lossy()
+            tok.has_escape = has_escape
+            tok.legacy_octal = legacy_octal
+            if has_lone_surrogate {
+                tok.utf16_units = .Some(move u16_buf)
+            }
+            return tok
+        }
+        if b == 10 || b == 13 {
+            fail lex_err(lex, start, i, "Unterminated string literal")
+        }
+        if b == 92 {
+            has_escape = true
+            // Check `\uHHHH` / `\u{...}` directly to detect unpaired surrogates losslessly
+            if i + 1 < n && bytes[i + 1] == 117 {
+                let pair = read_unicode_escape(lex, bytes, i)?
+                let cp = pair.0
+                let next_i = pair.1
+                if cp >= 0xD800 && cp <= 0xDBFF
+                    && next_i + 1 < n && bytes[next_i] == 92 && bytes[next_i + 1] == 117 {
+                    let res2: Result<(u32, u64), ParseError> = try read_unicode_escape(lex, bytes, next_i)
+                    if res2 is .Ok(pair2) {
+                        let lo = pair2.0
+                        if lo >= 0xDC00 && lo <= 0xDFFF {
+                            let combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                            push_codepoint(mut out, combined)
+                            if has_lone_surrogate {
+                                push_utf16_cp(mut u16_buf, combined)
+                            }
+                            i = pair2.1
+                            continue
+                        }
+                    }
+                }
+                if cp >= 0xD800 && cp <= 0xDFFF {
+                    if !has_lone_surrogate {
+                        has_lone_surrogate = true
+                        push_utf8_bytes_as_utf16(mut u16_buf, out.view_of())
+                    }
+                    u16_buf.push(cp.to_u16())
+                } else if has_lone_surrogate {
+                    push_utf16_cp(mut u16_buf, cp)
+                }
+                push_codepoint(mut out, cp)
+                i = next_i
+                continue
+            }
+            let prev_len = out.len()
+            let esc = scan_escape_into(lex, bytes, i, mut out, false)?
+            if has_lone_surrogate && out.len() > prev_len {
+                let added = out.view_of()[prev_len..out.len()]
+                push_utf8_bytes_as_utf16(mut u16_buf, added)
+            }
+            i = esc.0
+            if esc.1 {
+                legacy_octal = true
+            }
+            continue
+        }
+        if b < 0x80 {
+            out.push_byte(b)
+            if has_lone_surrogate {
+                u16_buf.push(b.to_u16())
+            }
+            i += 1
+        } else {
+            let (cp, step) = decode_utf8(bytes, i)
+            for k in 0..step {
+                out.push_byte(bytes[i + k])
+            }
+            if has_lone_surrogate {
+                push_utf16_cp(mut u16_buf, cp)
+            }
+            i += step
+        }
+    }
+
+    fail lex_err(lex, start, n, "Unterminated string literal")
+}
+
+/// Scans template characters starting at `content_start` until `` ` `` or `${`.
+priv fn scan_template_body(
+    mut lex: Lexer,
+    start: u64,
+    content_start: u64,
+    is_head: bool,
+    lt_before: bool,
+) -> Token fails { ParseError } {
+    let bytes: [u8] = lex.src
+    let n = lex.len
+    let i = content_start
+    let raw = std.bytes.Bytes.with_capacity(32)
+    let cooked = std.bytes.Bytes.with_capacity(32)
+    let cooked_valid = true
+
+    while i < n {
+        let b = bytes[i]
+        if b == 96 { // '`'
+            lex.pos = i + 1
+            let kind = if is_head { TokenKind.TemplateNoSub } else { TokenKind.TemplateTail }
+            let span = vein_core.Span.new(start.to_u32(), (i + 1).to_u32())
+            let tok = Token.simple(kind, span, lt_before)
+            tok.raw_val = raw.into_str_lossy()
+            tok.str_val = if cooked_valid { cooked.into_str_lossy() } else { "" }
+            tok.cooked_valid = cooked_valid
+            return tok
+        }
+        if b == 36 && i + 1 < n && bytes[i + 1] == 123 { // '${'
+            lex.pos = i + 2
+            let kind = if is_head { TokenKind.TemplateHead } else { TokenKind.TemplateMiddle }
+            let span = vein_core.Span.new(start.to_u32(), (i + 2).to_u32())
+            let tok = Token.simple(kind, span, lt_before)
+            tok.raw_val = raw.into_str_lossy()
+            tok.str_val = if cooked_valid { cooked.into_str_lossy() } else { "" }
+            tok.cooked_valid = cooked_valid
+            return tok
+        }
+        // Normalize CR and CRLF to LF in both raw and cooked (ECMA-262 TRV/TV).
+        if b == 13 {
+            raw.push_byte(10)
+            if cooked_valid {
+                cooked.push_byte(10)
+            }
+            if i + 1 < n && bytes[i + 1] == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if b == 92 { // '\'
+            raw.push_byte(92)
+            if i + 1 < n {
+                let next_b = bytes[i + 1]
+                if next_b == 13 {
+                    raw.push_byte(10)
+                    let end_i = if i + 2 < n && bytes[i + 2] == 10 { i + 3 } else { i + 2 }
+                    i = end_i
+                    continue
+                }
+            }
+            let esc = scan_escape_into(lex, bytes, i, mut cooked, true)?
+            let next_i = esc.0
+            if !esc.2 {
+                cooked_valid = false
+            }
+            // Copy raw slice of escape (normalizing any \r\n inside).
+            let k = i + 1
+            while k < next_i {
+                if bytes[k] == 13 {
+                    raw.push_byte(10)
+                    if k + 1 < next_i && bytes[k + 1] == 10 {
+                        k += 2
+                    } else {
+                        k += 1
+                    }
+                } else {
+                    raw.push_byte(bytes[k])
+                    k += 1
+                }
+            }
+            i = next_i
+            continue
+        }
+        raw.push_byte(b)
+        if cooked_valid {
+            cooked.push_byte(b)
+        }
+        i += 1
+    }
+
+    fail lex_err(lex, start, n, "Unterminated template literal")
+}
+
+/// Scans the continuation of a template literal immediately after the closing `}` of `${...}`.
+pub fn Lexer.scan_template_tail(mut lex: Lexer, rbrace_start: u64) -> Token fails { ParseError } {
+    scan_template_body(mut lex, rbrace_start, lex.pos, false, false)?
+}
+
+/// Re-scans a `/` or `/=` token at `slash_pos` as an ES2024 regular expression literal.
+pub fn Lexer.rescan_regexp(mut lex: Lexer, slash_pos: u64, lt_before: bool) -> Token fails { ParseError } {
+    let bytes: [u8] = lex.src
+    let n = lex.len
+    if slash_pos >= n || bytes[slash_pos] != 47 {
+        fail lex_err(lex, slash_pos, slash_pos + 1, "Expected '/' to start regular expression")
+    }
+    let i = slash_pos + 1
+    let in_class = false
+    let closed = false
+
+    while i < n {
+        let b = bytes[i]
+        if b == 10 || b == 13 {
+            fail lex_err(lex, slash_pos, i, "Unterminated regular expression literal")
+        }
+        if b == 0xE2 && i + 2 < n && bytes[i + 1] == 0x80
+            && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+            fail lex_err(lex, slash_pos, i, "Unterminated regular expression literal")
+        }
+        if b == 92 { // '\'
+            i += 1
+            if i >= n || bytes[i] == 10 || bytes[i] == 13 {
+                fail lex_err(lex, slash_pos, i, "Unterminated regular expression escape")
+            }
+            if bytes[i] == 0xE2 && i + 2 < n && bytes[i + 1] == 0x80
+                && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+                fail lex_err(lex, slash_pos, i, "Unterminated regular expression escape")
+            }
+            i += 1
+            continue
+        }
+        if b == 91 { // '['
+            in_class = true
+            i += 1
+            continue
+        }
+        if b == 93 { // ']'
+            in_class = false
+            i += 1
+            continue
+        }
+        if b == 47 && !in_class { // '/'
+            closed = true
+            break
+        }
+        i += 1
+    }
+
+    if !closed {
+        fail lex_err(lex, slash_pos, n, "Unterminated regular expression literal")
+    }
+
+    let pat_slice: view str = lex.src[(slash_pos + 1)..i]
+    let pat_bytes: [u8] = pat_slice
+    let pattern = std.text.from_utf8_slice(pat_bytes) ?? ""
+
+    // Scan flags after closing `/`
+    let flag_start = i + 1
+    let j = flag_start
+    let seen_mask: u32 = 0
+    while j < n {
+        let b = bytes[j]
+        if !is_ascii_ident_continue(b) && b != 92 && b < 0x80 {
+            break
+        }
+        // Validate ES2024 regex flags: d g i m s u v y
+        let bit: u32 = match b {
+            100 => 1   // d
+            103 => 2   // g
+            105 => 4   // i
+            109 => 8   // m
+            115 => 16  // s
+            117 => 32  // u
+            118 => 64  // v
+            121 => 128 // y
+            _ => {
+                fail lex_err(lex, flag_start, j + 1, "Invalid regular expression flag")
+            }
+        }
+        if (seen_mask & bit) != 0 {
+            fail lex_err(lex, flag_start, j + 1, "Duplicate regular expression flag")
+        }
+        seen_mask = seen_mask | bit
+        j += 1
+    }
+    // `u` (32) and `v` (64) flags are mutually exclusive in ES2024.
+    if (seen_mask & 32) != 0 && (seen_mask & 64) != 0 {
+        fail lex_err(lex, flag_start, j, "Regular expression cannot have both 'u' and 'v' flags")
+    }
+
+    let flags_slice: view str = lex.src[flag_start..j]
+    let flags_bytes: [u8] = flags_slice
+    let flags = std.text.from_utf8_slice(flags_bytes) ?? ""
+
+    lex.pos = j
+    let span = vein_core.Span.new(slash_pos.to_u32(), j.to_u32())
+    let tok = Token.simple(.RegexLit, span, lt_before)
+    tok.str_val = move pattern
+    tok.raw_val = move flags
+    tok
+}
+
+/// Scans the next token from the input stream.
+pub fn Lexer.next_token(mut lex: Lexer, mut atoms: vein_core.AtomTable) -> Token fails { ParseError } {
+    let lt_before = skip_trivia(mut lex)?
+    let bytes: [u8] = lex.src
+    let n = lex.len
+    let i = lex.pos
+
+    if i >= n {
+        return Token.simple(.Eof, vein_core.Span.empty(n.to_u32()), lt_before)
+    }
+
+    let start = i
+    let b = bytes[i]
+
+    // Identifiers & keywords (ASCII fast path)
+    if is_ascii_ident_start(b) || b == 92 {
+        return scan_identifier(mut lex, mut atoms, start, lt_before, false)?
+    }
+
+    // Numeric literals
+    if is_ascii_digit(b) {
+        return scan_number(mut lex, start, lt_before)?
+    }
+
+    // String literals
+    if b == 34 || b == 39 { // '"' | '\''
+        return scan_string(mut lex, start, b, lt_before)?
+    }
+
+    // Template literals
+    if b == 96 { // '`'
+        return scan_template_body(mut lex, start, start + 1, true, lt_before)?
+    }
+
+    // Private identifiers `#ident`
+    if b == 35 { // '#'
+        lex.pos = i + 1
+        return scan_identifier(mut lex, mut atoms, start, lt_before, true)?
+    }
+
+    // Punctuators & operators
+    let b1: u8 = if i + 1 < n { bytes[i + 1] } else { 0 }
+    let b2: u8 = if i + 2 < n { bytes[i + 2] } else { 0 }
+    let b3: u8 = if i + 3 < n { bytes[i + 3] } else { 0 }
+
+    match b {
+        123 => { lex.pos = i + 1; return Token.simple(.LBrace, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+        125 => { lex.pos = i + 1; return Token.simple(.RBrace, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+        40 => { lex.pos = i + 1; return Token.simple(.LParen, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+        41 => { lex.pos = i + 1; return Token.simple(.RParen, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+        91 => { lex.pos = i + 1; return Token.simple(.LBracket, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+        93 => { lex.pos = i + 1; return Token.simple(.RBracket, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+        59 => { lex.pos = i + 1; return Token.simple(.Semi, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+        44 => { lex.pos = i + 1; return Token.simple(.Comma, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+        58 => { lex.pos = i + 1; return Token.simple(.Colon, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+        126 => { lex.pos = i + 1; return Token.simple(.Tilde, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before) }
+
+        46 => { // '.' | '...' | '.5'
+            if b1 == 46 && b2 == 46 {
+                lex.pos = i + 3
+                return Token.simple(.Spread, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+            }
+            if is_ascii_digit(b1) {
+                return scan_number(mut lex, start, lt_before)?
+            }
+            lex.pos = i + 1
+            return Token.simple(.Dot, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        63 => { // '?' | '?.' (not followed by digit) | '??' | '??='
+            if b1 == 63 {
+                if b2 == 61 {
+                    lex.pos = i + 3
+                    return Token.simple(.QuestionQuestionEq, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+                }
+                lex.pos = i + 2
+                return Token.simple(.QuestionQuestion, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            if b1 == 46 && !is_ascii_digit(b2) {
+                lex.pos = i + 2
+                return Token.simple(.QuestionDot, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Question, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        61 => { // '=' | '==' | '===' | '=>'
+            if b1 == 61 {
+                if b2 == 61 {
+                    lex.pos = i + 3
+                    return Token.simple(.EqEqEq, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+                }
+                lex.pos = i + 2
+                return Token.simple(.EqEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            if b1 == 62 {
+                lex.pos = i + 2
+                return Token.simple(.Arrow, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Eq, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        33 => { // '!' | '!=' | '!=='
+            if b1 == 61 {
+                if b2 == 61 {
+                    lex.pos = i + 3
+                    return Token.simple(.NotEqEq, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+                }
+                lex.pos = i + 2
+                return Token.simple(.NotEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Bang, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        60 => { // '<' | '<=' | '<<' | '<<='
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.LtEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            if b1 == 60 {
+                if b2 == 61 {
+                    lex.pos = i + 3
+                    return Token.simple(.ShlEq, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+                }
+                lex.pos = i + 2
+                return Token.simple(.Shl, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Lt, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        62 => { // '>' | '>=' | '>>' | '>>=' | '>>>' | '>>>='
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.GtEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            if b1 == 62 {
+                if b2 == 62 {
+                    if b3 == 61 {
+                        lex.pos = i + 4
+                        return Token.simple(.UShrEq, vein_core.Span.new(start.to_u32(), (i + 4).to_u32()), lt_before)
+                    }
+                    lex.pos = i + 3
+                    return Token.simple(.UShr, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+                }
+                if b2 == 61 {
+                    lex.pos = i + 3
+                    return Token.simple(.ShrEq, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+                }
+                lex.pos = i + 2
+                return Token.simple(.Shr, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Gt, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        43 => { // '+' | '++' | '+='
+            if b1 == 43 {
+                lex.pos = i + 2
+                return Token.simple(.PlusPlus, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.PlusEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Plus, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        45 => { // '-' | '--' | '-='
+            if b1 == 45 {
+                lex.pos = i + 2
+                return Token.simple(.MinusMinus, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.MinusEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Minus, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        42 => { // '*' | '*=' | '**' | '**='
+            if b1 == 42 {
+                if b2 == 61 {
+                    lex.pos = i + 3
+                    return Token.simple(.StarStarEq, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+                }
+                lex.pos = i + 2
+                return Token.simple(.StarStar, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.StarEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Star, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        47 => { // '/' | '/='
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.SlashEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Slash, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        37 => { // '%' | '%='
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.PercentEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Percent, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        38 => { // '&' | '&=' | '&&' | '&&='
+            if b1 == 38 {
+                if b2 == 61 {
+                    lex.pos = i + 3
+                    return Token.simple(.AmpAmpEq, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+                }
+                lex.pos = i + 2
+                return Token.simple(.AmpAmp, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.AmpEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Amp, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        124 => { // '|' | '|=' | '||' | '||='
+            if b1 == 124 {
+                if b2 == 61 {
+                    lex.pos = i + 3
+                    return Token.simple(.PipePipeEq, vein_core.Span.new(start.to_u32(), (i + 3).to_u32()), lt_before)
+                }
+                lex.pos = i + 2
+                return Token.simple(.PipePipe, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.PipeEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Pipe, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        94 => { // '^' | '^='
+            if b1 == 61 {
+                lex.pos = i + 2
+                return Token.simple(.CaretEq, vein_core.Span.new(start.to_u32(), (i + 2).to_u32()), lt_before)
+            }
+            lex.pos = i + 1
+            return Token.simple(.Caret, vein_core.Span.new(start.to_u32(), (i + 1).to_u32()), lt_before)
+        }
+
+        _ => {
+            if b >= 0x80 {
+                return scan_identifier(mut lex, mut atoms, start, lt_before, false)?
+            }
+            fail lex_err(lex, start, start + 1, "Unexpected character in input")
+        }
+    }
+}

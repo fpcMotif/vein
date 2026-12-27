@@ -1,0 +1,295 @@
+/// Unit & property tests for `vein_render`.
+namespace vein_render
+
+priv fn read_be_u32(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+test "SIMD opaque fill and straight-alpha blend match scalar bit-for-bit" {
+    let n: u64 = 29u64
+    let bg = vein_core.Color.rgba(40u8, 120u8, 210u8, 255u8)
+    let fg = vein_core.Color.rgba(220u8, 50u8, 30u8, 128u8)
+
+    let fb = Framebuffer.new(n.to_u32(), 1u32, vein_core.Color.black())
+    fill_span_opaque_simd(mut fb.pixels, 0u64, n, bg)
+    for x in 0u32..n.to_u32() {
+        assert fb.get_pixel(x, 0u32) == bg
+    }
+
+    fill_span_alpha_simd(mut fb.pixels, 0u64, n, fg)
+    let expected = vein_core.Color.blend_over(fg, bg)
+    for x in 0u32..n.to_u32() {
+        assert fb.get_pixel(x, 0u32) == expected
+    }
+
+    // Translucent destination fallback path
+    let dst_tr = vein_core.Color.rgba(10u8, 20u8, 30u8, 100u8)
+    let fb_tr = Framebuffer.new(10u32, 1u32, dst_tr)
+    fill_span_alpha_simd(mut fb_tr.pixels, 0u64, 10u64, fg)
+    let expected_tr = vein_core.Color.blend_over(fg, dst_tr)
+    for x in 0u32..10u32 {
+        assert fb_tr.get_pixel(x, 0u32) == expected_tr
+    }
+}
+
+test "property: SIMD alpha blend matches scalar Color.blend_over for arbitrary RGBA" (_seed: u64, mut t: std.Tape) {
+    let bg = vein_core.Color.rgba(
+        t.pick(256u64).to_u8()
+        t.pick(256u64).to_u8()
+        t.pick(256u64).to_u8()
+        255u8
+    )
+    let fg = vein_core.Color.rgba(
+        t.pick(256u64).to_u8()
+        t.pick(256u64).to_u8()
+        t.pick(256u64).to_u8()
+        t.pick(256u64).to_u8()
+    )
+    let width = t.pick(33u64).to_u32() + 1u32
+    let fb = Framebuffer.new(width, 1u32, bg)
+    fill_span_alpha_simd(mut fb.pixels, 0u64, width.to_u64(), fg)
+    let expected = vein_core.Color.blend_over(fg, bg)
+    for x in 0u32..width {
+        assert fb.get_pixel(x, 0u32) == expected
+    }
+}
+
+test "SIMD rgba_to_xrgb_row matches scalar packing" {
+    let px: Vec<u8> = []
+    for i in 0u32..19u32 {
+        px.push((i * 11u32).to_u8())
+        px.push((i * 7u32 + 3u32).to_u8())
+        px.push((i * 5u32 + 9u32).to_u8())
+        px.push(255u8)
+    }
+    let out: Vec<u32> = []
+    for _ in 0u32..19u32 {
+        out.push(0u32)
+    }
+    rgba_to_xrgb_row(px, mut out)
+    for i in 0u64..19u64 {
+        let at = i * 4u64
+        let exp = (px[at].to_u32() << 16u32) | (px[at + 1u64].to_u32() << 8u32) | px[at + 2u64].to_u32()
+        assert out[i] == exp
+    }
+}
+
+test "rounded rect SDF and nested clip stack" {
+    let dl = DisplayList.new()
+    dl.push_clip(vein_core.Rect.new(10.0, 10.0, 40.0, 40.0), [12.0, 12.0, 12.0, 12.0])
+    dl.fill_rect(vein_core.Rect.new(0.0, 0.0, 64.0, 64.0), vein_core.Color.rgb(0u8, 128u8, 0u8))
+    dl.pop_clip()
+
+    let fb = rasterize(dl, 64u32, 64u32, vein_core.Color.white())
+    assert fb.get_pixel(5u32, 5u32) == vein_core.Color.white()
+    assert fb.get_pixel(10u32, 10u32) == vein_core.Color.white()
+    assert fb.get_pixel(30u32, 30u32) == vein_core.Color.rgb(0u8, 128u8, 0u8)
+
+    // Direct FillRoundedRect
+    let dl2 = DisplayList.new()
+    dl2.fill_rounded_rect(
+        vein_core.Rect.new(4.0, 4.0, 40.0, 40.0)
+        [10.0, 10.0, 10.0, 10.0]
+        vein_core.Color.rgb(20u8, 80u8, 200u8)
+    )
+    let fb2 = rasterize(dl2, 48u32, 48u32, vein_core.Color.white())
+    assert fb2.get_pixel(4u32, 4u32) == vein_core.Color.white()
+    assert fb2.get_pixel(24u32, 24u32) == vein_core.Color.rgb(20u8, 80u8, 200u8)
+}
+
+test "group opacity layer compositing prevents child bleed-through" {
+    // Overlapping red (bottom) + blue (top) inside opacity: 0.5 over white -> 50% blue over white (127..128, 127..128, 255)
+    let dl = DisplayList.new()
+    dl.push_opacity(0.5)
+    dl.fill_rect(vein_core.Rect.new(0.0, 0.0, 20.0, 20.0), vein_core.Color.rgb(255u8, 0u8, 0u8))
+    dl.fill_rect(vein_core.Rect.new(0.0, 0.0, 20.0, 20.0), vein_core.Color.rgb(0u8, 0u8, 255u8))
+    dl.pop_opacity()
+
+    let fb = rasterize(dl, 20u32, 20u32, vein_core.Color.white())
+    let p = fb.get_pixel(10u32, 10u32)
+    assert p.r == p.g
+    assert p.b == 255u8
+    assert p.r >= 126u8 && p.r <= 129u8
+}
+
+test "per-side colored borders (sharp and rounded)" {
+    let dl = DisplayList.new()
+    let colors: [vein_core.Color; 4] = [
+        vein_core.Color.rgb(255u8, 0u8, 0u8)
+        vein_core.Color.rgb(0u8, 255u8, 0u8)
+        vein_core.Color.rgb(0u8, 0u8, 255u8)
+        vein_core.Color.rgb(255u8, 255u8, 0u8)
+    ]
+    dl.stroke_border(
+        vein_core.Rect.new(10.0, 10.0, 40.0, 40.0)
+        vein_core.Edges.all(4.0)
+        colors
+        [0.0, 0.0, 0.0, 0.0]
+    )
+    let fb = rasterize(dl, 64u32, 64u32, vein_core.Color.white())
+    assert fb.get_pixel(30u32, 11u32) == colors[0]
+    assert fb.get_pixel(48u32, 30u32) == colors[1]
+    assert fb.get_pixel(30u32, 48u32) == colors[2]
+    assert fb.get_pixel(11u32, 30u32) == colors[3]
+    assert fb.get_pixel(30u32, 30u32) == vein_core.Color.white()
+
+    // Rounded uniform border
+    let dl2 = DisplayList.new()
+    let g = vein_core.Color.rgb(0u8, 128u8, 0u8)
+    dl2.stroke_border(
+        vein_core.Rect.new(8.0, 8.0, 40.0, 40.0)
+        vein_core.Edges.all(4.0)
+        [g, g, g, g]
+        [10.0, 10.0, 10.0, 10.0]
+    )
+    let fb2 = rasterize(dl2, 56u32, 56u32, vein_core.Color.white())
+    assert fb2.get_pixel(8u32, 8u32) == vein_core.Color.white()
+    assert fb2.get_pixel(28u32, 9u32) == g
+    assert fb2.get_pixel(28u32, 28u32) == vein_core.Color.white()
+}
+
+test "linear gradient interpolation and box shadow blur" {
+    let dl = DisplayList.new()
+    let stops: Vec<GradientStop> = [
+        GradientStop.new(0.0, vein_core.Color.rgb(0u8, 0u8, 0u8))
+        GradientStop.new(1.0, vein_core.Color.rgb(255u8, 255u8, 255u8))
+    ]
+    dl.linear_gradient(vein_core.Rect.new(0.0, 0.0, 100.0, 20.0), 90.0, move stops)
+    let fb = rasterize(dl, 100u32, 20u32, vein_core.Color.white())
+    let left_px = fb.get_pixel(0u32, 10u32)
+    let mid_px = fb.get_pixel(50u32, 10u32)
+    let right_px = fb.get_pixel(99u32, 10u32)
+    assert left_px.r < 10u8
+    assert mid_px.r > 115u8 && mid_px.r < 140u8
+    assert right_px.r > 245u8
+
+    let dl2 = DisplayList.new()
+    dl2.box_shadow(
+        vein_core.Rect.new(20.0, 20.0, 20.0, 20.0)
+        6.0
+        6.0
+        4.0
+        0.0
+        vein_core.Color.rgba(0u8, 0u8, 0u8, 200u8)
+        false
+    )
+    let fb2 = rasterize(dl2, 64u32, 64u32, vein_core.Color.white())
+    assert fb2.get_pixel(30u32, 30u32) == vein_core.Color.white()
+    assert fb2.get_pixel(42u32, 42u32).r < 200u8
+}
+
+test "Ahem deterministic squares and built-in 8x16 bitmap font" {
+    assert measure_text_width("XXXXX", 16.0, true) == 80.0
+    assert measure_text_width("Hello", 16.0, false) == 40.0
+
+    let dl = DisplayList.new()
+    dl.text_run(4.0, 4.0, "A B", TextStyle.ahem(16.0, vein_core.Color.black()))
+    let fb = rasterize(dl, 64u32, 32u32, vein_core.Color.white())
+    assert fb.get_pixel(10u32, 10u32) == vein_core.Color.black()
+    assert fb.get_pixel(28u32, 10u32) == vein_core.Color.white()
+    assert fb.get_pixel(44u32, 10u32) == vein_core.Color.black()
+
+    let dl_bmp = DisplayList.new()
+    dl_bmp.text_run(2.0, 2.0, "Hi!", TextStyle.bold(16.0, vein_core.Color.rgb(10u8, 20u8, 30u8)))
+    let fb_bmp = rasterize(dl_bmp, 48u32, 24u32, vein_core.Color.white())
+    let inked: u32 = 0
+    for y in 2u32..18u32 {
+        for x in 2u32..30u32 {
+            if fb_bmp.get_pixel(x, y) != vein_core.Color.white() {
+                inked += 1u32
+            }
+        }
+    }
+    assert inked > 20u32
+}
+
+test "hit_test reverse paint order with clips and dump_display_list" {
+    let dl = DisplayList.new()
+    dl.hit_region(vein_core.Rect.new(0.0, 0.0, 100.0, 100.0), 1u32)
+    dl.push_clip(vein_core.Rect.new(10.0, 10.0, 30.0, 30.0), [0.0, 0.0, 0.0, 0.0])
+    dl.hit_region(vein_core.Rect.new(0.0, 0.0, 100.0, 100.0), 2u32)
+    dl.pop_clip()
+    dl.fill_rect(vein_core.Rect.new(10.0, 10.0, 20.0, 20.0), vein_core.Color.rgb(255u8, 0u8, 0u8))
+
+    assert hit_test(dl, 20.0, 20.0) == .Some(2u32)
+    assert hit_test(dl, 60.0, 60.0) == .Some(1u32)
+    assert hit_test(dl, 150.0, 150.0) == .None
+
+    let dump = dump_display_list(dl)
+    assert dump.contains("PushClip [10,10 30x30]")
+    assert dump.contains("HitRegion [0,0 100x100] node=2")
+    assert dump.contains("FillRect [10,10 20x20] rgba(255,0,0,255)")
+}
+
+test "PNG and PPM encoding with CRC32 and deflate inflate round-trip" {
+    let fb = Framebuffer.new(4u32, 3u32, vein_core.Color.rgb(10u8, 20u8, 30u8))
+    fb.set_pixel(1u32, 1u32, vein_core.Color.rgba(255u8, 128u8, 64u8, 200u8))
+
+    let png = encode_png(fb)
+    assert png.len() > 50u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    assert png[4] == 13u8 && png[5] == 10u8 && png[6] == 26u8 && png[7] == 10u8
+
+    let pos: u64 = 8u64
+    let saw_ihdr = false
+    let saw_idat = false
+    let saw_iend = false
+    while pos + 12u64 <= png.len() {
+        let clen = read_be_u32(png, pos).to_u64()
+        let tag_start = pos + 4u64
+        let data_start = pos + 8u64
+        let crc_off = data_start + clen
+        let stored_crc = read_be_u32(png, crc_off)
+        let calc_crc = vein_core.crc32(png[tag_start..crc_off])
+        assert stored_crc == calc_crc
+
+        if png[tag_start] == 73u8 && png[tag_start + 1u64] == 72u8 {
+            saw_ihdr = true
+            assert clen == 13u64
+            assert read_be_u32(png, data_start) == 4u32
+            assert read_be_u32(png, data_start + 4u64) == 3u32
+            assert png[data_start + 8u64] == 8u8 && png[data_start + 9u64] == 6u8
+        } else if png[tag_start] == 73u8 && png[tag_start + 1u64] == 68u8 {
+            saw_idat = true
+            assert clen >= 6u64
+            assert (png[data_start] & 0x0Fu8) == 8u8
+            let raw_deflate = png[data_start + 2u64..crc_off - 4u64]
+            let inflated_opt: Option<Vec<u8>> = try std.compress.deflate.inflate(
+                raw_deflate
+                std.compress.deflate.Options.default()
+            )
+            let .Some(scanlines) = inflated_opt else {
+                assert false
+                return
+            }
+            assert scanlines.len() == 51u64
+            assert scanlines[17] == 0u8
+            assert scanlines[22] == 255u8 && scanlines[23] == 128u8 && scanlines[24] == 64u8 && scanlines[25] == 200u8
+        } else if png[tag_start] == 73u8 && png[tag_start + 1u64] == 69u8 {
+            saw_iend = true
+            assert clen == 0u64
+        }
+        pos = crc_off + 4u64
+    }
+    assert saw_ihdr && saw_idat && saw_iend
+
+    let ppm = encode_ppm(fb)
+    let expected_hdr = "P6\n4 3\n255\n"
+    let hbytes: [u8] = expected_hdr
+    assert ppm.len() == hbytes.len() + 4u64 * 3u64 * 3u64
+    assert ppm[0] == 80u8 && ppm[1] == 54u8
+}
+
+test "diff_framebuffers detects exact match and single-pixel delta" {
+    let a = Framebuffer.new(8u32, 8u32, vein_core.Color.white())
+    let b = Framebuffer.new(8u32, 8u32, vein_core.Color.white())
+    let d1 = diff_framebuffers(a, b)
+    assert d1.matched && d1.diff_pixels == 0u64 && d1.max_channel_diff == 0u8
+
+    b.set_pixel(3u32, 3u32, vein_core.Color.rgb(255u8, 250u8, 255u8))
+    let d2 = diff_framebuffers(a, b)
+    assert !d2.matched && d2.diff_pixels == 1u64 && d2.max_channel_diff == 5u8
+}

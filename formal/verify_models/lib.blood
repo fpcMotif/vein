@@ -1,0 +1,7 @@
+/// Pure-Blood executable finite-state formal models (mirroring `formal/tla/*.tla`)
+/// verified exhaustively via Blood's `verify` model checker (`explore`, `liveness`, `breaks`).
+namespace vein_formal_models
+
+pub fn model_count() -> u32 {
+    5
+}

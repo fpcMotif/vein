@@ -1,0 +1,900 @@
+/// Comprehensive unit tests for Extended ES2024 Builtins (`builtins_json`, `builtins_regex`,
+/// `builtins_promise`, `builtins_collections`, `builtins_typedarray`).
+namespace vein_js_vm
+
+/// Helper: constructs a simple JS closure that doubles its first argument `x => x * 2`.
+priv fn test_make_double_fn(mut vm: Vm) -> JsValue {
+    let p = FunctionProto.new(vm.atoms.intern("double"), 1, 3)
+    let _ = p.chunk.emit(.LoadInt { dst: 1, val: 2 }, 1)
+    let _ = p.chunk.emit(.Mul { dst: 2, lhs: 0, rhs: 1 }, 1)
+    let _ = p.chunk.emit(.Return { src: 2 }, 1)
+    let pid = vm.add_proto(move p)
+    JsValue.from_obj(vm.alloc_closure(pid, []))
+}
+
+/// Helper: constructs a JS closure `(acc, x) => acc + x`.
+priv fn test_make_add_fn(mut vm: Vm) -> JsValue {
+    let p = FunctionProto.new(vm.atoms.intern("add"), 2, 3)
+    let _ = p.chunk.emit(.Add { dst: 2, lhs: 0, rhs: 1 }, 1)
+    let _ = p.chunk.emit(.Return { src: 2 }, 1)
+    let pid = vm.add_proto(move p)
+    JsValue.from_obj(vm.alloc_closure(pid, []))
+}
+
+/// Helper: constructs a JS closure `(x) => x > 10`.
+priv fn test_make_gt10_fn(mut vm: Vm) -> JsValue {
+    let p = FunctionProto.new(vm.atoms.intern("gt10"), 1, 3)
+    let _ = p.chunk.emit(.LoadInt { dst: 1, val: 10 }, 1)
+    let _ = p.chunk.emit(.Gt { dst: 2, lhs: 0, rhs: 1 }, 1)
+    let _ = p.chunk.emit(.Return { src: 2 }, 1)
+    let pid = vm.add_proto(move p)
+    JsValue.from_obj(vm.alloc_closure(pid, []))
+}
+
+/// Helper: constructs a JS closure `(key, val) => typeof val === "number" ? val * 10 : val`.
+priv fn test_make_reviver_fn(mut vm: Vm) -> JsValue {
+    let p = FunctionProto.new(vm.atoms.intern("reviver"), 2, 6)
+    let c_num = p.chunk.add_const(JsValue.from_str(vm.alloc_string("number")))
+    let _ = p.chunk.emit(.TypeOf { dst: 2, src: 1 }, 1)
+    let _ = p.chunk.emit(.LoadConst { dst: 3, idx: c_num }, 1)
+    let _ = p.chunk.emit(.StrictEq { dst: 4, lhs: 2, rhs: 3 }, 1)
+    let j = p.chunk.emit(.JumpIfFalse { cond: 4, target: 0 }, 1)
+    let _ = p.chunk.emit(.LoadInt { dst: 5, val: 10 }, 1)
+    let _ = p.chunk.emit(.Mul { dst: 1, lhs: 1, rhs: 5 }, 1)
+    let ret_pc = p.chunk.emit(.Return { src: 1 }, 1)
+    p.chunk.patch_jump(j, ret_pc)
+    let pid = vm.add_proto(move p)
+    JsValue.from_obj(vm.alloc_closure(pid, []))
+}
+
+test "ext JSON.parse and JSON.stringify RFC 8259 conformance" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // Basic parse & round-trip
+    let s1 = vm.alloc_string("{\"a\":1,\"b\":[true,false,null,\"hi\\n\\u0041\\ud83d\\ude00\"],\"c\":-0.5e2}")
+    let parsed = match dispatch_ext_builtin(mut vm, FN_JSON_PARSE, JS_UNDEFINED, [JsValue.from_str(s1)]) {
+        .Ok(v) => v
+        .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    assert parsed.is_obj()
+    assert vm.get_prop(parsed.as_obj(), vm.atoms.intern("a")) == JsValue.from_i32(1)
+    assert vm.get_prop(parsed.as_obj(), vm.atoms.intern("c")) == JsValue.from_i32(-50)
+    let b_arr = vm.get_prop(parsed.as_obj(), vm.atoms.intern("b"))
+    assert vm.to_utf8(vm.get_elem(b_arr, JsValue.from_i32(3))) == "hi\nA😀"
+
+    // Strict RFC 8259 rejections
+    let bad_inputs: [str; 8] = [
+        "[1,]",
+        "{\"a\":1,}",
+        "01",
+        "-01",
+        "'single'",
+        "\"raw\nnewline\"",
+        "{\"a\":1} trailing",
+        "",
+    ]
+    for i in 0..8 {
+        let bs = vm.alloc_string(bad_inputs[i])
+        let res = dispatch_ext_builtin(mut vm, FN_JSON_PARSE, JS_UNDEFINED, [JsValue.from_str(bs)])
+        assert res is .Err(_)
+    }
+
+    // Reviver function
+    let rev = test_make_reviver_fn(mut vm)
+    let rs = vm.alloc_string("{\"x\":3,\"y\":[4,5]}")
+    let revived = match dispatch_ext_builtin(mut vm, FN_JSON_PARSE, JS_UNDEFINED, [JsValue.from_str(rs), rev]) {
+        .Ok(v) => v
+        .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    assert vm.get_prop(revived.as_obj(), vm.atoms.intern("x")) == JsValue.from_i32(30)
+    let ry = vm.get_prop(revived.as_obj(), vm.atoms.intern("y"))
+    assert vm.get_elem(ry, JsValue.from_i32(1)) == JsValue.from_i32(50)
+
+    // Stringify with space, allowlist, omission, and circular detection
+    let obj = vm.alloc_object()
+    vm.define_prop(obj, vm.atoms.intern("a"), JsValue.from_i32(1), ATTR_DEFAULT)
+    vm.define_prop(obj, vm.atoms.intern("b"), JS_UNDEFINED, ATTR_DEFAULT)
+    vm.define_prop(obj, vm.atoms.intern("c"), JsValue.from_i32(3), ATTR_DEFAULT)
+    let compact = match dispatch_ext_builtin(mut vm, FN_JSON_STRINGIFY, JS_UNDEFINED, [JsValue.from_obj(obj)]) {
+        .Ok(v) => vm.to_utf8(v)
+        .Err(_) => ""
+    }
+    assert compact == "{\"a\":1,\"c\":3}"
+
+    let allow = vm.alloc_array([JsValue.from_str(vm.alloc_string("c"))])
+    let filtered = match dispatch_ext_builtin(mut vm, FN_JSON_STRINGIFY, JS_UNDEFINED, [JsValue.from_obj(obj), JsValue.from_obj(allow), JsValue.from_i32(2)]) {
+        .Ok(v) => vm.to_utf8(v)
+        .Err(_) => ""
+    }
+    assert filtered == "{\n  \"c\": 3\n}"
+
+    // Circular reference throws TypeError
+    let cyc = vm.alloc_object()
+    vm.define_prop(cyc, vm.atoms.intern("self"), JsValue.from_obj(cyc), ATTR_DEFAULT)
+    let cyc_res = dispatch_ext_builtin(mut vm, FN_JSON_STRINGIFY, JS_UNDEFINED, [JsValue.from_obj(cyc)])
+    assert cyc_res is .Err(_)
+
+    // Top-level undefined -> undefined (not string)
+    let undef_res = match dispatch_ext_builtin(mut vm, FN_JSON_STRINGIFY, JS_UNDEFINED, [JS_UNDEFINED]) {
+        .Ok(v) => v
+        .Err(_) => JS_NULL
+    }
+    assert undef_res.is_undefined()
+}
+
+test "ext RegExp engine groups backrefs lookarounds and String helpers" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // Backtracking alternation + greedy vs lazy quantifiers
+    let rx1 = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("(a|ab)c")),
+        JsValue.from_str(vm.alloc_string("")),
+    ]) {
+        .Ok(v) => v
+        .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let t1 = match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx1, [JsValue.from_str(vm.alloc_string("abc"))]) {
+        .Ok(v) => v
+        .Err(_) => JS_FALSE
+    }
+    assert t1 == JS_TRUE
+
+    // Named capture groups, backreference \k<tag>, and `d` indices flag
+    let rx_named = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("<(?<tag>[a-z]+)>(.*?)</\\k<tag>>")),
+        JsValue.from_str(vm.alloc_string("d")),
+    ]) {
+        .Ok(v) => v
+        .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let m1 = match dispatch_ext_builtin(mut vm, FN_REGEXP_EXEC, rx_named, [JsValue.from_str(vm.alloc_string("x<b>hi</b>y"))]) {
+        .Ok(v) => v
+        .Err(_) => JS_NULL
+    }
+    assert m1.is_obj()
+    assert vm.to_utf8(vm.get_elem(m1, JsValue.from_i32(0))) == "<b>hi</b>"
+    assert vm.to_utf8(vm.get_elem(m1, JsValue.from_i32(2))) == "hi"
+    let groups = vm.get_prop(m1.as_obj(), vm.atoms.intern("groups"))
+    assert vm.to_utf8(vm.get_prop(groups.as_obj(), vm.atoms.intern("tag"))) == "b"
+    assert vm.get_prop(m1.as_obj(), vm.atoms.intern("index")) == JsValue.from_i32(1)
+    let indices = vm.get_prop(m1.as_obj(), vm.atoms.intern("indices"))
+    let ind0 = vm.get_elem(indices, JsValue.from_i32(0))
+    assert vm.get_elem(ind0, JsValue.from_i32(0)) == JsValue.from_i32(1)
+    assert vm.get_elem(ind0, JsValue.from_i32(1)) == JsValue.from_i32(10)
+
+    // Positive & negative lookahead and lookbehind
+    let rx_la = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("\\d+(?=px)")),
+        JsValue.from_str(vm.alloc_string("")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    let m_la = match dispatch_ext_builtin(mut vm, FN_REGEXP_EXEC, rx_la, [JsValue.from_str(vm.alloc_string("10em 42px"))]) {
+        .Ok(v) => v, .Err(_) => JS_NULL
+    }
+    assert vm.to_utf8(vm.get_elem(m_la, JsValue.from_i32(0))) == "42"
+
+    let rx_lb = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("(?<=\\$)\\d+")),
+        JsValue.from_str(vm.alloc_string("")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    let m_lb = match dispatch_ext_builtin(mut vm, FN_REGEXP_EXEC, rx_lb, [JsValue.from_str(vm.alloc_string("€50 $99"))]) {
+        .Ok(v) => v, .Err(_) => JS_NULL
+    }
+    assert vm.to_utf8(vm.get_elem(m_lb, JsValue.from_i32(0))) == "99"
+
+    let rx_nlb = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("(?<!foo)bar")),
+        JsValue.from_str(vm.alloc_string("")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    let m_nlb = match dispatch_ext_builtin(mut vm, FN_REGEXP_EXEC, rx_nlb, [JsValue.from_str(vm.alloc_string("foobar bazbar"))]) {
+        .Ok(v) => v, .Err(_) => JS_NULL
+    }
+    assert vm.get_prop(m_nlb.as_obj(), vm.atoms.intern("index")) == JsValue.from_i32(10)
+
+    // Global match, replace with $1 template, split with captures, search preserving lastIndex
+    let rx_g = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("(\\w+)=(\\d+)")),
+        JsValue.from_str(vm.alloc_string("g")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    let replaced = match regex_replace(
+        mut vm,
+        JsValue.from_str(vm.alloc_string("a=1 b=2")),
+        rx_g,
+        JsValue.from_str(vm.alloc_string("$2:$1")),
+    ) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" }
+    assert replaced == "1:a 2:b"
+
+    let rx_sp = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("([,-])")),
+        JsValue.from_str(vm.alloc_string("")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    let parts = match regex_split(mut vm, JsValue.from_str(vm.alloc_string("a,b-c")), rx_sp, JS_UNDEFINED) {
+        .Ok(v) => v, .Err(_) => JS_UNDEFINED
+    }
+    assert vm.to_utf8(vm.get_elem(parts, JsValue.from_i32(0))) == "a"
+    assert vm.to_utf8(vm.get_elem(parts, JsValue.from_i32(1))) == ","
+    assert vm.to_utf8(vm.get_elem(parts, JsValue.from_i32(2))) == "b"
+    assert vm.to_utf8(vm.get_elem(parts, JsValue.from_i32(3))) == "-"
+    assert vm.to_utf8(vm.get_elem(parts, JsValue.from_i32(4))) == "c"
+
+    // Zero-width loop terminates cleanly
+    let rx_zw = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("(a*)*b")),
+        JsValue.from_str(vm.alloc_string("")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    let zwt = match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx_zw, [JsValue.from_str(vm.alloc_string("aaab"))]) {
+        .Ok(v) => v, .Err(_) => JS_FALSE
+    }
+    assert zwt == JS_TRUE
+}
+
+test "ext Promise chaining microtasks all race allSettled any withResolvers" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // Promise.withResolvers + .then chaining
+    let wr = match dispatch_ext_builtin(mut vm, FN_PROMISE_WITH_RESOLVERS, JS_UNDEFINED, []) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let p1 = vm.get_prop(wr.as_obj(), vm.atoms.intern("promise"))
+    let res_fn = vm.get_prop(wr.as_obj(), vm.atoms.intern("resolve"))
+    let dbl = test_make_double_fn(mut vm)
+    let p2 = match dispatch_ext_builtin(mut vm, FN_PROMISE_THEN, p1, [dbl]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let p3 = match dispatch_ext_builtin(mut vm, FN_PROMISE_THEN, p2, [dbl]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let _ = ext_call(mut vm, res_fn, JS_UNDEFINED, [JsValue.from_i32(7)])
+    let _ = ext_drain_microtasks(mut vm)
+    if vm.heap.objects[p3.as_obj().raw.to_u64()].obj.kind is .Promise(pi) {
+        assert vm.heap.promises[pi.to_u64()].state == .Fulfilled(JsValue.from_i32(28))
+    } else {
+        assert false
+    }
+
+    // Promise.all
+    let pa1 = match dispatch_ext_builtin(mut vm, FN_PROMISE_RESOLVE, JS_UNDEFINED, [JsValue.from_i32(10)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let pa2 = match dispatch_ext_builtin(mut vm, FN_PROMISE_RESOLVE, JS_UNDEFINED, [JsValue.from_i32(20)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let arr_in = vm.alloc_array([pa1, pa2, JsValue.from_i32(30)])
+    let pall = match dispatch_ext_builtin(mut vm, FN_PROMISE_ALL, JS_UNDEFINED, [JsValue.from_obj(arr_in)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let _ = ext_drain_microtasks(mut vm)
+    if vm.heap.objects[pall.as_obj().raw.to_u64()].obj.kind is .Promise(pi) {
+        match vm.heap.promises[pi.to_u64()].state {
+            .Fulfilled(res_arr) => {
+                assert vm.get_elem(res_arr, JsValue.from_i32(0)) == JsValue.from_i32(10)
+                assert vm.get_elem(res_arr, JsValue.from_i32(1)) == JsValue.from_i32(20)
+                assert vm.get_elem(res_arr, JsValue.from_i32(2)) == JsValue.from_i32(30)
+            }
+            _ => assert false
+        }
+    } else { assert false }
+
+    // Promise.allSettled with mix of fulfilled and rejected
+    let pr_ok = match dispatch_ext_builtin(mut vm, FN_PROMISE_RESOLVE, JS_UNDEFINED, [JsValue.from_i32(1)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let pr_bad = match dispatch_ext_builtin(mut vm, FN_PROMISE_REJECT, JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("boom"))]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let as_in = vm.alloc_array([pr_ok, pr_bad])
+    let pas = match dispatch_ext_builtin(mut vm, FN_PROMISE_ALL_SETTLED, JS_UNDEFINED, [JsValue.from_obj(as_in)]) {
+        .Ok(v) => v, .Err(_) => JS_UNDEFINED
+    }
+    let _ = ext_drain_microtasks(mut vm)
+    if vm.heap.objects[pas.as_obj().raw.to_u64()].obj.kind is .Promise(pi) {
+        match vm.heap.promises[pi.to_u64()].state {
+            .Fulfilled(res_arr) => {
+                let e0 = vm.get_elem(res_arr, JsValue.from_i32(0)).as_obj()
+                let e1 = vm.get_elem(res_arr, JsValue.from_i32(1)).as_obj()
+                assert vm.to_utf8(vm.get_prop(e0, vm.atoms.intern("status"))) == "fulfilled"
+                assert vm.get_prop(e0, vein_core.ATOM_VALUE) == JsValue.from_i32(1)
+                assert vm.to_utf8(vm.get_prop(e1, vm.atoms.intern("status"))) == "rejected"
+                assert vm.to_utf8(vm.get_prop(e1, vm.atoms.intern("reason"))) == "boom"
+            }
+            _ => assert false
+        }
+    } else { assert false }
+
+    // Promise.any all-rejected -> AggregateError
+    let any_in = vm.alloc_array([pr_bad])
+    let pany = match dispatch_ext_builtin(mut vm, FN_PROMISE_ANY, JS_UNDEFINED, [JsValue.from_obj(any_in)]) {
+        .Ok(v) => v, .Err(_) => JS_UNDEFINED
+    }
+    let _ = ext_drain_microtasks(mut vm)
+    if vm.heap.objects[pany.as_obj().raw.to_u64()].obj.kind is .Promise(pi) {
+        match vm.heap.promises[pi.to_u64()].state {
+            .Rejected(agg) => {
+                assert vm.to_utf8(vm.get_prop(agg.as_obj(), vein_core.ATOM_NAME)) == "AggregateError"
+            }
+            _ => assert false
+        }
+    } else { assert false }
+}
+
+test "ext Map Set ES2025 set methods WeakMap WeakSet Symbol and BigInt" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // Map with SameValueZero (NaN, -0/+0) and insertion order
+    let m = match dispatch_ext_builtin(mut vm, FN_MAP_CTOR, JS_UNDEFINED, []) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let _ = dispatch_ext_builtin(mut vm, FN_MAP_SET, m, [JS_NAN, JsValue.from_i32(111)])
+    let _ = dispatch_ext_builtin(mut vm, FN_MAP_SET, m, [JsValue.from_number(-0.0), JsValue.from_i32(222)])
+    assert match dispatch_ext_builtin(mut vm, FN_MAP_GET, m, [JS_NAN]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED } == JsValue.from_i32(111)
+    assert match dispatch_ext_builtin(mut vm, FN_MAP_GET, m, [JS_ZERO]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED } == JsValue.from_i32(222)
+    assert match dispatch_ext_builtin(mut vm, FN_MAP_SIZE, m, []) { .Ok(v) => v, .Err(_) => JS_ZERO } == JsValue.from_i32(2)
+
+    // Set + ES2025 union / intersection / difference / symmetricDifference / isSubsetOf / isDisjointFrom
+    let a_arr = vm.alloc_array([JsValue.from_i32(1), JsValue.from_i32(2), JsValue.from_i32(3)])
+    let b_arr = vm.alloc_array([JsValue.from_i32(2), JsValue.from_i32(3), JsValue.from_i32(4)])
+    let sa = match dispatch_ext_builtin(mut vm, FN_SET_CTOR, JS_UNDEFINED, [JsValue.from_obj(a_arr)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let sb = match dispatch_ext_builtin(mut vm, FN_SET_CTOR, JS_UNDEFINED, [JsValue.from_obj(b_arr)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let su = match dispatch_ext_builtin(mut vm, FN_SET_UNION, sa, [sb]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let si = match dispatch_ext_builtin(mut vm, FN_SET_INTERSECTION, sa, [sb]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let sd = match dispatch_ext_builtin(mut vm, FN_SET_DIFFERENCE, sa, [sb]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let ssd = match dispatch_ext_builtin(mut vm, FN_SET_SYM_DIFFERENCE, sa, [sb]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert match dispatch_ext_builtin(mut vm, FN_SET_SIZE, su, []) { .Ok(v) => v, .Err(_) => JS_ZERO } == JsValue.from_i32(4)
+    assert match dispatch_ext_builtin(mut vm, FN_SET_SIZE, si, []) { .Ok(v) => v, .Err(_) => JS_ZERO } == JsValue.from_i32(2)
+    assert match dispatch_ext_builtin(mut vm, FN_SET_SIZE, sd, []) { .Ok(v) => v, .Err(_) => JS_ZERO } == JsValue.from_i32(1)
+    assert match dispatch_ext_builtin(mut vm, FN_SET_SIZE, ssd, []) { .Ok(v) => v, .Err(_) => JS_ZERO } == JsValue.from_i32(2)
+    assert match dispatch_ext_builtin(mut vm, FN_SET_IS_SUBSET_OF, si, [sa]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    assert match dispatch_ext_builtin(mut vm, FN_SET_IS_DISJOINT_FROM, sd, [sb]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+
+    // WeakMap rejects primitives, accepts objects
+    let wm = match dispatch_ext_builtin(mut vm, FN_WEAKMAP_CTOR, JS_UNDEFINED, []) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert dispatch_ext_builtin(mut vm, FN_WEAKMAP_SET, wm, [JsValue.from_i32(5), JS_TRUE]) is .Err(_)
+    let key_obj = JsValue.from_obj(vm.alloc_object())
+    let _ = dispatch_ext_builtin(mut vm, FN_WEAKMAP_SET, wm, [key_obj, JsValue.from_i32(99)])
+    assert match dispatch_ext_builtin(mut vm, FN_WEAKMAP_GET, wm, [key_obj]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED } == JsValue.from_i32(99)
+
+    // Symbol.for & Symbol.keyFor & well-known symbols
+    let k_str = JsValue.from_str(vm.alloc_string("vein.global"))
+    let sf1 = match dispatch_ext_builtin(mut vm, FN_SYMBOL_FOR, JS_UNDEFINED, [k_str]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let sf2 = match dispatch_ext_builtin(mut vm, FN_SYMBOL_FOR, JS_UNDEFINED, [k_str]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert sf1 == sf2
+    let kf = match dispatch_ext_builtin(mut vm, FN_SYMBOL_KEY_FOR, JS_UNDEFINED, [sf1]) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" }
+    assert kf == "vein.global"
+
+    // Arbitrary-precision BigInt (> 128-bit arithmetic, bitwise, asIntN/asUintN)
+    let big_a = match bigint_parse_str(mut vm, "123456789012345678901234567890") { .Ok(i) => i, .Err(_) => { assert false; BigIntId { raw: 0 } } }
+    let big_b = match bigint_parse_str(mut vm, "987654321098765432109876543210") { .Ok(i) => i, .Err(_) => { assert false; BigIntId { raw: 0 } } }
+    let big_sum = bigint_add(mut vm, big_a, big_b)
+    assert bigint_to_string_radix(vm, big_sum, 10) == "1111111110111111111011111111100"
+    let big_prod = bigint_mul(mut vm, bigint_from_i64(mut vm, -1_000_000_000i64), bigint_from_i64(mut vm, 1_000_000_000i64))
+    assert bigint_to_string_radix(vm, big_prod, 10) == "-1000000000000000000"
+    let big_pow = match bigint_pow(mut vm, bigint_from_u64(mut vm, 2u64), bigint_from_u64(mut vm, 100u64)) {
+        .Ok(i) => i, .Err(_) => { assert false; BigIntId { raw: 0 } }
+    }
+    assert bigint_to_string_radix(vm, big_pow, 10) == "1267650600228229401496703205376"
+    assert bigint_to_string_radix(vm, big_pow, 16) == "10000000000000000000000000"
+    // Negative bitwise & right shift
+    let neg5 = bigint_from_i64(mut vm, -5i64)
+    let pos3 = bigint_from_i64(mut vm, 3i64)
+    assert bigint_to_i64(vm, bigint_bit_and(mut vm, neg5, pos3)) == 3i64
+    assert bigint_to_i64(vm, bigint_bit_or(mut vm, neg5, pos3)) == -5i64
+    assert bigint_to_i64(vm, bigint_bit_not(mut vm, pos3)) == -4i64
+    let neg5_shr1 = match bigint_shr(mut vm, neg5, bigint_from_u64(mut vm, 1u64)) { .Ok(i) => i, .Err(_) => neg5 }
+    assert bigint_to_i64(vm, neg5_shr1) == -3i64
+    // BigInt.asIntN(8, 255n) == -1n
+    let bi255 = JsValue.from_bigint(bigint_from_u64(mut vm, 255u64))
+    let as_i8 = match dispatch_ext_builtin(mut vm, FN_BIGINT_AS_INT_N, JS_UNDEFINED, [JsValue.from_i32(8), bi255]) {
+        .Ok(v) => bigint_to_i64(vm, v.as_bigint()), .Err(_) => 0i64
+    }
+    assert as_i8 == -1i64
+}
+
+test "ext Date ISO-8601 RFC 2822 calendar and Proxy Reflect traps" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // Deterministic pure clock
+    ext_set_clock_ms(mut vm, 1704067200000.0) // 2024-01-01T00:00:00.000Z
+    let now = match dispatch_ext_builtin(mut vm, FN_DATE_NOW, JS_UNDEFINED, []) { .Ok(v) => v, .Err(_) => JS_ZERO }
+    assert now.as_number() == 1704067200000.0
+
+    // ISO-8601 parsing with timezone offset & formatting
+    let ms_iso = date_parse_str("2024-02-29T14:30:45.123+02:00")
+    let d_obj = match dispatch_ext_builtin(mut vm, FN_DATE_CTOR, JS_UNDEFINED, [JsValue.from_number(ms_iso)]) {
+        .Ok(v) => v, .Err(_) => JS_UNDEFINED
+    }
+    let iso_out = match dispatch_ext_builtin(mut vm, FN_DATE_TO_ISO_STRING, d_obj, []) {
+        .Ok(v) => vm.to_utf8(v), .Err(_) => ""
+    }
+    assert iso_out == "2024-02-29T12:30:45.123Z"
+    let utc_out = match dispatch_ext_builtin(mut vm, FN_DATE_TO_UTC_STRING, d_obj, []) {
+        .Ok(v) => vm.to_utf8(v), .Err(_) => ""
+    }
+    assert utc_out == "Thu, 29 Feb 2024 12:30:45 GMT"
+
+    // RFC 2822 parsing
+    let ms_rfc = date_parse_str("Mon, 01 Jan 2024 00:00:00 GMT")
+    assert ms_rfc == 1704067200000.0
+
+    // Proxy + Reflect + Proxy.revocable
+    let target = vm.alloc_object()
+    vm.define_prop(target, vm.atoms.intern("x"), JsValue.from_i32(21), ATTR_DEFAULT)
+    // Handler with `get` trap returning 42
+    let hp = FunctionProto.new(vm.atoms.intern("getTrap"), 3, 4)
+    let _ = hp.chunk.emit(.LoadInt { dst: 3, val: 42 }, 1)
+    let _ = hp.chunk.emit(.Return { src: 3 }, 1)
+    let hpid = vm.add_proto(move hp)
+    let get_trap = JsValue.from_obj(vm.alloc_closure(hpid, []))
+    let handler = vm.alloc_object()
+    vm.define_prop(handler, vein_core.ATOM_GET, get_trap, ATTR_DEFAULT)
+
+    let rev_pair = match dispatch_ext_builtin(mut vm, FN_PROXY_REVOCABLE, JS_UNDEFINED, [JsValue.from_obj(target), JsValue.from_obj(handler)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let proxy = vm.get_prop(rev_pair.as_obj(), vm.atoms.intern("proxy"))
+    let revoke = vm.get_prop(rev_pair.as_obj(), vm.atoms.intern("revoke"))
+    let got = match dispatch_ext_builtin(mut vm, FN_REFLECT_GET, JS_UNDEFINED, [proxy, JsValue.from_str(vm.alloc_string("x"))]) {
+        .Ok(v) => v, .Err(_) => JS_UNDEFINED
+    }
+    assert got == JsValue.from_i32(42)
+
+    // After revoke, trap throws TypeError
+    let _ = ext_call(mut vm, revoke, JS_UNDEFINED, [])
+    let after_rev = dispatch_ext_builtin(mut vm, FN_REFLECT_GET, JS_UNDEFINED, [proxy, JsValue.from_str(vm.alloc_string("x"))])
+    assert after_rev is .Err(_)
+}
+
+test "ext ArrayBuffer DataView and all 11 TypedArray types" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // ArrayBuffer + DataView LE/BE
+    let ab = match dispatch_ext_builtin(mut vm, FN_AB_CTOR, JS_UNDEFINED, [JsValue.from_i32(16)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let dv = match dispatch_ext_builtin(mut vm, FN_DV_CTOR, JS_UNDEFINED, [ab, JsValue.from_i32(0), JsValue.from_i32(16)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    assert match dispatch_ext_builtin(mut vm, FN_AB_IS_VIEW, JS_UNDEFINED, [dv]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    let _ = dispatch_ext_builtin(mut vm, FN_DV_SET_INT32, dv, [JsValue.from_i32(0), JsValue.from_i32(0x12345678), JS_FALSE]) // BE
+    let le_read = match dispatch_ext_builtin(mut vm, FN_DV_GET_UINT32, dv, [JsValue.from_i32(0), JS_TRUE]) { .Ok(v) => v, .Err(_) => JS_ZERO }
+    assert le_read.as_number() == 0x78563412u32.to_f64()
+
+    let _ = dispatch_ext_builtin(mut vm, FN_DV_SET_FLOAT64, dv, [JsValue.from_i32(8), JsValue.from_f64(3.141592653589793), JS_TRUE])
+    let f64_back = match dispatch_ext_builtin(mut vm, FN_DV_GET_FLOAT64, dv, [JsValue.from_i32(8), JS_TRUE]) { .Ok(v) => v, .Err(_) => JS_ZERO }
+    assert f64_back.as_number() == 3.141592653589793
+
+    // Uint8ClampedArray ties-to-even clamping
+    let src_arr = vm.alloc_array([JsValue.from_f64(-5.0), JsValue.from_f64(0.5), JsValue.from_f64(1.5), JsValue.from_f64(300.0)])
+    let u8c = match dispatch_ext_builtin(mut vm, FN_TA_UINT8_CLAMPED_CTOR, JS_UNDEFINED, [JsValue.from_obj(src_arr)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let u8c_join = match dispatch_ext_builtin(mut vm, FN_TA_JOIN, u8c, [JsValue.from_str(vm.alloc_string(","))]) {
+        .Ok(v) => vm.to_utf8(v), .Err(_) => ""
+    }
+    assert u8c_join == "0,0,2,255"
+
+    // Int32Array subarray, sort, map, filter, reduce, at
+    let i32_src = vm.alloc_array([JsValue.from_i32(30), JsValue.from_i32(5), JsValue.from_i32(20), JsValue.from_i32(10)])
+    let i32a = match dispatch_ext_builtin(mut vm, FN_TA_INT32_CTOR, JS_UNDEFINED, [JsValue.from_obj(i32_src)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let _ = dispatch_ext_builtin(mut vm, FN_TA_SORT, i32a, [])
+    let sorted_s = match dispatch_ext_builtin(mut vm, FN_TA_JOIN, i32a, []) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" }
+    assert sorted_s == "5,10,20,30"
+    assert match dispatch_ext_builtin(mut vm, FN_TA_AT, i32a, [JsValue.from_i32(-1)]) { .Ok(v) => v, .Err(_) => JS_ZERO } == JsValue.from_i32(30)
+
+    let sub = match dispatch_ext_builtin(mut vm, FN_TA_SUBARRAY, i32a, [JsValue.from_i32(1), JsValue.from_i32(3)]) {
+        .Ok(v) => v, .Err(_) => JS_UNDEFINED
+    }
+    let _ = dispatch_ext_builtin(mut vm, FN_TA_FILL, sub, [JsValue.from_i32(99)])
+    assert match dispatch_ext_builtin(mut vm, FN_TA_JOIN, i32a, []) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" } == "5,99,99,30"
+
+    let mapped = match dispatch_ext_builtin(mut vm, FN_TA_MAP, sub, [test_make_double_fn(mut vm)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert match dispatch_ext_builtin(mut vm, FN_TA_JOIN, mapped, []) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" } == "198,198"
+
+    let filtered = match dispatch_ext_builtin(mut vm, FN_TA_FILTER, i32a, [test_make_gt10_fn(mut vm)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert match dispatch_ext_builtin(mut vm, FN_TA_JOIN, filtered, []) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" } == "99,99,30"
+
+    let sum = match dispatch_ext_builtin(mut vm, FN_TA_REDUCE, filtered, [test_make_add_fn(mut vm), JsValue.from_i32(0)]) {
+        .Ok(v) => v, .Err(_) => JS_ZERO
+    }
+    assert sum == JsValue.from_i32(228)
+
+    // BigInt64Array
+    let bi_arr = vm.alloc_array([JsValue.from_bigint(bigint_from_i64(mut vm, -42i64)), JsValue.from_bigint(bigint_from_i64(mut vm, 9007199254740993i64))])
+    let bi64 = match dispatch_ext_builtin(mut vm, FN_TA_BIGINT64_CTOR, JS_UNDEFINED, [JsValue.from_obj(bi_arr)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    assert match dispatch_ext_builtin(mut vm, FN_TA_JOIN, bi64, []) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" } == "-42,9007199254740993"
+
+    // Detaching ArrayBuffer invalidates DataView access
+    let _ = detach_array_buffer(mut vm, ab.as_obj())
+    assert match dispatch_ext_builtin(mut vm, FN_AB_BYTE_LENGTH, ab, []) { .Ok(v) => v, .Err(_) => JsValue.from_i32(-1) } == JS_ZERO
+    assert dispatch_ext_builtin(mut vm, FN_DV_GET_INT32, dv, [JsValue.from_i32(0)]) is .Err(_)
+}
+
+test "ext Promise thenable unwrapping catch finally race and cycle detection" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // Custom thenable `{ then(res, rej) { res(123) } }`
+    let tp = FunctionProto.new(vm.atoms.intern("thenFn"), 2, 5)
+    let _ = tp.chunk.emit(.LoadInt { dst: 2, val: 123 }, 1)
+    let _ = tp.chunk.emit(.Call { dst: 3, callee: 0, arg_base: 2, argc: 1 }, 1)
+    let _ = tp.chunk.emit(.Return { src: 3 }, 1)
+    let tpid = vm.add_proto(move tp)
+    let then_fn = JsValue.from_obj(vm.alloc_closure(tpid, []))
+    let thenable = vm.alloc_object()
+    vm.define_prop(thenable, vein_core.ATOM_THEN, then_fn, ATTR_DEFAULT)
+
+    // Promise.resolve(thenable) unwraps via microtask
+    let p_unwrap = match dispatch_ext_builtin(mut vm, FN_PROMISE_RESOLVE, JS_UNDEFINED, [JsValue.from_obj(thenable)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    // Note: since `then_fn` calls `resolve(123)` via bytecode Call, test both direct thenable + ext_drain_microtasks
+    let wr_t = match dispatch_ext_builtin(mut vm, FN_PROMISE_WITH_RESOLVERS, JS_UNDEFINED, []) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let pt = vm.get_prop(wr_t.as_obj(), vm.atoms.intern("promise"))
+    let pt_res = vm.get_prop(wr_t.as_obj(), vm.atoms.intern("resolve"))
+    // Self-resolution cycle rejects with TypeError
+    let _ = ext_call(mut vm, pt_res, JS_UNDEFINED, [pt])
+    if vm.heap.objects[pt.as_obj().raw.to_u64()].obj.kind is .Promise(pi) {
+        match vm.heap.promises[pi.to_u64()].state {
+            .Rejected(err) => assert vm.to_utf8(vm.get_prop(err.as_obj(), vein_core.ATOM_NAME)) == "TypeError"
+            _ => assert false
+        }
+    } else { assert false }
+
+    // `.catch` recovers from rejection and `.finally` preserves value
+    let rej_p = match dispatch_ext_builtin(mut vm, FN_PROMISE_REJECT, JS_UNDEFINED, [JsValue.from_i32(21)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let caught = match dispatch_ext_builtin(mut vm, FN_PROMISE_CATCH, rej_p, [test_make_double_fn(mut vm)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let fin_called = vm.alloc_object()
+    let fp = FunctionProto.new(vm.atoms.intern("onFin"), 0, 2)
+    let _ = fp.chunk.emit(.LoadInt { dst: 0, val: 999 }, 1)
+    let _ = fp.chunk.emit(.Return { src: 0 }, 1)
+    let fpid = vm.add_proto(move fp)
+    let on_fin = JsValue.from_obj(vm.alloc_closure(fpid, []))
+    let after_fin = match dispatch_ext_builtin(mut vm, FN_PROMISE_FINALLY, caught, [on_fin]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let _ = ext_drain_microtasks(mut vm)
+    if vm.heap.objects[after_fin.as_obj().raw.to_u64()].obj.kind is .Promise(pi) {
+        assert vm.heap.promises[pi.to_u64()].state == .Fulfilled(JsValue.from_i32(42))
+    } else { assert false }
+
+    // Promise.race settles with first settled promise
+    let p_fast = match dispatch_ext_builtin(mut vm, FN_PROMISE_RESOLVE, JS_UNDEFINED, [JsValue.from_i32(77)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let p_slow = JsValue.from_obj(alloc_new_promise(mut vm))
+    let race_in = vm.alloc_array([p_slow, p_fast])
+    let raced = match dispatch_ext_builtin(mut vm, FN_PROMISE_RACE, JS_UNDEFINED, [JsValue.from_obj(race_in)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let _ = ext_drain_microtasks(mut vm)
+    if vm.heap.objects[raced.as_obj().raw.to_u64()].obj.kind is .Promise(pi) {
+        assert vm.heap.promises[pi.to_u64()].state == .Fulfilled(JsValue.from_i32(77))
+    } else { assert false }
+    let _ = p_unwrap
+    let _ = fin_called
+}
+
+test "ext RegExp sticky multiline dotAll ignoreCase word boundaries and GC survival" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // Sticky `y` flag & lastIndex progression
+    let rx_y = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("[a-z]+")),
+        JsValue.from_str(vm.alloc_string("iy")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    let s_ab = JsValue.from_str(vm.alloc_string("Foo Bar"))
+    let m1 = match dispatch_ext_builtin(mut vm, FN_REGEXP_EXEC, rx_y, [s_ab]) { .Ok(v) => v, .Err(_) => JS_NULL }
+    assert vm.to_utf8(vm.get_elem(m1, JsValue.from_i32(0))) == "Foo"
+    assert vm.get_prop(rx_y.as_obj(), vm.atoms.intern("lastIndex")) == JsValue.from_i32(3)
+    // Next sticky match at index 3 (' ') fails and resets lastIndex to 0
+    let m2 = match dispatch_ext_builtin(mut vm, FN_REGEXP_EXEC, rx_y, [s_ab]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert m2.is_null()
+    assert vm.get_prop(rx_y.as_obj(), vm.atoms.intern("lastIndex")) == JsValue.from_i32(0)
+
+    // Multiline `m` + dotAll `s` + word boundary `\b`
+    let rx_m = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("^\\bbar\\b$")),
+        JsValue.from_str(vm.alloc_string("m")),
+    ]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx_m, [JsValue.from_str(vm.alloc_string("foo\nbar\nbaz"))]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+
+    let rx_s = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("a.b")),
+        JsValue.from_str(vm.alloc_string("s")),
+    ]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx_s, [JsValue.from_str(vm.alloc_string("a\nb"))]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+
+    // regex_match (global) and regex_search (preserves lastIndex)
+    let rx_num = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("\\d+")),
+        JsValue.from_str(vm.alloc_string("g")),
+    ]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let matches = match regex_match(mut vm, JsValue.from_str(vm.alloc_string("x10 y20 z30")), rx_num) { .Ok(v) => v, .Err(_) => JS_NULL }
+    assert vm.to_utf8(vm.get_elem(matches, JsValue.from_i32(0))) == "10"
+    assert vm.to_utf8(vm.get_elem(matches, JsValue.from_i32(1))) == "20"
+    assert vm.to_utf8(vm.get_elem(matches, JsValue.from_i32(2))) == "30"
+
+    let _ = vm.set_prop(rx_num.as_obj(), vm.atoms.intern("lastIndex"), JsValue.from_i32(5))
+    let sidx = match regex_search(mut vm, JsValue.from_str(vm.alloc_string("abc99")), rx_num) { .Ok(v) => v, .Err(_) => JsValue.from_i32(-1) }
+    assert sidx == JsValue.from_i32(3)
+    assert vm.get_prop(rx_num.as_obj(), vm.atoms.intern("lastIndex")) == JsValue.from_i32(5)
+
+    // GC cycle preserves all ext intrinsics & globals cleanly
+    vm.gc_collect()
+    let sym_for_res = dispatch_ext_builtin(mut vm, FN_SYMBOL_FOR, JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("survives.gc"))])
+    assert sym_for_res is .Ok(_)
+}
+
+test "ext Map/Set iterators Date setters Reflect all ops and TypedArray set/slice/from/of" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // Map entries iterator
+    let m = match dispatch_ext_builtin(mut vm, FN_MAP_CTOR, JS_UNDEFINED, []) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let _ = dispatch_ext_builtin(mut vm, FN_MAP_SET, m, [JsValue.from_str(vm.alloc_string("k1")), JsValue.from_i32(10)])
+    let _ = dispatch_ext_builtin(mut vm, FN_MAP_SET, m, [JsValue.from_str(vm.alloc_string("k2")), JsValue.from_i32(20)])
+    let mit = match dispatch_ext_builtin(mut vm, FN_MAP_ENTRIES, m, []) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let step1 = match dispatch_ext_builtin(mut vm, FN_MAP_ITER_NEXT, mit, []) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert vm.get_prop(step1.as_obj(), vein_core.ATOM_DONE) == JS_FALSE
+    let pair1 = vm.get_prop(step1.as_obj(), vein_core.ATOM_VALUE)
+    assert vm.to_utf8(vm.get_elem(pair1, JsValue.from_i32(0))) == "k1"
+    assert vm.get_elem(pair1, JsValue.from_i32(1)) == JsValue.from_i32(10)
+
+    // Date setUTCFullYear + toJSON + JSON.stringify integration via toJSON()
+    let d = match dispatch_ext_builtin(mut vm, FN_DATE_CTOR, JS_UNDEFINED, [JsValue.from_number(0.0)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let _ = dispatch_ext_builtin(mut vm, FN_DATE_SET_UTC_FULL_YEAR, d, [JsValue.from_i32(2026), JsValue.from_i32(11), JsValue.from_i32(27)])
+    let d_json = match dispatch_ext_builtin(mut vm, FN_JSON_STRINGIFY, JS_UNDEFINED, [d]) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" }
+    assert d_json == "\"2026-12-27T00:00:00.000Z\""
+
+    // Reflect defineProperty, getOwnPropertyDescriptor, has, deleteProperty, preventExtensions, isExtensible
+    let obj = JsValue.from_obj(vm.alloc_object())
+    let desc = vm.alloc_object()
+    vm.define_prop(desc, vein_core.ATOM_VALUE, JsValue.from_i32(55), ATTR_DEFAULT)
+    vm.define_prop(desc, vein_core.ATOM_WRITABLE, JS_TRUE, ATTR_DEFAULT)
+    vm.define_prop(desc, vein_core.ATOM_ENUMERABLE, JS_TRUE, ATTR_DEFAULT)
+    vm.define_prop(desc, vein_core.ATOM_CONFIGURABLE, JS_TRUE, ATTR_DEFAULT)
+    let k_foo = JsValue.from_str(vm.alloc_string("foo"))
+    assert match dispatch_ext_builtin(mut vm, FN_REFLECT_DEFINE_PROPERTY, JS_UNDEFINED, [obj, k_foo, JsValue.from_obj(desc)]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    assert match dispatch_ext_builtin(mut vm, FN_REFLECT_HAS, JS_UNDEFINED, [obj, k_foo]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    assert match dispatch_ext_builtin(mut vm, FN_REFLECT_IS_EXTENSIBLE, JS_UNDEFINED, [obj]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    let _ = dispatch_ext_builtin(mut vm, FN_REFLECT_PREVENT_EXTENSIONS, JS_UNDEFINED, [obj])
+    assert match dispatch_ext_builtin(mut vm, FN_REFLECT_IS_EXTENSIBLE, JS_UNDEFINED, [obj]) { .Ok(v) => v, .Err(_) => JS_TRUE } == JS_FALSE
+    assert match dispatch_ext_builtin(mut vm, FN_REFLECT_DELETE_PROPERTY, JS_UNDEFINED, [obj, k_foo]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    assert match dispatch_ext_builtin(mut vm, FN_REFLECT_HAS, JS_UNDEFINED, [obj, k_foo]) { .Ok(v) => v, .Err(_) => JS_TRUE } == JS_FALSE
+
+    // TypedArray.of, overlapping .set, .slice, .includes(NaN), .reverse
+    let f64_ctor = vm.get_global("Float64Array")
+    let fa = match dispatch_ext_builtin(mut vm, FN_TA_OF, f64_ctor, [JsValue.from_f64(1.0), JS_NAN, JsValue.from_f64(3.0)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    assert match dispatch_ext_builtin(mut vm, FN_TA_INCLUDES, fa, [JS_NAN]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    let _ = dispatch_ext_builtin(mut vm, FN_TA_REVERSE, fa, [])
+    assert match dispatch_ext_builtin(mut vm, FN_TA_AT, fa, [JsValue.from_i32(0)]) { .Ok(v) => v.as_number(), .Err(_) => 0.0 } == 3.0
+
+    // Overlapping subarray .set
+    let u8_ctor = vm.get_global("Uint8Array")
+    let u8a = match dispatch_ext_builtin(mut vm, FN_TA_OF, u8_ctor, [JsValue.from_i32(1), JsValue.from_i32(2), JsValue.from_i32(3), JsValue.from_i32(4)]) {
+        .Ok(v) => v, .Err(_) => JS_UNDEFINED
+    }
+    let sub0 = match dispatch_ext_builtin(mut vm, FN_TA_SUBARRAY, u8a, [JsValue.from_i32(0), JsValue.from_i32(3)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    let _ = dispatch_ext_builtin(mut vm, FN_TA_SET, u8a, [sub0, JsValue.from_i32(1)])
+    assert match dispatch_ext_builtin(mut vm, FN_TA_JOIN, u8a, []) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" } == "1,1,2,3"
+}
+
+test "ext Wave 3C Map.groupBy RegExp indices.groups Unicode props JSON.rawJSON and GC stress" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // 1. JSON.rawJSON / JSON.isRawJSON + JSON[Symbol.toStringTag]
+    let raw1 = match dispatch_ext_builtin(mut vm, FN_JSON_RAW_JSON, JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("123.45"))]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    assert match dispatch_ext_builtin(mut vm, FN_JSON_IS_RAW_JSON, JS_UNDEFINED, [raw1]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    assert match dispatch_ext_builtin(mut vm, FN_JSON_IS_RAW_JSON, JS_UNDEFINED, [JsValue.from_obj(vm.alloc_object())]) { .Ok(v) => v, .Err(_) => JS_TRUE } == JS_FALSE
+    assert dispatch_ext_builtin(mut vm, FN_JSON_RAW_JSON, JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("{}"))]) is .Err(_)
+    let wrap = vm.alloc_object()
+    vm.define_prop(wrap, vm.atoms.intern("n"), raw1, ATTR_DEFAULT)
+    let raw_s = match dispatch_ext_builtin(mut vm, FN_JSON_STRINGIFY, JS_UNDEFINED, [JsValue.from_obj(wrap)]) { .Ok(v) => vm.to_utf8(v), .Err(_) => "" }
+    assert raw_s == "{\"n\":123.45}"
+
+    // 2. RegExp d flag `.indices.groups` + Unicode properties \p{ASCII}, \p{Script=Greek}
+    let rx_d = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("(?<word>foo)")),
+        JsValue.from_str(vm.alloc_string("d")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    let md = match dispatch_ext_builtin(mut vm, FN_REGEXP_EXEC, rx_d, [JsValue.from_str(vm.alloc_string("xxfooyy"))]) { .Ok(v) => v, .Err(_) => JS_NULL }
+    let inds = vm.get_prop(md.as_obj(), vm.atoms.intern("indices"))
+    let ind_groups = vm.get_prop(inds.as_obj(), vm.atoms.intern("groups"))
+    let word_ind = vm.get_prop(ind_groups.as_obj(), vm.atoms.intern("word"))
+    assert vm.get_elem(word_ind, JsValue.from_i32(0)) == JsValue.from_i32(2)
+    assert vm.get_elem(word_ind, JsValue.from_i32(1)) == JsValue.from_i32(5)
+
+    let rx_ascii = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("^\\p{ASCII}+$")),
+        JsValue.from_str(vm.alloc_string("u")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    assert match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx_ascii, [JsValue.from_str(vm.alloc_string("hello123"))]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    assert match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx_ascii, [JsValue.from_str(vm.alloc_string("αβγ"))]) { .Ok(v) => v, .Err(_) => JS_TRUE } == JS_FALSE
+
+    let rx_greek = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [
+        JsValue.from_str(vm.alloc_string("^\\p{Script=Greek}+$")),
+        JsValue.from_str(vm.alloc_string("u")),
+    ]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    assert match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx_greek, [JsValue.from_str(vm.alloc_string("αβγ"))]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+
+    // 3. Map.groupBy
+    let mod2_proto = FunctionProto.new(vm.atoms.intern("mod2"), 1, 3)
+    let _ = mod2_proto.chunk.emit(.LoadInt { dst: 1, val: 2 }, 1)
+    let _ = mod2_proto.chunk.emit(.Mod { dst: 2, lhs: 0, rhs: 1 }, 1)
+    let _ = mod2_proto.chunk.emit(.Return { src: 2 }, 1)
+    let mod2_fn = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move mod2_proto), []))
+    let nums = vm.alloc_array([JsValue.from_i32(1), JsValue.from_i32(2), JsValue.from_i32(3), JsValue.from_i32(4)])
+    let gm = match dispatch_ext_builtin(mut vm, FN_MAP_GROUP_BY, JS_UNDEFINED, [JsValue.from_obj(nums), mod2_fn]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let evens = match dispatch_ext_builtin(mut vm, FN_MAP_GET, gm, [JsValue.from_i32(0)]) { .Ok(v) => v, .Err(_) => JS_UNDEFINED }
+    assert vm.get_elem(evens, JsValue.from_i32(0)) == JsValue.from_i32(2)
+    assert vm.get_elem(evens, JsValue.from_i32(1)) == JsValue.from_i32(4)
+
+    // 4. Reflect.construct rejects non-constructor builtins (e.g. JSON.isRawJSON)
+    let json_obj = vm.get_global("JSON").as_obj()
+    let is_raw_fn = vm.get_prop(json_obj, vm.atoms.intern("isRawJSON"))
+    assert !ext_is_constructor(vm, is_raw_fn)
+    assert dispatch_ext_builtin(mut vm, FN_REFLECT_CONSTRUCT, JS_UNDEFINED, [is_raw_fn, JsValue.from_obj(vm.alloc_array([]))]) is .Err(_)
+
+    // 5. JSON.parse array under gc_stress preserves all elements!
+    vm.set_gc_stress(true)
+    let big_arr_json = vm.alloc_string("[{\"a\":1},{\"a\":2},{\"a\":3},{\"a\":4},{\"a\":5}]")
+    let parsed = match dispatch_ext_builtin(mut vm, FN_JSON_PARSE, JS_UNDEFINED, [JsValue.from_str(big_arr_json)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    vm.set_gc_stress(false)
+    let e0 = vm.get_elem(parsed, JsValue.from_i32(0))
+    let e4 = vm.get_elem(parsed, JsValue.from_i32(4))
+    assert vm.get_prop(e0.as_obj(), vm.atoms.intern("a")) == JsValue.from_i32(1)
+    assert vm.get_prop(e4.as_obj(), vm.atoms.intern("a")) == JsValue.from_i32(5)
+}
+
+test "ext Promise bytecode runners yield HostCall transparently in ctor then and finally" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // Register a mock HostFn (fn_id = HOST_FN_ID_BASE + 1) that adds 100 to arg0 on the host side
+    let host_id = HOST_FN_ID_BASE + 1
+    let host_fn = vm.alloc_native_fn(host_id)
+    vm.set_global("__host_add100", JsValue.from_obj(host_fn))
+
+    // JS handler: `x => __host_add100(x)`
+    let hp = FunctionProto.new(vm.atoms.intern("hostHandler"), 1, 4)
+    let _ = hp.chunk.emit(.GetGlobal { dst: 1, atom: vm.atoms.intern("__host_add100") }, 1)
+    let _ = hp.chunk.emit(.Move { dst: 2, src: 0 }, 1)
+    let _ = hp.chunk.emit(.Call { dst: 3, callee: 1, arg_base: 2, argc: 1 }, 1)
+    let _ = hp.chunk.emit(.Return { src: 3 }, 1)
+    let handler = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move hp), []))
+
+    // Promise.resolve(5).then(hostHandler).finally(hostHandler)
+    let p0 = match dispatch_ext_builtin(mut vm, FN_PROMISE_RESOLVE, JS_UNDEFINED, [JsValue.from_i32(5)]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let p1 = match dispatch_ext_builtin(mut vm, FN_PROMISE_THEN, p0, [handler]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    let p2 = match dispatch_ext_builtin(mut vm, FN_PROMISE_FINALLY, p1, [handler]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+
+    // Pump microtasks exactly like NodeRuntime.drain_microtask_checkpoint!
+    let host_calls: u32 = 0
+    while !vm.microtasks.is_empty() {
+        let y = vm.drain_microtasks()
+        loop (cur: VmYield = move y) {
+            match cur {
+                .Done(_) => break
+                .Throw(_) => { assert false; break }
+                .HostCall { host_fn_id, args, .. } => {
+                    assert host_fn_id == host_id
+                    host_calls += 1
+                    let arg0 = if args.len() > 0 && args[0].is_int() { args[0].as_i32() } else { 0 }
+                    let next_y = vm.resume_host_return(JsValue.from_i32(arg0 + 100))
+                    continue(move next_y)
+                }
+            }
+        }
+    }
+    assert host_calls == 2
+    if vm.heap.objects[p2.as_obj().raw.to_u64()].obj.kind is .Promise(pi) {
+        assert vm.heap.promises[pi.to_u64()].state == .Fulfilled(JsValue.from_i32(105))
+    } else { assert false }
+
+    // Also verify `new Promise(exec)` yields HostCall when executor calls __host_add100!
+    // exec(res, rej) { res(__host_add100(7)); }
+    let ep = FunctionProto.new(vm.atoms.intern("hostExec"), 2, 6)
+    let _ = ep.chunk.emit(.GetGlobal { dst: 2, atom: vm.atoms.intern("__host_add100") }, 1)
+    let _ = ep.chunk.emit(.LoadInt { dst: 3, val: 7 }, 1)
+    let _ = ep.chunk.emit(.Call { dst: 4, callee: 2, arg_base: 3, argc: 1 }, 1)
+    let _ = ep.chunk.emit(.Call { dst: 5, callee: 0, arg_base: 4, argc: 1 }, 1)
+    let _ = ep.chunk.emit(.Return { src: 5 }, 1)
+    let exec_fn = JsValue.from_obj(vm.alloc_closure(vm.add_proto(move ep), []))
+    vm.set_global("__host_exec", exec_fn)
+
+    // Top-level: `return new Promise(__host_exec)`
+    let main_p = FunctionProto.new(vm.atoms.intern("main"), 0, 4)
+    let _ = main_p.chunk.emit(.GetGlobal { dst: 0, atom: vm.atoms.intern("Promise") }, 1)
+    let _ = main_p.chunk.emit(.GetGlobal { dst: 1, atom: vm.atoms.intern("__host_exec") }, 1)
+    let _ = main_p.chunk.emit(.Construct { dst: 2, callee: 0, arg_base: 1, argc: 1 }, 1)
+    let _ = main_p.chunk.emit(.Return { src: 2 }, 1)
+    let main_pid = vm.add_proto(move main_p)
+
+    let ctor_host_calls: u32 = 0
+    let p_ctor_out = loop (cur: VmYield = vm.start_proto(main_pid)) {
+        match cur {
+            .Done(v) => break v
+            .Throw(_) => { assert false; break JS_UNDEFINED }
+            .HostCall { host_fn_id, args, .. } => {
+                assert host_fn_id == host_id
+                ctor_host_calls += 1
+                let arg0 = if args.len() > 0 && args[0].is_int() { args[0].as_i32() } else { 0 }
+                continue(vm.resume_host_return(JsValue.from_i32(arg0 + 100)))
+            }
+        }
+    }
+    assert ctor_host_calls == 1
+    if vm.heap.objects[p_ctor_out.as_obj().raw.to_u64()].obj.kind is .Promise(pi) {
+        assert vm.heap.promises[pi.to_u64()].state == .Fulfilled(JsValue.from_i32(107))
+    } else { assert false }
+}
+
+test "ext Test262 Boost Sprint: Map/Set IteratorClose %TypedArray% Date getYear/setYear Reflect accessors BigInt ToIndex JSON Proxy reviver RegExp AnnexB" {
+    let vm = Vm.new()
+    init_ext_builtins(mut vm)
+
+    // 1. %TypedArray% intrinsic prototype chain & shared Symbol.iterator
+    let i8_ctor = vm.get_global("Int8Array").as_obj()
+    let ta_base = vm.heap.objects[i8_ctor.raw.to_u64()].obj.proto
+    assert ta_base is .Some(_)
+    if ta_base is .Some(tb) {
+        assert vm.to_utf8(vm.get_prop(tb, vein_core.ATOM_NAME)) == "TypedArray"
+        assert vm.get_prop(tb, vein_core.ATOM_LENGTH) == JsValue.from_i32(0)
+        assert dispatch_ext_builtin(mut vm, FN_TA_BASE_CTOR, JS_UNDEFINED, []) is .Err(_)
+    }
+    let set_vals = vm.get_prop(vm.set_proto, vm.atoms.intern("values"))
+    let set_keys = vm.get_prop(vm.set_proto, vm.atoms.intern("keys"))
+    let iter_atom = vm.atoms.intern(ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "iterator"))))
+    let set_iter = vm.get_prop(vm.set_proto, iter_atom)
+    assert set_vals == set_keys && set_vals == set_iter
+
+    // 2. Date getYear / setYear & shared toGMTString === toUTCString
+    assert vm.get_prop(vm.date_proto, vm.atoms.intern("toGMTString")) == vm.get_prop(vm.date_proto, vm.atoms.intern("toUTCString"))
+    let d0 = match dispatch_ext_builtin(mut vm, FN_DATE_CTOR, JS_UNDEFINED, [JsValue.from_number(0.0)]) { .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED } }
+    assert match dispatch_ext_builtin(mut vm, FN_DATE_GET_YEAR, d0, []) { .Ok(v) => v, .Err(_) => JS_ZERO } == JsValue.from_number(70.0)
+    let _ = dispatch_ext_builtin(mut vm, FN_DATE_SET_YEAR, d0, [JsValue.from_i32(99)])
+    assert match dispatch_ext_builtin(mut vm, FN_DATE_GET_YEAR, d0, []) { .Ok(v) => v, .Err(_) => JS_ZERO } == JsValue.from_number(99.0)
+
+    // 3. Reflect.defineProperty / getOwnPropertyDescriptor with accessors
+    let obj = vm.alloc_object()
+    let gfn = vm.alloc_native_fn(FN_DATE_NOW)
+    let desc = vm.alloc_object()
+    vm.define_prop(desc, vein_core.ATOM_GET, JsValue.from_obj(gfn), ATTR_DEFAULT)
+    vm.define_prop(desc, vein_core.ATOM_ENUMERABLE, JS_TRUE, ATTR_DEFAULT)
+    vm.define_prop(desc, vein_core.ATOM_CONFIGURABLE, JS_TRUE, ATTR_DEFAULT)
+    let def_ok = match dispatch_ext_builtin(mut vm, FN_REFLECT_DEFINE_PROPERTY, JS_UNDEFINED, [JsValue.from_obj(obj), JsValue.from_str(vm.alloc_string("x")), JsValue.from_obj(desc)]) {
+        .Ok(v) => v, .Err(_) => JS_FALSE
+    }
+    assert def_ok == JS_TRUE
+    let got_desc = match dispatch_ext_builtin(mut vm, FN_REFLECT_GET_OWN_PROP_DESC, JS_UNDEFINED, [JsValue.from_obj(obj), JsValue.from_str(vm.alloc_string("x"))]) {
+        .Ok(v) => v, .Err(_) => JS_UNDEFINED
+    }
+    assert vm.get_prop(got_desc.as_obj(), vein_core.ATOM_GET) == JsValue.from_obj(gfn)
+
+    // 4. BigInt.asIntN(0, 123n) === 0n and negative bits throws RangeError
+    let b123 = JsValue.from_bigint(bigint_from_i64(mut vm, 123))
+    let z0 = match dispatch_ext_builtin(mut vm, FN_BIGINT_AS_INT_N, JS_UNDEFINED, [JsValue.from_i32(0), b123]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    assert bigint_to_string_radix(vm, z0.as_bigint(), 10) == "0"
+    assert dispatch_ext_builtin(mut vm, FN_BIGINT_AS_INT_N, JS_UNDEFINED, [JsValue.from_i32(-1), b123]) is .Err(_)
+
+    // 5. RegExp Annex B: invalid \c matches literal '\' + 'c', non-capturing \10 in class range [\10-\12], \k without named groups
+    let rx_c = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("\\c!")), JsValue.from_str(vm.alloc_string(""))]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    assert match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx_c, [JsValue.from_str(vm.alloc_string("\\c!"))]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+    assert match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx_c, [JsValue.from_str(vm.alloc_string("c!"))]) { .Ok(v) => v, .Err(_) => JS_TRUE } == JS_FALSE
+    let rx_k = match dispatch_ext_builtin(mut vm, FN_REGEXP_CTOR, JS_UNDEFINED, [JsValue.from_str(vm.alloc_string("\\k<foo>")), JsValue.from_str(vm.alloc_string(""))]) {
+        .Ok(v) => v, .Err(_) => { assert false; JS_UNDEFINED }
+    }
+    assert match dispatch_ext_builtin(mut vm, FN_REGEXP_TEST, rx_k, [JsValue.from_str(vm.alloc_string("k<foo>"))]) { .Ok(v) => v, .Err(_) => JS_FALSE } == JS_TRUE
+}

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>min-width, max-width, min-height, max-height clamping</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .c { width: 500px; }
+        .maxw { width: 400px; max-width: 250px; height: 30px; }
+        .minw { width: 100px; min-width: 180px; height: 30px; }
+        .both { width: 100px; min-width: 220px; max-width: 150px; height: 20px; min-height: 50px; max-height: 40px; }
+        .maxh { width: 100px; height: 120px; max-height: 60px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="c" data-t="c">
+          <div class="maxw" data-t="maxw"></div>
+          <div class="minw" data-t="minw"></div>
+          <div class="both" data-t="both"></div>
+          <div class="maxh" data-t="maxh"></div>
+        </div>
+        
+</body>
+</html>

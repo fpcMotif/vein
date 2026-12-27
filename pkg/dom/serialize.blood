@@ -1,0 +1,447 @@
+/// DOM serialization:
+/// - `serialize_html5lib`: exact WPT / `html5lib-tests` `#document` tree format
+/// - `serialize_outer_html` & `serialize_inner_html`: WHATWG HTML fragment serialization (§13.3)
+namespace vein_dom
+
+// ============================================================================
+// UTF-16 Code-Unit Lexicographic Comparison (WPT html5lib Attribute Sorting)
+// ============================================================================
+
+/// Compares two UTF-8 strings lexicographically by UTF-16 code units, matching
+/// the exact ordering required by WPT `html5lib-tests` tree construction dumps.
+priv fn cmp_utf16(a: str, b: str) -> Ordering {
+    let au = std.utf16.utf8_to_utf16(a)
+    let bu = std.utf16.utf8_to_utf16(b)
+    let min_len = if au.len() < bu.len() { au.len() } else { bu.len() }
+    for i in 0..min_len {
+        if au[i] < bu[i] {
+            return .Less
+        }
+        if au[i] > bu[i] {
+            return .Greater
+        }
+    }
+    if au.len() < bu.len() {
+        .Less
+    } else if au.len() > bu.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Formats an attribute's WPT `html5lib` name string (namespace designator + local name).
+priv fn html5lib_attr_name(attr: Attr) -> str from {} {
+    if attr.ns is .Some(ns) {
+        if ns == NS_XLINK || ns == "xlink" {
+            return "xlink ${attr.local_name}"
+        }
+        if ns == NS_XML || ns == "xml" {
+            return "xml ${attr.local_name}"
+        }
+        if ns == NS_XMLNS || ns == "xmlns" {
+            return "xmlns ${attr.local_name}"
+        }
+        if ns != "" {
+            if attr.prefix is .Some(p) && p != "" {
+                return "$p ${attr.local_name}"
+            }
+        }
+    }
+    own_str(attr.local_name)
+}
+
+priv struct SortableAttr {
+    name: str
+    value: str
+}
+
+priv fn push_html5lib_indent(mut out: std.bytes.Bytes, depth: u64) {
+    if !out.is_empty() {
+        out.push_byte(10) // '\n'
+    }
+    out.push_str("| ")
+    for _ in 0..depth {
+        out.push_str("  ")
+    }
+}
+
+@derive(Copy)
+priv enum Html5Frame {
+    Node { id: NodeId, depth: u64 }
+    TemplateContent { frag_id: NodeId, depth: u64 }
+}
+
+priv fn push_children_html5(dom: DomArena, parent: NodeId, depth: u64, mut stack: Vec<Html5Frame>) {
+    let cur = dom.nodes[parent.raw.to_u64()].last_child
+    while cur is .Some(ch) {
+        stack.push(.Node { id: ch, depth: depth })
+        cur = dom.nodes[ch.raw.to_u64()].prev_sibling
+    }
+}
+
+/// Serializes `root` in the exact WPT / `html5lib-tests` `#document` format:
+/// - `| ` prefix + 2 spaces per nesting level
+/// - `<tag>`, `<svg tag>`, `<math tag>`
+/// - Attributes sorted lexicographically by UTF-16 code unit (`xlink `, `xml `, `xmlns ` prefixes)
+/// - Unescaped `"text"`, `<!-- comment -->`, `<!DOCTYPE name>` / `<!DOCTYPE name "pub" "sys">`
+/// - `<template>` emits a `content` child line with its fragment children nested beneath it.
+pub fn serialize_html5lib(dom: DomArena, root: NodeId) -> str {
+    if !dom.is_valid(root) {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<Html5Frame> = []
+
+    // For Document / DocumentFragment roots, serialize children at depth 0.
+    if dom.nodes[root.raw.to_u64()].is_document() || dom.nodes[root.raw.to_u64()].is_fragment() {
+        push_children_html5(dom, root, 0, mut stack)
+    } else {
+        stack.push(.Node { id: root, depth: 0 })
+    }
+
+    while stack.len() > 0 {
+        let frame = stack.pop() ?? .Node { id: root, depth: 0 }
+        match frame {
+            .TemplateContent { frag_id, depth } => {
+                push_html5lib_indent(mut out, depth)
+                out.push_str("content")
+                if dom.is_valid(frag_id) {
+                    push_children_html5(dom, frag_id, depth + 1, mut stack)
+                }
+            }
+            .Node { id, depth } => {
+                if !dom.is_valid(id) {
+                    continue
+                }
+                match dom.nodes[id.raw.to_u64()].data {
+                    .Document { .. } => {
+                        push_children_html5(dom, id, depth, mut stack)
+                    }
+                    .DocumentFragment => {
+                        push_children_html5(dom, id, depth, mut stack)
+                    }
+                    .DocumentType { name, public_id, system_id } => {
+                        push_html5lib_indent(mut out, depth)
+                        out.push_str("<!DOCTYPE ")
+                        out.push_str(name)
+                        if public_id != "" || system_id != "" {
+                            out.push_str(" \"")
+                            out.push_str(public_id)
+                            out.push_str("\" \"")
+                            out.push_str(system_id)
+                            out.push_byte(34)
+                        }
+                        out.push_byte(62) // '>'
+                    }
+                    .Text { data } => {
+                        push_html5lib_indent(mut out, depth)
+                        out.push_byte(34) // '"'
+                        out.push_str(data)
+                        out.push_byte(34) // '"'
+                    }
+                    .Comment { data } => {
+                        push_html5lib_indent(mut out, depth)
+                        out.push_str("<!-- ")
+                        out.push_str(data)
+                        out.push_str(" -->")
+                    }
+                    .ProcessingInstruction { target, data } => {
+                        push_html5lib_indent(mut out, depth)
+                        out.push_str("<?")
+                        out.push_str(target)
+                        out.push_byte(32) // ' '
+                        out.push_str(data)
+                        out.push_str("?>")
+                    }
+                    .Element { tag, tag_name, ns, attrs, template_content, .. } => {
+                        push_html5lib_indent(mut out, depth)
+                        out.push_byte(60) // '<'
+                        match ns {
+                            .Html => {}
+                            .Svg => out.push_str("svg ")
+                            .MathMl => out.push_str("math ")
+                        }
+                        out.push_str(tag_name)
+                        out.push_byte(62) // '>'
+
+                        // Sort attributes lexicographically by UTF-16 code units.
+                        if attrs.len() > 0 {
+                            let sorted: Vec<SortableAttr> = Vec.with_capacity(attrs.len())
+                            for i in 0..attrs.len() {
+                                sorted.push(SortableAttr {
+                                    name: html5lib_attr_name(attrs[i]),
+                                    value: own_str(attrs[i].value),
+                                })
+                            }
+                            sorted.sort_by { a, b => cmp_utf16(a.name, b.name) }
+                            for i in 0..sorted.len() {
+                                push_html5lib_indent(mut out, depth + 1)
+                                out.push_str(sorted[i].name)
+                                out.push_str("=\"")
+                                out.push_str(sorted[i].value)
+                                out.push_byte(34)
+                            }
+                        }
+
+                        // Push children first so they are visited AFTER `content` (LIFO stack).
+                        push_children_html5(dom, id, depth + 1, mut stack)
+
+                        // HTML `<template>` emits `content` before regular children.
+                        if ns == .Html && tag == vein_core.ATOM_TEMPLATE {
+                            if template_content is .Some(frag_id) {
+                                stack.push(.TemplateContent { frag_id: frag_id, depth: depth + 1 })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// ============================================================================
+// WHATWG HTML Fragment Serialization Algorithm (`outerHTML` / `innerHTML`)
+// ============================================================================
+
+/// Returns `true` if `tag_name` is an HTML void / no-end-tag element per WHATWG HTML §13.3.
+pub fn is_html_void_element(tag_name: str) -> bool {
+    tag_name == "area"
+        || tag_name == "base"
+        || tag_name == "basefont"
+        || tag_name == "bgsound"
+        || tag_name == "br"
+        || tag_name == "col"
+        || tag_name == "embed"
+        || tag_name == "frame"
+        || tag_name == "hr"
+        || tag_name == "img"
+        || tag_name == "input"
+        || tag_name == "keygen"
+        || tag_name == "link"
+        || tag_name == "meta"
+        || tag_name == "param"
+        || tag_name == "source"
+        || tag_name == "track"
+        || tag_name == "wbr"
+}
+
+/// Returns `true` if `tag_name` is an HTML rawtext element whose Text children are emitted unescaped.
+pub fn is_html_rawtext_element(tag_name: str) -> bool {
+    tag_name == "style"
+        || tag_name == "script"
+        || tag_name == "xmp"
+        || tag_name == "iframe"
+        || tag_name == "noembed"
+        || tag_name == "noframes"
+        || tag_name == "plaintext"
+        || tag_name == "noscript"
+}
+
+/// Escapes text content per WHATWG HTML §13.3 (`&`, U+00A0 NBSP, `<`, `>`).
+priv fn push_escaped_html_text(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == 38 {
+            out.push_str("&amp;")
+            i += 1
+        } else if b == 60 {
+            out.push_str("&lt;")
+            i += 1
+        } else if b == 62 {
+            out.push_str("&gt;")
+            i += 1
+        } else if b == 0xC2 && i + 1 < n && bytes[i + 1] == 0xA0 {
+            out.push_str("&nbsp;")
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+/// Escapes an attribute value per WHATWG HTML §13.3 (`&`, U+00A0 NBSP, `"`).
+priv fn push_escaped_html_attr(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == 38 {
+            out.push_str("&amp;")
+            i += 1
+        } else if b == 34 {
+            out.push_str("&quot;")
+            i += 1
+        } else if b == 0xC2 && i + 1 < n && bytes[i + 1] == 0xA0 {
+            out.push_str("&nbsp;")
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+/// Formats an attribute name for HTML serialization per WHATWG HTML §13.3.
+priv fn push_html_attr_name(mut out: std.bytes.Bytes, attr: Attr) {
+    if attr.ns is .Some(ns) {
+        if ns == NS_XML || ns == "xml" {
+            out.push_str("xml:")
+            out.push_str(attr.local_name)
+            return
+        }
+        if ns == NS_XMLNS || ns == "xmlns" {
+            if attr.local_name == "xmlns" {
+                out.push_str("xmlns")
+            } else {
+                out.push_str("xmlns:")
+                out.push_str(attr.local_name)
+            }
+            return
+        }
+        if ns == NS_XLINK || ns == "xlink" {
+            out.push_str("xlink:")
+            out.push_str(attr.local_name)
+            return
+        }
+        if ns != "" {
+            if attr.prefix is .Some(p) && p != "" {
+                out.push_str(p)
+                out.push_byte(58) // ':'
+                out.push_str(attr.local_name)
+                return
+            }
+        }
+    }
+    out.push_str(attr.local_name)
+}
+
+priv enum HtmlOutFrame {
+    Enter { id: NodeId, rawtext_parent: bool }
+    CloseTag { tag_name: str }
+}
+
+priv fn push_children_html(dom: DomArena, parent: NodeId, rawtext: bool, mut stack: Vec<HtmlOutFrame>) {
+    let cur = dom.nodes[parent.raw.to_u64()].last_child
+    while cur is .Some(ch) {
+        stack.push(.Enter { id: ch, rawtext_parent: rawtext })
+        cur = dom.nodes[ch.raw.to_u64()].prev_sibling
+    }
+}
+
+priv fn run_html_serializer(dom: DomArena, mut stack: Vec<HtmlOutFrame>) -> str {
+    let out = std.bytes.Bytes.new()
+    while stack.len() > 0 {
+        let frame = stack.pop() ?? .CloseTag { tag_name: "" }
+        match move frame {
+            .CloseTag { tag_name } => {
+                out.push_str("</")
+                out.push_str(tag_name)
+                out.push_byte(62)
+            }
+            .Enter { id, rawtext_parent } => {
+                if !dom.is_valid(id) {
+                    continue
+                }
+                match dom.nodes[id.raw.to_u64()].data {
+                    .Document { .. } => {
+                        push_children_html(dom, id, false, mut stack)
+                    }
+                    .DocumentFragment => {
+                        push_children_html(dom, id, false, mut stack)
+                    }
+                    .DocumentType { name, .. } => {
+                        out.push_str("<!DOCTYPE ")
+                        out.push_str(name)
+                        out.push_byte(62)
+                    }
+                    .Text { data } => {
+                        if rawtext_parent {
+                            out.push_str(data)
+                        } else {
+                            push_escaped_html_text(mut out, data)
+                        }
+                    }
+                    .Comment { data } => {
+                        out.push_str("<!--")
+                        out.push_str(data)
+                        out.push_str("-->")
+                    }
+                    .ProcessingInstruction { target, data } => {
+                        out.push_str("<?")
+                        out.push_str(target)
+                        out.push_byte(32) // ' '
+                        out.push_str(data)
+                        out.push_byte(62) // '>'
+                    }
+                    .Element { tag, tag_name, ns, attrs, template_content, .. } => {
+                        out.push_byte(60) // '<'
+                        out.push_str(tag_name)
+                        for i in 0..attrs.len() {
+                            out.push_byte(32) // ' '
+                            push_html_attr_name(mut out, attrs[i])
+                            out.push_str("=\"")
+                            push_escaped_html_attr(mut out, attrs[i].value)
+                            out.push_byte(34) // '"'
+                        }
+                        out.push_byte(62) // '>'
+
+                        if ns == .Html && is_html_void_element(tag_name) {
+                            continue
+                        }
+
+                        // Push closing tag first (LIFO), then children.
+                        stack.push(.CloseTag { tag_name: own_str(tag_name) })
+                        if ns == .Html && tag == vein_core.ATOM_TEMPLATE {
+                            if template_content is .Some(frag_id) && dom.is_valid(frag_id) {
+                                push_children_html(dom, frag_id, false, mut stack)
+                            }
+                        } else {
+                            let child_rawtext = ns == .Html && is_html_rawtext_element(tag_name)
+                            push_children_html(dom, id, child_rawtext, mut stack)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Serializes `id` including its own start/end tags (`Element.outerHTML`).
+pub fn serialize_outer_html(dom: DomArena, id: NodeId) -> str {
+    if !dom.is_valid(id) {
+        return ""
+    }
+    let stack: Vec<HtmlOutFrame> = [.Enter { id: id, rawtext_parent: false }]
+    run_html_serializer(dom, mut stack)
+}
+
+/// Serializes the children of `id` (`Element.innerHTML`).
+/// For HTML `<template>` elements, serializes the children of `template_content`.
+pub fn serialize_inner_html(dom: DomArena, id: NodeId) -> str {
+    if !dom.is_valid(id) {
+        return ""
+    }
+    let stack: Vec<HtmlOutFrame> = []
+    if dom.nodes[id.raw.to_u64()].data is .Element { tag, tag_name, ns, template_content, .. } {
+        if ns == .Html && tag == vein_core.ATOM_TEMPLATE {
+            if template_content is .Some(frag_id) && dom.is_valid(frag_id) {
+                push_children_html(dom, frag_id, false, mut stack)
+            }
+        } else {
+            let child_rawtext = ns == .Html && is_html_rawtext_element(tag_name)
+            push_children_html(dom, id, child_rawtext, mut stack)
+        }
+    } else {
+        push_children_html(dom, id, false, mut stack)
+    }
+    run_html_serializer(dom, mut stack)
+}

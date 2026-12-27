@@ -1,0 +1,20 @@
+PASS: childNodes length
+PASS: firstChild
+PASS: lastChild
+PASS: nextSibling
+PASS: previousSibling
+PASS: parentNode
+PASS: isConnected
+PASS: removed id
+PASS: removed parentNode
+PASS: removed isConnected
+PASS: after remove length
+PASS: replaceChild first
+PASS: frag emptied
+PASS: root after frag
+PASS: cloneDeep children
+PASS: cloneDeep distinct
+PASS: cloneShallow children
+PASS: before works
+PASS: remove works
+DONE

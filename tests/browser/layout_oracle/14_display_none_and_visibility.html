@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>display:none vs visibility:hidden</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .a { width: 100px; height: 40px; }
+        .none { display: none; width: 100px; height: 100px; }
+        .hid { visibility: hidden; width: 100px; height: 50px; }
+        .after { width: 100px; height: 40px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="a" data-t="a"></div>
+        <div class="none" data-t="none"></div>
+        <div class="hid" data-t="hid"></div>
+        <div class="after" data-t="after"></div>
+        
+</body>
+</html>

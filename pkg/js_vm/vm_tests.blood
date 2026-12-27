@@ -1,0 +1,331 @@
+namespace vein_js_vm
+
+test "nan-boxed JsValue tags and ECMA-262 primitive equality" {
+    assert JS_UNDEFINED.is_undefined() && !JS_UNDEFINED.is_number()
+    assert JS_NULL.is_null() && JS_NULL.is_nullish() && JS_UNDEFINED.is_nullish()
+    assert JS_TRUE.is_bool() && JS_TRUE.as_bool() && !JS_FALSE.as_bool()
+    assert JS_EMPTY.is_empty() && !JS_EMPTY.to_bool()
+
+    // Smi i32 extremes
+    let imin = JsValue.from_i32(std.i32.MIN)
+    let imax = JsValue.from_i32(std.i32.MAX)
+    assert imin.is_int() && imin.is_number() && imin.as_i32() == std.i32.MIN
+    assert imax.is_int() && imax.is_number() && imax.as_i32() == std.i32.MAX
+
+    // f64, +0, -0, Infinity, -Infinity, NaN
+    let pz = JsValue.from_i32(0)
+    let nz = JsValue.from_number(-0.0)
+    assert nz.is_f64() && nz.bits == NEG_ZERO_BITS
+    assert JsValue.strict_eq(pz, nz)
+    assert JsValue.same_value_zero(pz, nz)
+    assert !JsValue.same_value(pz, nz)
+
+    let nan1 = JsValue.from_f64(0.0 / 0.0)
+    let nan2 = JS_NAN
+    assert !JsValue.strict_eq(nan1, nan2)
+    assert JsValue.same_value(nan1, nan2)
+    assert JsValue.same_value_zero(nan1, nan2)
+
+    let inf = JsValue.from_f64(std.f64.from_bits(POS_INF_BITS))
+    let ninf = JsValue.from_f64(std.f64.from_bits(NEG_INF_BITS))
+    assert inf.is_f64() && inf.is_number() && inf.as_f64().is_infinite()
+    assert ninf.is_f64() && ninf.is_number() && ninf.as_f64() < 0.0
+
+    // Int vs equivalent f64
+    let i42 = JsValue.from_i32(42)
+    let f42 = JsValue.from_f64(42.0)
+    assert JsValue.strict_eq(i42, f42)
+    assert JsValue.same_value(i42, f42)
+
+    // Typed heap handles
+    let ov = JsValue.from_obj(ObjId { raw: 7 })
+    let sv = JsValue.from_str(StrId { raw: 19 })
+    let yv = JsValue.from_sym(SymId { raw: 3 })
+    let bv = JsValue.from_bigint(BigIntId { raw: 5 })
+    assert ov.is_obj() && ov.as_obj().raw == 7 && ov.is_heap_ref()
+    assert sv.is_str() && sv.as_str().raw == 19 && sv.is_heap_ref()
+    assert yv.is_sym() && yv.as_sym().raw == 3 && yv.is_heap_ref()
+    assert bv.is_bigint() && bv.as_bigint().raw == 5 && bv.is_heap_ref()
+
+    // Exact ToInt32 / ToUint32
+    assert f64_to_i32(0.0 / 0.0) == 0
+    assert f64_to_i32(std.f64.from_bits(POS_INF_BITS)) == 0
+    assert f64_to_i32(-3.9) == -3
+    assert f64_to_i32(4294967297.0) == 1
+    assert f64_to_u32(-1.0) == 0xffff_ffffu32
+}
+
+test "dual-rep JsString ascii utf16 surrogates and StringToNumber" {
+    let a = JsString.from_str("hello")
+    assert a.is_ascii() && a.len() == 5
+    assert a.char_code_at(1) == .Some(101u16)
+    assert a.slice_units(1, 4).to_utf8() == "ell"
+
+    // Non-BMP emoji U+1F600 -> 2 UTF-16 surrogate code units
+    let u = JsString.from_str("a😀b")
+    assert !u.is_ascii() && u.len() == 4
+    assert u.char_code_at(0) == .Some(97u16)
+    assert u.char_code_at(1) == .Some(0xd83du16)
+    assert u.char_code_at(2) == .Some(0xde00u16)
+    assert u.char_code_at(3) == .Some(98u16)
+    assert u.to_utf8() == "a😀b"
+
+    let c = JsString.concat(a, JsString.from_str(" world"))
+    assert c.is_ascii() && c.to_utf8() == "hello world"
+
+    assert JsString.from_str("   42.5  ").to_number() == 42.5
+    assert JsString.from_str("").to_number() == 0.0
+    assert JsString.from_str("0xff").to_number() == 255.0
+    assert JsString.from_str("0b1010").to_number() == 10.0
+    assert JsString.from_str("0o77").to_number() == 63.0
+    assert JsString.from_str("-Infinity").to_number() < -1.0e300
+    assert JsString.from_str("nope").to_number().is_nan()
+}
+
+test "shapes transitions dictionary fallback and proto_epoch" {
+    let vm = Vm.new()
+    let ax = vm.atoms.intern("x")
+    let ay = vm.atoms.intern("y")
+
+    let o1 = vm.alloc_object()
+    let o2 = vm.alloc_object()
+    let _ = vm.set_prop(o1, ax, JsValue.from_i32(10))
+    let _ = vm.set_prop(o1, ay, JsValue.from_i32(20))
+    let _ = vm.set_prop(o2, ax, JsValue.from_i32(30))
+    let _ = vm.set_prop(o2, ay, JsValue.from_i32(40))
+    // Same insertion order shares exact ShapeId!
+    assert vm.heap.objects[o1.raw.to_u64()].obj.shape == vm.heap.objects[o2.raw.to_u64()].obj.shape
+    assert !vm.heap.objects[o1.raw.to_u64()].obj.is_dict
+    assert vm.get_prop(o1, ax) == JsValue.from_i32(10)
+    assert vm.get_prop(o2, ay) == JsValue.from_i32(40)
+
+    // Delete transitions o1 to dictionary mode without disturbing o2
+    assert vm.delete_prop(o1, ax)
+    assert vm.heap.objects[o1.raw.to_u64()].obj.is_dict
+    assert !vm.heap.objects[o2.raw.to_u64()].obj.is_dict
+    assert vm.get_prop(o1, ax).is_undefined()
+    assert vm.get_prop(o1, ay) == JsValue.from_i32(20)
+
+    // > 64 properties transitions to dictionary mode cleanly
+    let big = vm.alloc_object()
+    for i in 0..70u32 {
+        let k = vm.atoms.intern("p$i")
+        let _ = vm.set_prop(big, k, JsValue.from_i32(i.to_i32()))
+    }
+    assert vm.heap.objects[big.raw.to_u64()].obj.is_dict
+    let k69 = vm.atoms.intern("p69")
+    assert vm.get_prop(big, k69) == JsValue.from_i32(69)
+
+    // Prototype mutation bumps proto_epoch
+    let e0 = vm.heap.shapes.proto_epoch
+    let _ = vm.set_prop(vm.object_proto, ax, JsValue.from_i32(99))
+    assert vm.heap.shapes.proto_epoch > e0
+    assert vm.get_prop(o1, ax) == JsValue.from_i32(99)
+}
+
+test "bytecode loop inline cache hits and prototype invalidation" {
+    let vm = Vm.new()
+    let ax = vm.atoms.intern("x")
+    let aobj = vm.atoms.intern("obj")
+
+    let obj = vm.alloc_object()
+    let _ = vm.set_prop(obj, ax, JsValue.from_i32(7))
+    vm.set_global("obj", JsValue.from_obj(obj))
+
+    // Sum obj.x 20 times in a tight bytecode loop:
+    // r0 = obj, r1 = acc (0), r2 = i (0), r3 = limit (20), r4 = tmp
+    let proto = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 5)
+    let ic = proto.chunk.alloc_ic()
+    let _ = proto.chunk.emit(.GetGlobal { dst: 0, atom: aobj }, 1)
+    let _ = proto.chunk.emit(.LoadInt { dst: 1, val: 0 }, 1)
+    let _ = proto.chunk.emit(.LoadInt { dst: 2, val: 0 }, 1)
+    let _ = proto.chunk.emit(.LoadInt { dst: 3, val: 20 }, 1)
+    let loop_pc = proto.chunk.emit(.GetPropIC { dst: 4, obj: 0, atom: ax, ic }, 2)
+    let _ = proto.chunk.emit(.Add { dst: 1, lhs: 1, rhs: 4 }, 2)
+    let _ = proto.chunk.emit(.Inc { reg: 2 }, 2)
+    let _ = proto.chunk.emit(.LtJump { lhs: 2, rhs: 3, target: loop_pc }, 2)
+    let _ = proto.chunk.emit(.Return { src: 1 }, 3)
+
+    let pid = vm.add_proto(move proto)
+    let res = vm.start_proto(pid)
+    assert res is .Done(v) && v == JsValue.from_i32(140)
+    // 1 miss to warm IC + 19 monomorphic hits!
+    assert vm.ic_misses == 1
+    assert vm.ic_hits == 19
+}
+
+test "closures with open and closed mutable upvalues" {
+    let vm = Vm.new()
+    // Inner closure: increments upvalue[0] and returns its new value
+    // r0 = tmp
+    let inner = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 1)
+    inner.upvalues.push(UpvalueDesc { is_local: true, index: 0 })
+    let _ = inner.chunk.emit(.GetUpval { dst: 0, idx: 0 }, 1)
+    let _ = inner.chunk.emit(.Inc { reg: 0 }, 1)
+    let _ = inner.chunk.emit(.SetUpval { idx: 0, val: 0 }, 1)
+    let _ = inner.chunk.emit(.Return { src: 0 }, 1)
+    let inner_id = vm.add_proto(move inner)
+
+    // Outer factory: let count = 10; return () => ++count;
+    // r0 = count (10), r1 = closure
+    let outer = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 2)
+    let _ = outer.chunk.emit(.LoadInt { dst: 0, val: 10 }, 1)
+    let _ = outer.chunk.emit(.NewClosure { dst: 1, proto: inner_id }, 2)
+    let _ = outer.chunk.emit(.Return { src: 1 }, 3)
+    let outer_id = vm.add_proto(move outer)
+
+    // Caller gets closure (outer returns & closes upvalue!), then calls it twice via call_js_function
+    let created = vm.start_proto(outer_id)
+    assert created is .Done(_)
+    let closure = match created {
+        .Done(v) => v
+        _ => JS_UNDEFINED
+    }
+    assert vm.open_upvals.len() == 0
+    let c1 = vm.call_js_function(closure, JS_UNDEFINED, [])
+    let c2 = vm.call_js_function(closure, JS_UNDEFINED, [])
+    assert c1 is .Done(v1) && v1 == JsValue.from_i32(11)
+    assert c2 is .Done(v2) && v2 == JsValue.from_i32(12)
+}
+
+test "exceptions unwind across nested call frames" {
+    let vm = Vm.new()
+    // Callee throws 404
+    let callee = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 1)
+    let _ = callee.chunk.emit(.LoadInt { dst: 0, val: 404 }, 1)
+    let _ = callee.chunk.emit(.Throw { src: 0 }, 1)
+    let callee_id = vm.add_proto(move callee)
+
+    // Caller: try { callee() } catch (e) { return e + 1 }
+    // r0 = callee closure, r1 = call dst, r2 = caught err, r3 = 1, r4 = out
+    let caller = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 5)
+    let _ = caller.chunk.emit(.NewClosure { dst: 0, proto: callee_id }, 1)
+    let _ = caller.chunk.emit(.EnterTry { handler_idx: 0 }, 2)
+    let try_start = caller.chunk.emit(.Call { dst: 1, callee: 0, arg_base: 0, argc: 0 }, 2)
+    let _ = caller.chunk.emit(.LeaveTry, 2)
+    let _ = caller.chunk.emit(.Return { src: 1 }, 2)
+    let catch_pc = caller.chunk.emit(.LoadInt { dst: 3, val: 1 }, 3)
+    let _ = caller.chunk.emit(.Add { dst: 4, lhs: 2, rhs: 3 }, 3)
+    let _ = caller.chunk.emit(.Return { src: 4 }, 3)
+    let _ = caller.chunk.add_handler(ExceptionHandler {
+        try_start
+        try_end: catch_pc
+        catch_pc: .Some(catch_pc)
+        catch_reg: 2
+        finally_pc: .None
+    })
+    let caller_id = vm.add_proto(move caller)
+    let res = vm.start_proto(caller_id)
+    assert res is .Done(v) && v == JsValue.from_i32(405)
+}
+
+test "VmYield.HostCall trampoline return and throw into try-catch" {
+    let vm = Vm.new()
+    let host_add_id = HOST_FN_ID_BASE + 1
+    let _ = vm.register_host_fn("hostAdd", host_add_id)
+    let a_host = vm.atoms.intern("hostAdd")
+
+    // Script: try { return hostAdd(19, 23) + 100 } catch (e) { return e }
+    // r0 = hostAdd, r1 = 19, r2 = 23, r3 = result, r4 = 100, r5 = sum, r6 = err
+    let p = FunctionProto.new(vein_core.ATOM_EMPTY, 0, 7)
+    let _ = p.chunk.emit(.GetGlobal { dst: 0, atom: a_host }, 1)
+    let _ = p.chunk.emit(.LoadInt { dst: 1, val: 19 }, 1)
+    let _ = p.chunk.emit(.LoadInt { dst: 2, val: 23 }, 1)
+    let _ = p.chunk.emit(.EnterTry { handler_idx: 0 }, 1)
+    let try_start = p.chunk.emit(.Call { dst: 3, callee: 0, arg_base: 1, argc: 2 }, 1)
+    let _ = p.chunk.emit(.LeaveTry, 1)
+    let _ = p.chunk.emit(.LoadInt { dst: 4, val: 100 }, 1)
+    let _ = p.chunk.emit(.Add { dst: 5, lhs: 3, rhs: 4 }, 1)
+    let _ = p.chunk.emit(.Return { src: 5 }, 1)
+    let catch_pc = p.chunk.emit(.Return { src: 6 }, 2)
+    let _ = p.chunk.add_handler(ExceptionHandler {
+        try_start
+        try_end: catch_pc
+        catch_pc: .Some(catch_pc)
+        catch_reg: 6
+        finally_pc: .None
+    })
+    let pid = vm.add_proto(move p)
+
+    // Case 1: Host returns 42 -> JS computes 142
+    let y1 = vm.start_proto(pid)
+    assert y1 is .HostCall { host_fn_id, args, .. } && host_fn_id == host_add_id && args.len() == 2 && args[0] == JsValue.from_i32(19) && args[1] == JsValue.from_i32(23)
+    let done1 = vm.resume_host_return(JsValue.from_i32(42))
+    assert done1 is .Done(v) && v == JsValue.from_i32(142)
+
+    // Case 2: Host throws 999 -> caught by JS try/catch!
+    let y2 = vm.start_proto(pid)
+    assert y2 is .HostCall { .. }
+    let done2 = vm.resume_host_throw(JsValue.from_i32(999))
+    assert done2 is .Done(v2) && v2 == JsValue.from_i32(999)
+}
+
+test "gc_stress preserves rooted objects and reclaims garbage" {
+    let vm = Vm.new()
+    vm.gc_collect()
+    let base_live = vm.heap.live_objects
+    let keep = vm.alloc_object()
+    let ak = vm.atoms.intern("secret")
+    let msg = vm.alloc_string("alive!")
+    let _ = vm.set_prop(keep, ak, JsValue.from_str(msg))
+    vm.pin_root(JsValue.from_obj(keep))
+
+    vm.set_gc_stress(true)
+    for i in 0..80u32 {
+        let trash = vm.alloc_object()
+        let _ = vm.set_prop(trash, ak, JsValue.from_i32(i.to_i32()))
+        let _ = vm.alloc_string("garbage_$i")
+    }
+    vm.set_gc_stress(false)
+    vm.gc_collect()
+
+    assert vm.heap.gc_count >= 80
+    assert vm.heap.live_objects == base_live + 1
+    let still = vm.get_prop(keep, ak)
+    assert vm.to_utf8(still) == "alive!"
+}
+
+test "recursive fib(18) bytecode and microtask FIFO drain" {
+    let vm = Vm.new()
+    let a_fib = vm.atoms.intern("fib")
+    // fib(n): r0 = n, r1 = 2, r2 = fn, r3 = arg, r4 = a, r5 = b
+    let fib = FunctionProto.new(a_fib, 1, 6)
+    let _ = fib.chunk.emit(.LoadInt { dst: 1, val: 2 }, 1)
+    let _ = fib.chunk.emit(.LtJump { lhs: 0, rhs: 1, target: 11 }, 1)
+    let _ = fib.chunk.emit(.GetGlobal { dst: 2, atom: a_fib }, 2)
+    let _ = fib.chunk.emit(.LoadInt { dst: 1, val: 1 }, 2)
+    let _ = fib.chunk.emit(.Sub { dst: 3, lhs: 0, rhs: 1 }, 2)
+    let _ = fib.chunk.emit(.Call { dst: 4, callee: 2, arg_base: 3, argc: 1 }, 2)
+    let _ = fib.chunk.emit(.LoadInt { dst: 1, val: 2 }, 2)
+    let _ = fib.chunk.emit(.Sub { dst: 3, lhs: 0, rhs: 1 }, 2)
+    let _ = fib.chunk.emit(.Call { dst: 5, callee: 2, arg_base: 3, argc: 1 }, 2)
+    let _ = fib.chunk.emit(.Add { dst: 4, lhs: 4, rhs: 5 }, 2)
+    let _ = fib.chunk.emit(.Return { src: 4 }, 2)
+    // pc=11: base case
+    let _ = fib.chunk.emit(.Return { src: 0 }, 1)
+    let fib_pid = vm.add_proto(move fib)
+    let fib_cls = vm.alloc_closure(fib_pid, [])
+    vm.set_global("fib", JsValue.from_obj(fib_cls))
+
+    let r = vm.call_js_function(JsValue.from_obj(fib_cls), JS_UNDEFINED, [JsValue.from_i32(18)])
+    assert r is .Done(v) && v == JsValue.from_i32(2584)
+
+    // Microtask FIFO ordering test
+    let log_arr = vm.alloc_array([])
+    vm.set_global("log", JsValue.from_obj(log_arr))
+    let a_log = vm.atoms.intern("log")
+    // push_val(idx, val): log[idx] = val
+    let pusher = FunctionProto.new(vein_core.ATOM_EMPTY, 2, 3)
+    let _ = pusher.chunk.emit(.GetGlobal { dst: 2, atom: a_log }, 1)
+    let _ = pusher.chunk.emit(.SetElem { obj: 2, key: 0, val: 1 }, 1)
+    let _ = pusher.chunk.emit(.Return { src: 1 }, 1)
+    let pusher_pid = vm.add_proto(move pusher)
+    let pusher_cls = JsValue.from_obj(vm.alloc_closure(pusher_pid, []))
+
+    vm.enqueue_microtask(pusher_cls, JS_UNDEFINED, [JsValue.from_i32(0), JsValue.from_i32(10)])
+    vm.enqueue_microtask(pusher_cls, JS_UNDEFINED, [JsValue.from_i32(1), JsValue.from_i32(20)])
+    let md = vm.drain_microtasks()
+    assert md is .Done(_)
+    assert vm.get_elem(JsValue.from_obj(log_arr), JsValue.from_i32(0)) == JsValue.from_i32(10)
+    assert vm.get_elem(JsValue.from_obj(log_arr), JsValue.from_i32(1)) == JsValue.from_i32(20)
+}

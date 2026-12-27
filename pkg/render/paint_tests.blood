@@ -1,0 +1,163 @@
+namespace vein_render
+
+priv fn build_test_page(
+    css_text: str,
+    build_body: |mut vein_dom.DomArena, vein_dom.NodeId| -> (),
+    w: f32,
+    h: f32,
+    ahem: bool,
+) -> (vein_dom.DomArena, vein_layout.LayoutTree) {
+    let dom = vein_dom.DomArena.new()
+    let html = dom.create_element("html")
+    let head = dom.create_element("head")
+    let style_el = dom.create_element("style")
+    let style_txt = dom.create_text(css_text)
+    let body = dom.create_element("body")
+    let _ = dom.append_child(dom.root, html)
+    let _ = dom.append_child(html, head)
+    let _ = dom.append_child(head, style_el)
+    let _ = dom.append_child(style_el, style_txt)
+    let _ = dom.append_child(html, body)
+    build_body(mut dom, body)
+
+    let media = vein_css.MediaQueryEnv.default()
+    media.width = w
+    media.height = h
+    let styles = vein_css.compute_styles_for_document(dom, [], media, vein_css.ElementState.empty())
+    let layout = vein_layout.build_layout_tree(dom, styles, vein_core.Size.new(w, h), ahem)
+    (move dom, move layout)
+}
+
+test "paint z-index order negative vs normal vs positive and hit_test" {
+    let css = "html,body{margin:0;padding:0;} "
+    css.push("#neg{position:absolute;left:10px;top:10px;width:60px;height:60px;background:#ff0000;z-index:-1;} ")
+    css.push("#mid{position:relative;width:60px;height:60px;margin:10px;background:#00ff00;} ")
+    css.push("#pos{position:absolute;left:10px;top:10px;width:60px;height:60px;background:#0000ff;z-index:5;}")
+
+    let page = build_test_page(
+        css,
+        { mut dom, body =>
+            // Put positive z-index FIRST in DOM, negative LAST, to prove z-index beats DOM order!
+            let pos = dom.create_element("div"); dom.set_attr(pos, "id", "pos")
+            let mid = dom.create_element("div"); dom.set_attr(mid, "id", "mid")
+            let neg = dom.create_element("div"); dom.set_attr(neg, "id", "neg")
+            let _ = dom.append_child(body, pos)
+            let _ = dom.append_child(body, mid)
+            let _ = dom.append_child(body, neg)
+        },
+        100.0,
+        100.0,
+        true,
+    )
+
+    let dl = build_display_list(page.0, page.1, true)
+    let fb = rasterize(dl, 100u32, 100u32, vein_core.Color.white())
+    // At (25, 25), z-index: 5 (#pos, blue) must be topmost!
+    let px = fb.get_pixel(25u32, 25u32)
+    assert px == vein_core.Color.rgb(0u8, 0u8, 255u8)
+
+    // Hit test at (25, 25) must return `#pos`'s NodeId.
+    let .Some(pos_nid) = page.0.get_element_by_id("pos") else { assert false; return }
+    assert hit_test(dl, 25.0, 25.0) == .Some(pos_nid.raw)
+}
+
+test "paint stacking context isolation traps high child z-index inside lower parent context" {
+    let css = "html,body{margin:0;padding:0;} "
+    css.push("#low{position:absolute;left:0;top:0;width:80px;height:80px;z-index:1;} ")
+    css.push("#high_inside_low{position:absolute;left:0;top:0;width:80px;height:80px;background:#ff0000;z-index:999;} ")
+    css.push("#top{position:absolute;left:0;top:0;width:80px;height:80px;background:#00ff00;z-index:2;}")
+
+    let page = build_test_page(
+        css,
+        { mut dom, body =>
+            let low = dom.create_element("div"); dom.set_attr(low, "id", "low")
+            let hi = dom.create_element("div"); dom.set_attr(hi, "id", "high_inside_low")
+            let top = dom.create_element("div"); dom.set_attr(top, "id", "top")
+            let _ = dom.append_child(low, hi)
+            let _ = dom.append_child(body, low)
+            let _ = dom.append_child(body, top)
+        },
+        100.0,
+        100.0,
+        true,
+    )
+
+    let fb = paint_layout(page.0, page.1, 100u32, 100u32, vein_core.Color.white(), true)
+    // `#top` (z:2, green) MUST paint OVER `#high_inside_low` (z:999 inside z:1 parent)!
+    let px = fb.get_pixel(40u32, 40u32)
+    assert px == vein_core.Color.rgb(0u8, 255u8, 0u8)
+}
+
+test "paint overflow hidden clipping opacity compositing and visibility hidden" {
+    let css = "html,body{margin:0;padding:0;} "
+    css.push("#clip{overflow:hidden;width:40px;height:40px;} ")
+    css.push("#wide{width:90px;height:40px;background:#ff0000;} ")
+    css.push("#op{position:absolute;left:0;top:50px;width:40px;height:40px;background:#ff0000;opacity:0.5;} ")
+    css.push("#hid{position:absolute;left:50px;top:50px;width:40px;height:40px;background:#0000ff;visibility:hidden;} ")
+    css.push("#vis{width:20px;height:20px;background:#00ff00;visibility:visible;}")
+
+    let page = build_test_page(
+        css,
+        { mut dom, body =>
+            let clip = dom.create_element("div"); dom.set_attr(clip, "id", "clip")
+            let wide = dom.create_element("div"); dom.set_attr(wide, "id", "wide")
+            let op = dom.create_element("div"); dom.set_attr(op, "id", "op")
+            let hid = dom.create_element("div"); dom.set_attr(hid, "id", "hid")
+            let vis = dom.create_element("div"); dom.set_attr(vis, "id", "vis")
+            let _ = dom.append_child(clip, wide)
+            let _ = dom.append_child(hid, vis)
+            let _ = dom.append_child(body, clip)
+            let _ = dom.append_child(body, op)
+            let _ = dom.append_child(body, hid)
+        },
+        100.0,
+        100.0,
+        true,
+    )
+
+    let fb = paint_layout(page.0, page.1, 100u32, 100u32, vein_core.Color.white(), true)
+    // Inside clip (20, 20) is red; outside clip (60, 20) remains white!
+    assert fb.get_pixel(20u32, 20u32) == vein_core.Color.rgb(255u8, 0u8, 0u8)
+    assert fb.get_pixel(60u32, 20u32) == vein_core.Color.white()
+
+    // Half-opacity red over white blends to ~(255, 127..128, 127..128).
+    let op_px = fb.get_pixel(20u32, 70u32)
+    assert op_px.r == 255u8 && op_px.g >= 120u8 && op_px.g <= 135u8 && op_px.b >= 120u8 && op_px.b <= 135u8
+
+    // Visibility hidden hides `#hid` (white at 80,80), but `#vis` child paints green at (60,60)!
+    assert fb.get_pixel(60u32, 60u32) == vein_core.Color.rgb(0u8, 255u8, 0u8)
+    assert fb.get_pixel(80u32, 80u32) == vein_core.Color.white()
+}
+
+test "paint rounded border box shadow Ahem text run and valid PNG output" {
+    let css = "html,body{margin:0;padding:0;font-size:16px;line-height:1;} "
+    css.push("#card{width:80px;height:40px;margin:10px;background:#eeeeee;border:4px solid #000000;border-radius:6px;box-shadow:2px 2px 4px rgba(0,0,0,0.5);color:#112233;text-decoration:underline;}")
+
+    let page = build_test_page(
+        css,
+        { mut dom, body =>
+            let card = dom.create_element("div"); dom.set_attr(card, "id", "card")
+            let txt = dom.create_text("AA")
+            let _ = dom.append_child(card, txt)
+            let _ = dom.append_child(body, card)
+        },
+        120.0,
+        80.0,
+        true,
+    )
+
+    let dl = build_display_list(page.0, page.1, true)
+    let dump = dump_display_list(dl)
+    assert dump.len() > 0u64
+
+    let fb = rasterize(dl, 120u32, 80u32, vein_core.Color.white())
+    // Ahem glyph "AA" at content origin (14, 14) renders solid color #112233.
+    let glyph_px = fb.get_pixel(18u32, 18u32)
+    assert glyph_px == vein_core.Color.rgb(0x11u8, 0x22u8, 0x33u8)
+
+    // Encode to PNG and verify 8-byte PNG signature & IHDR/IEND framing.
+    let png = paint_layout_to_png(page.0, page.1, 120u32, 80u32, vein_core.Color.white(), true)
+    assert png.len() > 64u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    assert png[4] == 13u8 && png[5] == 10u8 && png[6] == 26u8 && png[7] == 10u8
+}

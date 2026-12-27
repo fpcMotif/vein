@@ -1,0 +1,12 @@
+PASS: stopPropagation blocks parent
+PASS: stopImmediatePropagation blocks sibling listener
+PASS: dispatchEvent false when prevented
+PASS: defaultPrevented true
+PASS: dispatchEvent true when non-cancelable
+PASS: defaultPrevented false
+PASS: once fires once
+PASS: capture mismatch keeps listener
+PASS: capture match removes listener
+PASS: CustomEvent detail
+PASS: inline onclick
+DONE

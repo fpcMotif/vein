@@ -1,0 +1,11 @@
+Package {
+    name: "vein_layout"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "vein_core" }
+        Dep { name: "vein_dom" }
+        Dep { name: "vein_css" }
+    ]
+}

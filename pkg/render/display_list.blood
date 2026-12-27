@@ -1,0 +1,376 @@
+/// Serializable Display List IR, deterministic text dumper, and reverse paint-order hit testing.
+namespace vein_render
+
+@derive(Copy, Eq, Show)
+pub struct GradientStop {
+    pub offset: f32
+    pub color: vein_core.Color
+}
+
+@inline
+pub fn GradientStop.new(offset: f32, color: vein_core.Color) -> GradientStop {
+    GradientStop { offset, color }
+}
+
+pub enum DisplayItem {
+    FillRect {
+        rect: vein_core.Rect
+        color: vein_core.Color
+    }
+    FillRoundedRect {
+        rect: vein_core.Rect
+        radii: [f32; 4]
+        color: vein_core.Color
+    }
+    StrokeBorder {
+        rect: vein_core.Rect
+        widths: vein_core.Edges
+        colors: [vein_core.Color; 4]
+        radii: [f32; 4]
+    }
+    LinearGradient {
+        rect: vein_core.Rect
+        angle_deg: f32
+        stops: Vec<GradientStop>
+    }
+    BoxShadow {
+        rect: vein_core.Rect
+        offset_x: f32
+        offset_y: f32
+        blur: f32
+        spread: f32
+        color: vein_core.Color
+        inset: bool
+    }
+    TextRun {
+        x: f32
+        y: f32
+        text: str
+        font_size: f32
+        color: vein_core.Color
+        bold: bool
+        ahem: bool
+    }
+    PushClip {
+        rect: vein_core.Rect
+        radii: [f32; 4]
+    }
+    PopClip
+    PushOpacity {
+        opacity: f32
+    }
+    PopOpacity
+    HitRegion {
+        rect: vein_core.Rect
+        node_id: u32
+    }
+}
+
+pub struct DisplayList {
+    pub items: Vec<DisplayItem>
+}
+
+pub fn DisplayList.new() -> DisplayList {
+    DisplayList { items: [] }
+}
+
+pub fn DisplayList.with_capacity(cap: u64) -> DisplayList {
+    DisplayList { items: Vec.with_capacity(cap) }
+}
+
+pub fn DisplayList.len(dl: DisplayList) -> u64 {
+    dl.items.len()
+}
+
+pub fn DisplayList.is_empty(dl: DisplayList) -> bool {
+    dl.items.len() == 0u64
+}
+
+pub fn DisplayList.push(mut dl: DisplayList, move item: DisplayItem) {
+    dl.items.push(move item)
+}
+
+pub fn DisplayList.fill_rect(mut dl: DisplayList, rect: vein_core.Rect, color: vein_core.Color) {
+    dl.items.push(DisplayItem.FillRect { rect, color })
+}
+
+pub fn DisplayList.fill_rounded_rect(mut dl: DisplayList, rect: vein_core.Rect, radii: [f32; 4], color: vein_core.Color) {
+    dl.items.push(DisplayItem.FillRoundedRect { rect, radii, color })
+}
+
+pub fn DisplayList.stroke_border(
+    mut dl: DisplayList,
+    rect: vein_core.Rect,
+    widths: vein_core.Edges,
+    colors: [vein_core.Color; 4],
+    radii: [f32; 4],
+) {
+    dl.items.push(DisplayItem.StrokeBorder { rect, widths, colors, radii })
+}
+
+pub fn DisplayList.linear_gradient(
+    mut dl: DisplayList,
+    rect: vein_core.Rect,
+    angle_deg: f32,
+    move stops: Vec<GradientStop>,
+) {
+    dl.items.push(DisplayItem.LinearGradient { rect, angle_deg, stops: move stops })
+}
+
+pub fn DisplayList.box_shadow(
+    mut dl: DisplayList,
+    rect: vein_core.Rect,
+    offset_x: f32,
+    offset_y: f32,
+    blur: f32,
+    spread: f32,
+    color: vein_core.Color,
+    inset: bool,
+) {
+    dl.items.push(DisplayItem.BoxShadow { rect, offset_x, offset_y, blur, spread, color, inset })
+}
+
+pub fn DisplayList.text_run(
+    mut dl: DisplayList,
+    x: f32,
+    y: f32,
+    move text: str,
+    style: TextStyle,
+) {
+    dl.items.push(DisplayItem.TextRun {
+        x
+        y
+        text: move text
+        font_size: style.font_size
+        color: style.color
+        bold: style.bold
+        ahem: style.ahem
+    })
+}
+
+pub fn DisplayList.push_clip(mut dl: DisplayList, rect: vein_core.Rect, radii: [f32; 4]) {
+    dl.items.push(DisplayItem.PushClip { rect, radii })
+}
+
+pub fn DisplayList.pop_clip(mut dl: DisplayList) {
+    dl.items.push(DisplayItem.PopClip)
+}
+
+pub fn DisplayList.push_opacity(mut dl: DisplayList, opacity: f32) {
+    dl.items.push(DisplayItem.PushOpacity { opacity })
+}
+
+pub fn DisplayList.pop_opacity(mut dl: DisplayList) {
+    dl.items.push(DisplayItem.PopOpacity)
+}
+
+pub fn DisplayList.hit_region(mut dl: DisplayList, rect: vein_core.Rect, node_id: u32) {
+    dl.items.push(DisplayItem.HitRegion { rect, node_id })
+}
+
+priv fn fmt_f32(v: f32) -> str {
+    let rounded = std.f32.round(v)
+    if std.f32.abs(v - rounded) < 0.0005 {
+        let iv = rounded.to_i32()
+        "$iv"
+    } else {
+        "$v"
+    }
+}
+
+priv fn fmt_rect(r: vein_core.Rect) -> str {
+    let x = fmt_f32(r.x)
+    let y = fmt_f32(r.y)
+    let w = fmt_f32(r.w)
+    let h = fmt_f32(r.h)
+    "[$x,$y ${w}x$h]"
+}
+
+priv fn fmt_color(c: vein_core.Color) -> str {
+    "rgba(${c.r},${c.g},${c.b},${c.a})"
+}
+
+priv fn fmt_radii(r: [f32; 4]) -> str {
+    let r0 = fmt_f32(r[0])
+    let r1 = fmt_f32(r[1])
+    let r2 = fmt_f32(r[2])
+    let r3 = fmt_f32(r[3])
+    "($r0,$r1,$r2,$r3)"
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u32) {
+    let i: u32 = 0
+    while i < depth {
+        out.push_str("  ")
+        i += 1u32
+    }
+}
+
+/// Formats `dl` into a deterministic, human-readable text dump for golden testing and debugging.
+pub fn dump_display_list(dl: DisplayList) -> str {
+    let out = std.bytes.Bytes.with_capacity(dl.items.len() * 48u64)
+    let depth: u32 = 0
+    for i in 0u64..dl.items.len() {
+        let item = dl.items.get_view(i)
+        let .Some(it) = item else { continue }
+        match it {
+            .PopClip => {
+                if depth > 0u32 { depth -= 1u32 }
+                push_indent(mut out, depth)
+                out.push_str("PopClip\n")
+            }
+            .PopOpacity => {
+                if depth > 0u32 { depth -= 1u32 }
+                push_indent(mut out, depth)
+                out.push_str("PopOpacity\n")
+            }
+            .PushClip { rect, radii } => {
+                push_indent(mut out, depth)
+                out.push_str("PushClip ")
+                out.push_str(fmt_rect(rect))
+                out.push_str(" r=")
+                out.push_str(fmt_radii(radii))
+                out.push_byte(10u8)
+                depth += 1u32
+            }
+            .PushOpacity { opacity } => {
+                push_indent(mut out, depth)
+                out.push_str("PushOpacity ")
+                out.push_str(fmt_f32(opacity))
+                out.push_byte(10u8)
+                depth += 1u32
+            }
+            .FillRect { rect, color } => {
+                push_indent(mut out, depth)
+                out.push_str("FillRect ")
+                out.push_str(fmt_rect(rect))
+                out.push_byte(32u8)
+                out.push_str(fmt_color(color))
+                out.push_byte(10u8)
+            }
+            .FillRoundedRect { rect, radii, color } => {
+                push_indent(mut out, depth)
+                out.push_str("FillRoundedRect ")
+                out.push_str(fmt_rect(rect))
+                out.push_str(" r=")
+                out.push_str(fmt_radii(radii))
+                out.push_byte(32u8)
+                out.push_str(fmt_color(color))
+                out.push_byte(10u8)
+            }
+            .StrokeBorder { rect, widths, colors, radii } => {
+                push_indent(mut out, depth)
+                out.push_str("StrokeBorder ")
+                out.push_str(fmt_rect(rect))
+                out.push_str(" w=(")
+                out.push_str(fmt_f32(widths.top))
+                out.push_byte(44u8)
+                out.push_str(fmt_f32(widths.right))
+                out.push_byte(44u8)
+                out.push_str(fmt_f32(widths.bottom))
+                out.push_byte(44u8)
+                out.push_str(fmt_f32(widths.left))
+                out.push_str(") r=")
+                out.push_str(fmt_radii(radii))
+                out.push_str(" c0=")
+                out.push_str(fmt_color(colors[0]))
+                out.push_byte(10u8)
+            }
+            .LinearGradient { rect, angle_deg, stops } => {
+                push_indent(mut out, depth)
+                out.push_str("LinearGradient ")
+                out.push_str(fmt_rect(rect))
+                out.push_str(" angle=")
+                out.push_str(fmt_f32(angle_deg))
+                let sc = stops.len()
+                out.push_str(" stops=$sc\n")
+            }
+            .BoxShadow { rect, offset_x, offset_y, blur, spread, color, inset } => {
+                push_indent(mut out, depth)
+                out.push_str("BoxShadow ")
+                out.push_str(fmt_rect(rect))
+                out.push_str(" off=(")
+                out.push_str(fmt_f32(offset_x))
+                out.push_byte(44u8)
+                out.push_str(fmt_f32(offset_y))
+                out.push_str(") blur=")
+                out.push_str(fmt_f32(blur))
+                out.push_str(" spread=")
+                out.push_str(fmt_f32(spread))
+                out.push_byte(32u8)
+                out.push_str(fmt_color(color))
+                if inset {
+                    out.push_str(" inset")
+                }
+                out.push_byte(10u8)
+            }
+            .TextRun { x, y, text, font_size, color, bold, ahem } => {
+                push_indent(mut out, depth)
+                out.push_str("TextRun [")
+                out.push_str(fmt_f32(x))
+                out.push_byte(44u8)
+                out.push_str(fmt_f32(y))
+                out.push_str("] size=")
+                out.push_str(fmt_f32(font_size))
+                out.push_byte(32u8)
+                out.push_str(fmt_color(color))
+                if bold { out.push_str(" bold") }
+                if ahem { out.push_str(" ahem") }
+                out.push_str(" \"")
+                out.push_str(text)
+                out.push_str("\"\n")
+            }
+            .HitRegion { rect, node_id } => {
+                push_indent(mut out, depth)
+                out.push_str("HitRegion ")
+                out.push_str(fmt_rect(rect))
+                out.push_str(" node=$node_id\n")
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Returns the topmost (`last` painted) `HitRegion.node_id` covering `(x, y)`, respecting all active clips.
+pub fn hit_test(dl: DisplayList, x: f32, y: f32) -> Option<u32> {
+    let clips: Vec<ClipEntry> = []
+    let hit: Option<u32> = .None
+    for i in 0u64..dl.items.len() {
+        let item_opt = dl.items.get_view(i)
+        let .Some(item) = item_opt else { continue }
+        match item {
+            .PushClip { rect, radii } => {
+                let norm = normalize_radii(rect, radii)
+                let has_r = norm[0] > 0.0 || norm[1] > 0.0 || norm[2] > 0.0 || norm[3] > 0.0
+                clips.push(ClipEntry { rect, radii: norm, has_radius: has_r })
+            }
+            .PopClip => {
+                let n = clips.len()
+                if n > 0u64 {
+                    clips.truncate(n - 1u64)
+                }
+            }
+            .HitRegion { rect, node_id } => {
+                if !rect.contains(x, y) {
+                    continue
+                }
+                let inside_clips = for c_idx in 0u64..clips.len() {
+                    let ce = clips[c_idx]
+                    if !ce.rect.contains(x, y) {
+                        break false
+                    }
+                    if ce.has_radius && rounded_rect_sdf(x, y, ce.rect, ce.radii) > 0.0 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if inside_clips {
+                    hit = .Some(node_id)
+                }
+            }
+            _ => {}
+        }
+    }
+    hit
+}

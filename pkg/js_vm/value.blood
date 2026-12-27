@@ -1,0 +1,435 @@
+/// 8-byte NaN-boxed `JsValue`, typed 32-bit heap handles, and ECMA-262 primitive operations.
+///
+/// Bit layout (IEEE-754 binary64):
+/// - Any `f64` (including `+0.0`, `-0.0`, `±Infinity`, and canonical positive quiet `NaN`
+///   `0x7ff8_0000_0000_0000`) has unsigned bits `< 0xfff8_0000_0000_0000`.
+/// - Tagged values live in negative quiet NaN space (`0xfff9_...` .. `0xfffe_...`),
+///   with a 16-bit high tag (`TAG_MASK = 0xffff_0000_0000_0000`) and 32-bit payload:
+///   - `0xfff9`: signed `i32` Smi (fast integer math)
+///   - `0xfffa`: specials (`0 = Undefined`, `1 = Null`, `2 = False`, `3 = True`, `4 = Empty`)
+///   - `0xfffb`: `ObjId` (u32)
+///   - `0xfffc`: `StrId` (u32)
+///   - `0xfffd`: `SymId` (u32)
+///   - `0xfffe`: `BigIntId` (u32)
+namespace vein_js_vm
+
+// ============================================================================
+// Typed 32-bit heap & bytecode handles
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct ObjId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct StrId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct SymId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct BigIntId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct ShapeId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct ProtoId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct UpvalId {
+    pub raw: u32
+}
+
+// ============================================================================
+// NaN-boxing constants
+// ============================================================================
+
+pub const CANONICAL_QNAN_BITS: u64 = 0x7ff8_0000_0000_0000u64
+pub const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000u64
+pub const POS_INF_BITS: u64 = 0x7ff0_0000_0000_0000u64
+pub const NEG_INF_BITS: u64 = 0xfff0_0000_0000_0000u64
+
+pub const TAG_THRESHOLD: u64 = 0xfff8_0000_0000_0000u64
+pub const TAG_MASK: u64 = 0xffff_0000_0000_0000u64
+pub const PAYLOAD_MASK: u64 = 0x0000_0000_ffff_ffffu64
+
+pub const TAG_INT: u64 = 0xfff9_0000_0000_0000u64
+pub const TAG_SPECIAL: u64 = 0xfffa_0000_0000_0000u64
+pub const TAG_OBJ: u64 = 0xfffb_0000_0000_0000u64
+pub const TAG_STR: u64 = 0xfffc_0000_0000_0000u64
+pub const TAG_SYM: u64 = 0xfffd_0000_0000_0000u64
+pub const TAG_BIGINT: u64 = 0xfffe_0000_0000_0000u64
+
+pub const BITS_UNDEFINED: u64 = 0xfffa_0000_0000_0000u64
+pub const BITS_NULL: u64 = 0xfffa_0000_0000_0001u64
+pub const BITS_FALSE: u64 = 0xfffa_0000_0000_0002u64
+pub const BITS_TRUE: u64 = 0xfffa_0000_0000_0003u64
+pub const BITS_EMPTY: u64 = 0xfffa_0000_0000_0004u64
+
+/// 8-byte NaN-boxed ECMAScript value (zero-unsafe via `@intrinsic("bitcast")`).
+@derive(Copy, Eq, Hash, Show)
+pub struct JsValue {
+    pub bits: u64
+}
+
+pub const JS_UNDEFINED: JsValue = JsValue { bits: BITS_UNDEFINED }
+pub const JS_NULL: JsValue = JsValue { bits: BITS_NULL }
+pub const JS_FALSE: JsValue = JsValue { bits: BITS_FALSE }
+pub const JS_TRUE: JsValue = JsValue { bits: BITS_TRUE }
+pub const JS_EMPTY: JsValue = JsValue { bits: BITS_EMPTY }
+pub const JS_NAN: JsValue = JsValue { bits: CANONICAL_QNAN_BITS }
+pub const JS_ZERO: JsValue = JsValue { bits: TAG_INT }
+
+// ============================================================================
+// Constructors
+// ============================================================================
+
+@inline
+pub fn JsValue.undefined() -> JsValue { JS_UNDEFINED }
+
+@inline
+pub fn JsValue.null() -> JsValue { JS_NULL }
+
+@inline
+pub fn JsValue.empty() -> JsValue { JS_EMPTY }
+
+@inline
+pub fn JsValue.from_bool(b: bool) -> JsValue {
+    if b { JS_TRUE } else { JS_FALSE }
+}
+
+@inline
+pub fn JsValue.from_i32(n: i32) -> JsValue {
+    JsValue { bits: TAG_INT | n.to_u32().to_u64() }
+}
+
+/// Boxes an `f64` directly, canonicalizing all NaNs to positive `CANONICAL_QNAN_BITS`.
+@inline
+pub fn JsValue.from_f64(x: f64) -> JsValue {
+    if x.is_nan() {
+        JS_NAN
+    } else {
+        JsValue { bits: std.f64.to_bits(x) }
+    }
+}
+
+/// Boxes an `f64`, demoting exact non-`-0.0` `i32` values into Smi `Int` for fast integer ops.
+@inline
+pub fn JsValue.from_number(x: f64) -> JsValue {
+    if x.is_nan() {
+        return JS_NAN
+    }
+    let raw = std.f64.to_bits(x)
+    if raw == NEG_ZERO_BITS {
+        return JsValue { bits: NEG_ZERO_BITS }
+    }
+    if x >= -2147483648.0 && x <= 2147483647.0 {
+        let i = x.to_i32()
+        if i.to_f64() == x {
+            return JsValue.from_i32(i)
+        }
+    }
+    JsValue { bits: raw }
+}
+
+@inline
+pub fn JsValue.from_obj(id: ObjId) -> JsValue {
+    JsValue { bits: TAG_OBJ | id.raw.to_u64() }
+}
+
+@inline
+pub fn JsValue.from_str(id: StrId) -> JsValue {
+    JsValue { bits: TAG_STR | id.raw.to_u64() }
+}
+
+@inline
+pub fn JsValue.from_sym(id: SymId) -> JsValue {
+    JsValue { bits: TAG_SYM | id.raw.to_u64() }
+}
+
+@inline
+pub fn JsValue.from_bigint(id: BigIntId) -> JsValue {
+    JsValue { bits: TAG_BIGINT | id.raw.to_u64() }
+}
+
+// ============================================================================
+// Predicates & Extractors
+// ============================================================================
+
+@inline
+pub fn JsValue.is_f64(v: JsValue) -> bool {
+    v.bits < TAG_THRESHOLD
+}
+
+@inline
+pub fn JsValue.is_int(v: JsValue) -> bool {
+    (v.bits & TAG_MASK) == TAG_INT
+}
+
+/// True for both Smi `i32` and boxed `f64` (single unsigned compare!).
+@inline
+pub fn JsValue.is_number(v: JsValue) -> bool {
+    v.bits < TAG_SPECIAL
+}
+
+@inline
+pub fn JsValue.is_undefined(v: JsValue) -> bool {
+    v.bits == BITS_UNDEFINED
+}
+
+@inline
+pub fn JsValue.is_null(v: JsValue) -> bool {
+    v.bits == BITS_NULL
+}
+
+@inline
+pub fn JsValue.is_nullish(v: JsValue) -> bool {
+    v.bits == BITS_UNDEFINED || v.bits == BITS_NULL
+}
+
+@inline
+pub fn JsValue.is_bool(v: JsValue) -> bool {
+    v.bits == BITS_FALSE || v.bits == BITS_TRUE
+}
+
+@inline
+pub fn JsValue.is_empty(v: JsValue) -> bool {
+    v.bits == BITS_EMPTY
+}
+
+@inline
+pub fn JsValue.is_obj(v: JsValue) -> bool {
+    (v.bits & TAG_MASK) == TAG_OBJ
+}
+
+@inline
+pub fn JsValue.is_str(v: JsValue) -> bool {
+    (v.bits & TAG_MASK) == TAG_STR
+}
+
+@inline
+pub fn JsValue.is_sym(v: JsValue) -> bool {
+    (v.bits & TAG_MASK) == TAG_SYM
+}
+
+@inline
+pub fn JsValue.is_bigint(v: JsValue) -> bool {
+    (v.bits & TAG_MASK) == TAG_BIGINT
+}
+
+@inline
+pub fn JsValue.is_heap_ref(v: JsValue) -> bool {
+    v.bits >= TAG_OBJ
+}
+
+@inline
+pub fn JsValue.as_i32(v: JsValue) -> i32 {
+    (v.bits & PAYLOAD_MASK).to_u32().to_i32()
+}
+
+@inline
+pub fn JsValue.as_f64(v: JsValue) -> f64 {
+    std.f64.from_bits(v.bits)
+}
+
+@inline
+pub fn JsValue.as_number(v: JsValue) -> f64 {
+    if v.is_int() {
+        v.as_i32().to_f64()
+    } else {
+        std.f64.from_bits(v.bits)
+    }
+}
+
+@inline
+pub fn JsValue.as_bool(v: JsValue) -> bool {
+    v.bits == BITS_TRUE
+}
+
+@inline
+pub fn JsValue.as_obj(v: JsValue) -> ObjId {
+    ObjId { raw: (v.bits & PAYLOAD_MASK).to_u32() }
+}
+
+@inline
+pub fn JsValue.as_str(v: JsValue) -> StrId {
+    StrId { raw: (v.bits & PAYLOAD_MASK).to_u32() }
+}
+
+@inline
+pub fn JsValue.as_sym(v: JsValue) -> SymId {
+    SymId { raw: (v.bits & PAYLOAD_MASK).to_u32() }
+}
+
+@inline
+pub fn JsValue.as_bigint(v: JsValue) -> BigIntId {
+    BigIntId { raw: (v.bits & PAYLOAD_MASK).to_u32() }
+}
+
+// ============================================================================
+// Exact ECMA-262 Numeric & Primitive Abstract Operations
+// ============================================================================
+
+/// Exact ECMA-262 §7.1.6 `ToInt32` on an IEEE-754 `f64`.
+@overflow(wrap)
+pub fn f64_to_i32(x: f64) -> i32 {
+    if !x.is_finite() || x == 0.0 {
+        return 0i32
+    }
+    let truncated = x.trunc()
+    let two32 = 4294967296.0
+    let rem = truncated - (truncated / two32).floor() * two32
+    // `rem` is now in [0.0, 4294967296.0)
+    let u = rem.to_u64().to_u32()
+    u.to_i32()
+}
+
+/// Exact ECMA-262 §7.1.7 `ToUint32` on an IEEE-754 `f64`.
+@inline
+pub fn f64_to_u32(x: f64) -> u32 {
+    f64_to_i32(x).to_u32()
+}
+
+@overflow(wrap)
+@inline
+pub fn wrapping_i32_add(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+@inline
+pub fn wrapping_i32_sub(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+@inline
+pub fn wrapping_i32_mul(a: i32, b: i32) -> i32 { a * b }
+
+@overflow(wrap)
+@inline
+pub fn wrapping_i32_shl(a: i32, b: u32) -> i32 { a << (b & 31u32).to_i32() }
+
+@overflow(wrap)
+@inline
+pub fn wrapping_i32_shr(a: i32, b: u32) -> i32 { a >> (b & 31u32).to_i32() }
+
+@overflow(wrap)
+@inline
+pub fn wrapping_u32_shr(a: u32, b: u32) -> u32 { a >> (b & 31u32) }
+
+/// `ToBoolean` for non-string, non-bigint primitives (returns `true` for objects/symbols).
+/// For full JS semantics including empty-string/zero-BigInt falsiness, use `Vm.to_bool`.
+@inline
+pub fn JsValue.to_bool(v: JsValue) -> bool {
+    if v.is_int() {
+        return v.as_i32() != 0
+    }
+    if v.is_f64() {
+        let x = v.as_f64()
+        return x != 0.0 && !x.is_nan()
+    }
+    if v.bits == BITS_UNDEFINED || v.bits == BITS_NULL || v.bits == BITS_FALSE || v.bits == BITS_EMPTY {
+        return false
+    }
+    true
+}
+
+/// `ToNumber` for non-string, non-object primitives (`Undefined -> NaN`, `Null/False -> 0`, `True -> 1`).
+@inline
+pub fn JsValue.to_number_primitive(v: JsValue) -> f64 {
+    if v.is_int() {
+        return v.as_i32().to_f64()
+    }
+    if v.is_f64() {
+        return v.as_f64()
+    }
+    if v.bits == BITS_NULL || v.bits == BITS_FALSE {
+        return 0.0
+    }
+    if v.bits == BITS_TRUE {
+        return 1.0
+    }
+    std.f64.from_bits(CANONICAL_QNAN_BITS)
+}
+
+@inline
+pub fn JsValue.to_i32(v: JsValue) -> i32 {
+    if v.is_int() {
+        v.as_i32()
+    } else {
+        f64_to_i32(v.to_number_primitive())
+    }
+}
+
+@inline
+pub fn JsValue.to_u32(v: JsValue) -> u32 {
+    if v.is_int() {
+        v.as_i32().to_u32()
+    } else {
+        f64_to_u32(v.to_number_primitive())
+    }
+}
+
+/// Exact ECMA-262 `SameValue` (`Object.is`) on primitives (distinguishes `+0` and `-0`, `NaN === NaN`).
+/// Note: compares `StrId`/`BigIntId` by handle; call `Vm.same_value` for value-equal strings/bigints.
+@inline
+pub fn JsValue.same_value(a: JsValue, b: JsValue) -> bool {
+    if a.bits == b.bits {
+        return true
+    }
+    if a.is_number() && b.is_number() {
+        let fa = a.as_number()
+        let fb = b.as_number()
+        if fa.is_nan() && fb.is_nan() {
+            return true
+        }
+        if fa == 0.0 && fb == 0.0 {
+            let neg_a = a.is_f64() && a.bits == NEG_ZERO_BITS
+            let neg_b = b.is_f64() && b.bits == NEG_ZERO_BITS
+            return neg_a == neg_b
+        }
+        return fa == fb
+    }
+    false
+}
+
+/// Exact ECMA-262 `SameValueZero` (treats `+0` and `-0` equal, `NaN === NaN`).
+@inline
+pub fn JsValue.same_value_zero(a: JsValue, b: JsValue) -> bool {
+    if a.bits == b.bits {
+        return true
+    }
+    if a.is_number() && b.is_number() {
+        let fa = a.as_number()
+        let fb = b.as_number()
+        if fa.is_nan() && fb.is_nan() {
+            return true
+        }
+        return fa == fb
+    }
+    false
+}
+
+/// Exact ECMA-262 `Strict Equality` (`===`) on primitives (`+0 === -0`, `NaN !== NaN`).
+@inline
+pub fn JsValue.strict_eq(a: JsValue, b: JsValue) -> bool {
+    if a.bits == b.bits {
+        if a.is_f64() {
+            return !a.as_f64().is_nan()
+        }
+        return true
+    }
+    if a.is_number() && b.is_number() {
+        return a.as_number() == b.as_number()
+    }
+    false
+}

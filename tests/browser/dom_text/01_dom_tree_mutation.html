@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>DOM Tree Mutation</title>
+
+</head>
+<body>
+<div id="root"></div>
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+const root = document.getElementById("root");
+const a = document.createElement("span");
+a.id = "a";
+const b = document.createElement("span");
+b.id = "b";
+const c = document.createElement("span");
+c.id = "c";
+
+root.appendChild(a);
+root.appendChild(c);
+root.insertBefore(b, c);
+assertEq("childNodes length", root.childNodes.length, 3);
+assertEq("firstChild", root.firstChild.id, "a");
+assertEq("lastChild", root.lastChild.id, "c");
+assertEq("nextSibling", a.nextSibling.id, "b");
+assertEq("previousSibling", c.previousSibling.id, "b");
+assertEq("parentNode", b.parentNode, root);
+assertEq("isConnected", b.isConnected, true);
+
+const removed = root.removeChild(b);
+assertEq("removed id", removed.id, "b");
+assertEq("removed parentNode", removed.parentNode, null);
+assertEq("removed isConnected", removed.isConnected, false);
+assertEq("after remove length", root.childNodes.length, 2);
+
+const d = document.createElement("em");
+d.textContent = "hi";
+root.replaceChild(d, a);
+assertEq("replaceChild first", root.firstChild.tagName, "EM");
+
+const frag = document.createDocumentFragment();
+frag.appendChild(document.createTextNode("t1"));
+frag.appendChild(document.createComment("cm"));
+root.appendChild(frag);
+assertEq("frag emptied", frag.childNodes.length, 0);
+assertEq("root after frag", root.childNodes.length, 4);
+
+const cloneDeep = root.cloneNode(true);
+assertEq("cloneDeep children", cloneDeep.childNodes.length, 4);
+assertTrue("cloneDeep distinct", cloneDeep !== root && cloneDeep.firstChild !== root.firstChild);
+const cloneShallow = root.cloneNode(false);
+assertEq("cloneShallow children", cloneShallow.childNodes.length, 0);
+
+const e1 = document.createElement("b");
+d.before(e1);
+assertEq("before works", root.firstChild.tagName, "B");
+e1.remove();
+assertEq("remove works", root.firstChild.tagName, "EM");
+console.log("DONE");
+
+</script>
+</body>
+</html>

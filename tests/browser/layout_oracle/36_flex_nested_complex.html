@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Nested flex Holy Grail app shell</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .app { display: flex; flex-direction: column; width: 600px; height: 400px; }
+        .hdr { height: 50px; display: flex; align-items: center; padding: 0 16px; gap: 12px; }
+        .logo { width: 80px; height: 24px; }
+        .nav { margin-left: auto; width: 120px; height: 24px; }
+        .body { display: flex; flex: 1 0 0px; }
+        .side { width: 150px; }
+        .main { flex: 1 0 0px; padding: 20px; }
+        .card { height: 80px; }
+        .ftr { height: 40px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="app" data-t="app">
+          <div class="hdr" data-t="hdr"><div class="logo" data-t="logo"></div><div class="nav" data-t="nav"></div></div>
+          <div class="body" data-t="body">
+            <div class="side" data-t="side"></div>
+            <div class="main" data-t="main"><div class="card" data-t="card"></div></div>
+          </div>
+          <div class="ftr" data-t="ftr"></div>
+        </div>
+        
+</body>
+</html>

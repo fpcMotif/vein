@@ -1,0 +1,596 @@
+/// CSS 2.2 Appendix E 7-step Stacking Context tree builder & DisplayList painter,
+/// bridging `vein_dom` + `vein_layout` to `vein_render`'s SIMD software rasterizer & PNG encoder.
+namespace vein_render
+
+/// A clip rectangle with corner radii captured from an ancestor container.
+@derive(Copy, Eq, Show)
+pub struct ClipBox {
+    pub rect: vein_core.Rect
+    pub radii: [f32; 4]
+}
+
+/// One node in the CSS 2.2 Appendix E Stacking Context tree.
+pub struct StackingContext {
+    pub root_box: vein_layout.BoxId
+    pub z_index: i32
+    pub tree_order: u32
+    pub opacity: f32
+    pub ancestor_clips: Vec<ClipBox>
+    pub children: Vec<StackingContext>
+}
+
+priv fn z_index_value(z: vein_css.ZIndex) -> i32 {
+    match z {
+        .Auto => 0
+        .Int(v) => v
+    }
+}
+
+priv fn corner_radii_array(r: vein_css.CornerRadii) -> [f32; 4] {
+    [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+}
+
+priv fn padding_radii_array(r: vein_css.CornerRadii, border: vein_core.Edges) -> [f32; 4] {
+    [
+        std.f32.max(0.0, r.top_left - std.f32.max(border.top, border.left)),
+        std.f32.max(0.0, r.top_right - std.f32.max(border.top, border.right)),
+        std.f32.max(0.0, r.bottom_right - std.f32.max(border.bottom, border.right)),
+        std.f32.max(0.0, r.bottom_left - std.f32.max(border.bottom, border.left)),
+    ]
+}
+
+priv fn has_any_radius(radii: [f32; 4]) -> bool {
+    radii[0] > 0.0 || radii[1] > 0.0 || radii[2] > 0.0 || radii[3] > 0.0
+}
+
+priv fn clone_clip_vec(src: Vec<ClipBox>) -> Vec<ClipBox> {
+    let out: Vec<ClipBox> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Converts CSS gradient stops (with optional positions) into normalized `0.0..=1.0` `GradientStop`s.
+priv fn convert_gradient_stops(src: [vein_css.GradientStop]) -> Vec<GradientStop> {
+    let n = src.len()
+    let out: Vec<GradientStop> = Vec.with_capacity(n)
+    if n == 0u64 {
+        return out
+    }
+    for i in 0u64..n {
+        let off = if src[i].position is .Some(p) {
+            p
+        } else if n == 1u64 {
+            0.0
+        } else {
+            i.to_f32() / (n - 1u64).to_f32()
+        }
+        out.push(GradientStop.new(off, src[i].color))
+    }
+    out
+}
+
+// ============================================================================
+// Stacking Context Tree Construction
+// ============================================================================
+
+priv fn collect_child_stacking_contexts(
+    layout: vein_layout.LayoutTree,
+    box_id: vein_layout.BoxId,
+    clips: Vec<ClipBox>,
+    mut next_order: u32,
+    mut out_children: Vec<StackingContext>,
+) {
+    let b = layout.boxes[box_id.raw.to_u64()]
+    for ci in 0u64..b.children.len() {
+        let cid = b.children[ci]
+        let cb = layout.boxes[cid.raw.to_u64()]
+        if cb.is_stacking_context {
+            let order = next_order
+            next_order += 1u32
+            let sub_children: Vec<StackingContext> = []
+            let empty_clips: Vec<ClipBox> = []
+            collect_child_stacking_contexts(layout, cid, empty_clips, mut next_order, mut sub_children)
+            out_children.push(StackingContext {
+                root_box: cid,
+                z_index: z_index_value(cb.z_index),
+                tree_order: order,
+                opacity: cb.opacity,
+                ancestor_clips: clone_clip_vec(clips),
+                children: move sub_children,
+            })
+        } else {
+            let next_clips = clone_clip_vec(clips)
+            if cb.overflow_clip {
+                next_clips.push(ClipBox {
+                    rect: cb.padding_box(),
+                    radii: padding_radii_array(cb.style.css.border_radius, cb.border),
+                })
+            }
+            collect_child_stacking_contexts(layout, cid, next_clips, mut next_order, mut out_children)
+        }
+    }
+}
+
+/// Builds the CSS 2.2 Appendix E `StackingContext` tree rooted at `layout.root`.
+pub fn build_stacking_context_tree(layout: vein_layout.LayoutTree) -> StackingContext {
+    let root_b = layout.boxes[layout.root.raw.to_u64()]
+    let children: Vec<StackingContext> = []
+    let next_order: u32 = 1
+    let init_clips: Vec<ClipBox> = []
+    collect_child_stacking_contexts(layout, layout.root, init_clips, mut next_order, mut children)
+    StackingContext {
+        root_box: layout.root,
+        z_index: z_index_value(root_b.z_index),
+        tree_order: 0u32,
+        opacity: root_b.opacity,
+        ancestor_clips: [],
+        children: move children,
+    }
+}
+
+// ============================================================================
+// Box Primitive Painting (Background, Shadows, Gradient, Border, Text, Hit)
+// ============================================================================
+
+/// Resolves canvas background color propagation per CSS 2.2 §14.2 (html -> body -> viewport).
+priv fn resolve_canvas_background(layout: vein_layout.LayoutTree) -> Option<vein_core.Color> {
+    let vp = layout.boxes[layout.root.raw.to_u64()]
+    for i in 0u64..vp.children.len() {
+        let html_id = vp.children[i]
+        let html_b = layout.boxes[html_id.raw.to_u64()]
+        if !html_b.style.css.background_color.is_transparent() {
+            return .Some(html_b.style.css.background_color)
+        }
+        for j in 0u64..html_b.children.len() {
+            let body_id = html_b.children[j]
+            let body_b = layout.boxes[body_id.raw.to_u64()]
+            if !body_b.style.css.background_color.is_transparent() {
+                return .Some(body_b.style.css.background_color)
+            }
+        }
+    }
+    .None
+}
+
+/// Emits background, box-shadows, gradient, border, and hit-region for a single `LayoutBox`.
+priv fn paint_box_decoration(
+    layout: vein_layout.LayoutTree,
+    box_id: vein_layout.BoxId,
+    mut dl: DisplayList,
+) {
+    let b = layout.boxes[box_id.raw.to_u64()]
+    if !b.is_visible {
+        return
+    }
+
+    // Viewport canvas background propagation.
+    if b.kind is .Viewport {
+        if resolve_canvas_background(layout) is .Some(cbg) {
+            dl.fill_rect(b.border_box(), cbg)
+        }
+        return
+    }
+
+    let bb = b.border_box()
+    if bb.w <= 0.0 && bb.h <= 0.0 {
+        return
+    }
+    let css = b.style.css
+    let radii = corner_radii_array(css.border_radius)
+    let rounded = has_any_radius(radii)
+
+    // 1. Outset box-shadows (painted behind border box, in reverse CSS order so first shadow is topmost).
+    let n_sh = css.box_shadows.len()
+    let si = n_sh
+    while si > 0u64 {
+        si -= 1u64
+        let sh = css.box_shadows[si]
+        if !sh.inset && !sh.color.is_transparent() {
+            dl.box_shadow(bb, sh.offset_x, sh.offset_y, sh.blur_radius, sh.spread_radius, sh.color, false)
+        }
+    }
+
+    // 2. Background color.
+    if !css.background_color.is_transparent() {
+        if rounded {
+            dl.fill_rounded_rect(bb, radii, css.background_color)
+        } else {
+            dl.fill_rect(bb, css.background_color)
+        }
+    }
+
+    // 3. Background linear-gradient (clipped to rounded border box if rounded).
+    if css.background_gradient is .Some(grad) {
+        if grad.stops.len() >= 2u64 {
+            let stops = convert_gradient_stops(grad.stops.view_of())
+            if rounded {
+                dl.push_clip(bb, radii)
+                dl.linear_gradient(bb, grad.angle_deg, move stops)
+                dl.pop_clip()
+            } else {
+                dl.linear_gradient(bb, grad.angle_deg, move stops)
+            }
+        }
+    }
+
+    // 4. Inset box-shadows (painted over background, inside padding box).
+    let pbox = b.padding_box()
+    let si2 = n_sh
+    while si2 > 0u64 {
+        si2 -= 1u64
+        let sh = css.box_shadows[si2]
+        if sh.inset && !sh.color.is_transparent() {
+            dl.box_shadow(pbox, sh.offset_x, sh.offset_y, sh.blur_radius, sh.spread_radius, sh.color, true)
+        }
+    }
+
+    // 5. Borders.
+    let bw = b.border
+    if bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0 {
+        let colors: [vein_core.Color; 4] = [
+            css.border_color.top,
+            css.border_color.right,
+            css.border_color.bottom,
+            css.border_color.left,
+        ]
+        dl.stroke_border(bb, bw, colors, radii)
+    }
+
+    // 6. Hit-testing region for DOM elements.
+    if b.node_id is .Some(nid) && b.pseudo == 0u8 {
+        dl.hit_region(bb, nid.raw)
+    }
+}
+
+/// Emits all `TextRun` and `text-decoration` display items for `box_id.text_lines`.
+priv fn paint_box_text_lines(
+    layout: vein_layout.LayoutTree,
+    box_id: vein_layout.BoxId,
+    ahem: bool,
+    mut dl: DisplayList,
+) {
+    let b = layout.boxes[box_id.raw.to_u64()]
+    if !b.is_visible || b.text_lines.len() == 0u64 {
+        return
+    }
+    let css = b.style.css
+    let bold = css.font_weight >= 600u16
+    let color = css.color
+    if color.is_transparent() {
+        return
+    }
+
+    for li in 0u64..b.text_lines.len() {
+        let line = b.text_lines[li]
+        for fi in 0u64..line.fragments.len() {
+            let frag = line.fragments[fi]
+            if frag.text == "" {
+                continue
+            }
+            let style = TextStyle {
+                font_size: frag.font_size,
+                color: color,
+                bold: bold,
+                ahem: ahem,
+            }
+            dl.text_run(frag.rect.x, frag.rect.y, frag.text.clone(), style)
+
+            // Text decoration (underline / overline / line-through).
+            let thickness = std.f32.max(1.0, frag.font_size / 16.0)
+            match css.text_decoration {
+                .Underline => {
+                    let uy = frag.rect.y + std.f32.min(frag.rect.h - thickness, frag.baseline + 1.0)
+                    dl.fill_rect(vein_core.Rect.new(frag.rect.x, uy, frag.rect.w, thickness), color)
+                }
+                .Overline => {
+                    dl.fill_rect(vein_core.Rect.new(frag.rect.x, frag.rect.y, frag.rect.w, thickness), color)
+                }
+                .LineThrough => {
+                    let ly = frag.rect.y + frag.rect.h * 0.5
+                    dl.fill_rect(vein_core.Rect.new(frag.rect.x, ly, frag.rect.w, thickness), color)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+// ============================================================================
+// CSS 2.2 Appendix E Subtree Walkers (Steps 3, 4, 5, 6)
+// ============================================================================
+
+@inline
+priv fn is_inline_paint_kind(kind: vein_layout.BoxKind) -> bool {
+    kind is .Inline | .InlineBlock | .TextRun
+}
+
+/// Step 3: In-flow non-inline-level, non-positioned, non-float block backgrounds & borders.
+priv fn paint_step3_blocks(
+    layout: vein_layout.LayoutTree,
+    parent_id: vein_layout.BoxId,
+    mut dl: DisplayList,
+) {
+    let pb = layout.boxes[parent_id.raw.to_u64()]
+    for ci in 0u64..pb.children.len() {
+        let cid = pb.children[ci]
+        let cb = layout.boxes[cid.raw.to_u64()]
+        if cb.is_stacking_context || cb.is_float() || !(cb.style.css.position is .Static) {
+            continue
+        }
+        if is_inline_paint_kind(cb.kind) {
+            continue
+        }
+        paint_box_decoration(layout, cid, mut dl)
+        let pushed_clip = cb.overflow_clip
+        if pushed_clip {
+            dl.push_clip(cb.padding_box(), padding_radii_array(cb.style.css.border_radius, cb.border))
+        }
+        paint_step3_blocks(layout, cid, mut dl)
+        if pushed_clip {
+            dl.pop_clip()
+        }
+    }
+}
+
+/// Paints a complete non-SC atomic subtree (used by Step 4 floats, Step 5 inline-blocks, Step 6 positioned non-SC).
+priv fn paint_atomic_subtree(
+    layout: vein_layout.LayoutTree,
+    root_id: vein_layout.BoxId,
+    ahem: bool,
+    mut dl: DisplayList,
+) {
+    let rb = layout.boxes[root_id.raw.to_u64()]
+    paint_box_decoration(layout, root_id, mut dl)
+    let pushed_clip = rb.overflow_clip
+    if pushed_clip {
+        dl.push_clip(rb.padding_box(), padding_radii_array(rb.style.css.border_radius, rb.border))
+    }
+    paint_step3_blocks(layout, root_id, mut dl)
+    paint_step4_floats(layout, root_id, ahem, mut dl)
+    paint_step5_inlines(layout, root_id, ahem, mut dl)
+    paint_step6_positioned(layout, root_id, ahem, mut dl)
+    if pushed_clip {
+        dl.pop_clip()
+    }
+}
+
+/// Step 4: Non-positioned floats in tree order.
+priv fn paint_step4_floats(
+    layout: vein_layout.LayoutTree,
+    parent_id: vein_layout.BoxId,
+    ahem: bool,
+    mut dl: DisplayList,
+) {
+    let pb = layout.boxes[parent_id.raw.to_u64()]
+    for ci in 0u64..pb.children.len() {
+        let cid = pb.children[ci]
+        let cb = layout.boxes[cid.raw.to_u64()]
+        if cb.is_stacking_context {
+            continue
+        }
+        if cb.is_float() && cb.style.css.position is .Static {
+            paint_atomic_subtree(layout, cid, ahem, mut dl)
+        } else if !cb.is_float() && cb.style.css.position is .Static {
+            let pushed_clip = cb.overflow_clip
+            if pushed_clip {
+                dl.push_clip(cb.padding_box(), padding_radii_array(cb.style.css.border_radius, cb.border))
+            }
+            paint_step4_floats(layout, cid, ahem, mut dl)
+            if pushed_clip {
+                dl.pop_clip()
+            }
+        }
+    }
+}
+
+/// Step 5: In-flow inline-level descendants (`Inline`, `InlineBlock`, and text lines).
+priv fn paint_step5_inlines(
+    layout: vein_layout.LayoutTree,
+    parent_id: vein_layout.BoxId,
+    ahem: bool,
+    mut dl: DisplayList,
+) {
+    paint_box_text_lines(layout, parent_id, ahem, mut dl)
+    let pb = layout.boxes[parent_id.raw.to_u64()]
+    for ci in 0u64..pb.children.len() {
+        let cid = pb.children[ci]
+        let cb = layout.boxes[cid.raw.to_u64()]
+        if cb.is_stacking_context || cb.is_float() || !(cb.style.css.position is .Static) {
+            continue
+        }
+        if cb.kind is .InlineBlock {
+            paint_atomic_subtree(layout, cid, ahem, mut dl)
+        } else if cb.kind is .Inline {
+            paint_box_decoration(layout, cid, mut dl)
+            paint_step5_inlines(layout, cid, ahem, mut dl)
+        } else if !(cb.kind is .TextRun) {
+            let pushed_clip = cb.overflow_clip
+            if pushed_clip {
+                dl.push_clip(cb.padding_box(), padding_radii_array(cb.style.css.border_radius, cb.border))
+            }
+            paint_step5_inlines(layout, cid, ahem, mut dl)
+            if pushed_clip {
+                dl.pop_clip()
+            }
+        }
+    }
+}
+
+/// Step 6: Positioned descendants with `z-index: auto` (non-stacking-context) in tree order.
+priv fn paint_step6_positioned(
+    layout: vein_layout.LayoutTree,
+    parent_id: vein_layout.BoxId,
+    ahem: bool,
+    mut dl: DisplayList,
+) {
+    let pb = layout.boxes[parent_id.raw.to_u64()]
+    for ci in 0u64..pb.children.len() {
+        let cid = pb.children[ci]
+        let cb = layout.boxes[cid.raw.to_u64()]
+        if cb.is_stacking_context {
+            continue
+        }
+        if !(cb.style.css.position is .Static) {
+            paint_atomic_subtree(layout, cid, ahem, mut dl)
+        } else {
+            let pushed_clip = cb.overflow_clip
+            if pushed_clip {
+                dl.push_clip(cb.padding_box(), padding_radii_array(cb.style.css.border_radius, cb.border))
+            }
+            paint_step6_positioned(layout, cid, ahem, mut dl)
+            if pushed_clip {
+                dl.pop_clip()
+            }
+        }
+    }
+}
+
+/// Paints a single `StackingContext` in exact CSS 2.2 Appendix E 7-step order.
+priv fn paint_stacking_context(
+    layout: vein_layout.LayoutTree,
+    sc: StackingContext,
+    ahem: bool,
+    mut dl: DisplayList,
+) {
+    // Push any ancestor overflow clips inherited across non-SC containers.
+    let n_ac = sc.ancestor_clips.len()
+    for i in 0u64..n_ac {
+        dl.push_clip(sc.ancestor_clips[i].rect, sc.ancestor_clips[i].radii)
+    }
+
+    // Group opacity layer for stacking contexts with `opacity < 1.0`.
+    let has_opacity = sc.opacity < 1.0
+    if has_opacity {
+        dl.push_opacity(sc.opacity)
+    }
+
+    // Step 1: Background & borders of the stacking context root itself.
+    paint_box_decoration(layout, sc.root_box, mut dl)
+
+    let rb = layout.boxes[sc.root_box.raw.to_u64()]
+    let pushed_root_clip = rb.overflow_clip
+    if pushed_root_clip {
+        dl.push_clip(rb.padding_box(), padding_radii_array(rb.style.css.border_radius, rb.border))
+    }
+
+    // Sort child stacking contexts by ascending `(z_index, tree_order)` via index array.
+    let n_ch = sc.children.len()
+    let neg_indices: Vec<u64> = []
+    let pos_indices: Vec<u64> = []
+    for i in 0u64..n_ch {
+        if sc.children[i].z_index < 0 {
+            neg_indices.push(i)
+        } else {
+            pos_indices.push(i)
+        }
+    }
+    neg_indices.sort_by { a, b =>
+        let za = sc.children[a].z_index
+        let zb = sc.children[b].z_index
+        if za < zb {
+            .Less
+        } else if za > zb {
+            .Greater
+        } else if sc.children[a].tree_order < sc.children[b].tree_order {
+            .Less
+        } else if sc.children[a].tree_order > sc.children[b].tree_order {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    pos_indices.sort_by { a, b =>
+        let za = sc.children[a].z_index
+        let zb = sc.children[b].z_index
+        if za < zb {
+            .Less
+        } else if za > zb {
+            .Greater
+        } else if sc.children[a].tree_order < sc.children[b].tree_order {
+            .Less
+        } else if sc.children[a].tree_order > sc.children[b].tree_order {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    // Step 2: Child stacking contexts with negative `z-index`.
+    for i in 0u64..neg_indices.len() {
+        paint_stacking_context(layout, sc.children[neg_indices[i]], ahem, mut dl)
+    }
+
+    // Step 3: In-flow non-inline-level non-positioned descendants.
+    paint_step3_blocks(layout, sc.root_box, mut dl)
+
+    // Step 4: Non-positioned floats.
+    paint_step4_floats(layout, sc.root_box, ahem, mut dl)
+
+    // Step 5: In-flow inline-level non-positioned descendants & text lines.
+    paint_step5_inlines(layout, sc.root_box, ahem, mut dl)
+
+    // Step 6: Positioned descendants with `z-index: auto`.
+    paint_step6_positioned(layout, sc.root_box, ahem, mut dl)
+
+    // Step 7: Child stacking contexts with `z-index >= 0`.
+    for i in 0u64..pos_indices.len() {
+        paint_stacking_context(layout, sc.children[pos_indices[i]], ahem, mut dl)
+    }
+
+    if pushed_root_clip {
+        dl.pop_clip()
+    }
+    if has_opacity {
+        dl.pop_opacity()
+    }
+    let ac_pop = n_ac
+    while ac_pop > 0u64 {
+        dl.pop_clip()
+        ac_pop -= 1u64
+    }
+}
+
+// ============================================================================
+// Top-Level Public Paint Entry Points
+// ============================================================================
+
+/// Builds a serializable `DisplayList` from `dom` and `layout` in exact CSS 2.2 Appendix E order.
+pub fn build_display_list(
+    dom: vein_dom.DomArena,
+    layout: vein_layout.LayoutTree,
+    ahem: bool,
+) -> DisplayList {
+    let _ = dom.doc()
+    let sc = build_stacking_context_tree(layout)
+    let dl = DisplayList.with_capacity(layout.len() * 3u64)
+    paint_stacking_context(layout, sc, ahem, mut dl)
+    dl
+}
+
+/// Paints `layout` into a `width x height` RGBA8 `Framebuffer` cleared to `bg`.
+pub fn paint_layout(
+    dom: vein_dom.DomArena,
+    layout: vein_layout.LayoutTree,
+    width: u32,
+    height: u32,
+    bg: vein_core.Color,
+    ahem: bool,
+) -> Framebuffer {
+    let dl = build_display_list(dom, layout, ahem)
+    rasterize(dl, width, height, bg)
+}
+
+/// Paints `layout` into an RGBA8 framebuffer and encodes it as a lossless PNG byte buffer.
+pub fn paint_layout_to_png(
+    dom: vein_dom.DomArena,
+    layout: vein_layout.LayoutTree,
+    width: u32,
+    height: u32,
+    bg: vein_core.Color,
+    ahem: bool,
+) -> Vec<u8> {
+    let fb = paint_layout(dom, layout, width, height, bg, ahem)
+    encode_png(fb)
+}

@@ -1,0 +1,274 @@
+/// Multi-tab BrowserSession, DevTools Console buffer, and profile persistence shared by CLI & UI.
+namespace vein_browser
+
+@derive(Copy, Eq, Show)
+pub enum ConsoleLevel {
+    Log
+    Info
+    Warn
+    Error
+    Debug
+}
+
+@derive(Eq, Show)
+pub struct ConsoleEntry {
+    pub level: ConsoleLevel
+    pub message: str
+}
+
+pub struct Tab {
+    pub id: u32
+    pub title: str
+    pub dom: vein_dom.DomArena
+    pub styles: vein_css.StyleTree
+    pub history: SessionHistory
+    pub console: Vec<ConsoleEntry>
+    pub dirty_style: bool
+    pub dirty_layout: bool
+}
+
+pub struct BrowserSession {
+    pub config: BrowserConfig
+    pub tabs: Vec<Tab>
+    pub active_index: u64
+    pub next_tab_id: u32
+    pub cookies: CookieJar
+    pub local_storage: OriginStorage
+    pub session_storage: OriginStorage
+}
+
+priv fn own_sess_str(s: str) -> str from {} {
+    let b: [u8] = s
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+priv fn default_media_env(cfg: BrowserConfig) -> vein_css.MediaQueryEnv {
+    vein_css.MediaQueryEnv {
+        width: cfg.width.to_f32()
+        height: cfg.height.to_f32()
+        dark_mode: cfg.dark_mode
+        print: false
+        device_pixel_ratio: cfg.scale
+    }
+}
+
+priv fn make_tab(id: u32, url: str, cfg: BrowserConfig) -> Tab {
+    let dom = vein_dom.DomArena.new()
+    let media = default_media_env(cfg)
+    let styles = vein_css.compute_styles_for_document(dom, [], media, vein_css.ElementState.empty())
+    Tab {
+        id
+        title: ""
+        dom
+        styles
+        history: SessionHistory.new(url)
+        console: []
+        dirty_style: false
+        dirty_layout: true
+    }
+}
+
+/// Creates a new `BrowserSession` with one initial tab at `initial_url`.
+pub fn BrowserSession.new(config: BrowserConfig, initial_url: str) -> BrowserSession {
+    let first = make_tab(1u32, initial_url, config)
+    BrowserSession {
+        config: config.clone()
+        tabs: [move first]
+        active_index: 0u64
+        next_tab_id: 2u32
+        cookies: CookieJar.new()
+        local_storage: OriginStorage.new()
+        session_storage: OriginStorage.new()
+    }
+}
+
+pub fn BrowserSession.tab_count(s: BrowserSession) -> u64 {
+    s.tabs.len()
+}
+
+/// Opens a new tab at `url`, switches to it, and returns its `tab_id`.
+pub fn BrowserSession.open_tab(mut s: BrowserSession, url: str) -> u32 {
+    let id = s.next_tab_id
+    s.next_tab_id += 1u32
+    let t = make_tab(id, url, s.config)
+    s.tabs.push(move t)
+    s.active_index = s.tabs.len() - 1u64
+    id
+}
+
+/// Switches the active tab to `tab_id`. Returns `true` if found.
+pub fn BrowserSession.switch_tab(mut s: BrowserSession, tab_id: u32) -> bool {
+    for i in 0u64..s.tabs.len() {
+        let .Some(t) = s.tabs.get_view(i) else { continue }
+        if t.id == tab_id {
+            s.active_index = i
+            return true
+        }
+    }
+    false
+}
+
+/// Closes tab `tab_id` (always keeping at least 1 tab open). Returns `true` if closed.
+pub fn BrowserSession.close_tab(mut s: BrowserSession, tab_id: u32) -> bool {
+    if s.tabs.len() <= 1u64 {
+        return false
+    }
+    let idx_opt: Option<u64> = for i in 0u64..s.tabs.len() {
+        let .Some(t) = s.tabs.get_view(i) else { continue }
+        if t.id == tab_id {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(rm_idx) = idx_opt else { return false }
+    let kept: Vec<Tab> = Vec.with_capacity(s.tabs.len() - 1u64)
+    let cur_tabs = std.mem.replace(mut s.tabs, [])
+    // Move all tabs except rm_idx using a loop over indices via pop/reverse or take
+    let n = cur_tabs.len()
+    let rev: Vec<Tab> = Vec.with_capacity(n)
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        let popped: Option<Tab> = try cur_tabs.pop()
+        if popped is .Some(tab) {
+            if k != rm_idx {
+                rev.push(move tab)
+            }
+        }
+    }
+    while rev.len() > 0u64 {
+        let popped: Option<Tab> = try rev.pop()
+        if popped is .Some(tab) {
+            kept.push(move tab)
+        }
+    }
+    s.tabs = move kept
+    if s.active_index >= s.tabs.len() {
+        s.active_index = s.tabs.len() - 1u64
+    }
+    true
+}
+
+pub fn BrowserSession.active_tab_id(s: BrowserSession) -> u32 {
+    let .Some(t) = s.tabs.get_view(s.active_index) else { return 0u32 }
+    t.id
+}
+
+pub fn BrowserSession.active_url(s: BrowserSession) -> str from {} {
+    let .Some(t) = s.tabs.get_view(s.active_index) else { return "" }
+    own_sess_str(t.history.current_url())
+}
+
+/// Navigates the active tab to `url`, updating session history and marking style/layout dirty.
+pub fn BrowserSession.navigate_active(mut s: BrowserSession, url: str, title: str) {
+    if s.active_index < s.tabs.len() {
+        s.tabs[s.active_index].history.navigate(url, title)
+        s.tabs[s.active_index].title = own_sess_str(title)
+        s.tabs[s.active_index].dirty_style = true
+        s.tabs[s.active_index].dirty_layout = true
+    }
+}
+
+pub fn BrowserSession.back(mut s: BrowserSession) -> bool {
+    if s.active_index < s.tabs.len() {
+        let moved = s.tabs[s.active_index].history.back()
+        if moved {
+            s.tabs[s.active_index].dirty_style = true
+            s.tabs[s.active_index].dirty_layout = true
+        }
+        return moved
+    }
+    false
+}
+
+pub fn BrowserSession.forward(mut s: BrowserSession) -> bool {
+    if s.active_index < s.tabs.len() {
+        let moved = s.tabs[s.active_index].history.forward()
+        if moved {
+            s.tabs[s.active_index].dirty_style = true
+            s.tabs[s.active_index].dirty_layout = true
+        }
+        return moved
+    }
+    false
+}
+
+pub fn BrowserSession.toggle_dark_mode(mut s: BrowserSession) {
+    s.config.dark_mode = !s.config.dark_mode
+    for i in 0u64..s.tabs.len() {
+        s.tabs[i].dirty_style = true
+        s.tabs[i].dirty_layout = true
+    }
+}
+
+pub fn BrowserSession.resize(mut s: BrowserSession, width: u32, height: u32) {
+    s.config.width = width
+    s.config.height = height
+    for i in 0u64..s.tabs.len() {
+        s.tabs[i].dirty_style = true
+        s.tabs[i].dirty_layout = true
+    }
+}
+
+/// Recomputes CSS cascade (`vein_css.StyleTree`) for the active tab.
+pub fn BrowserSession.recompute_active_styles(mut s: BrowserSession, extra_css: [str]) {
+    if s.active_index >= s.tabs.len() {
+        return
+    }
+    let media = default_media_env(s.config)
+    let state = vein_css.ElementState.empty()
+    let computed = vein_css.compute_styles_for_document(s.tabs[s.active_index].dom, extra_css, media, state)
+    s.tabs[s.active_index].styles = move computed
+    s.tabs[s.active_index].dirty_style = false
+    s.tabs[s.active_index].dirty_layout = true
+}
+
+/// Appends a message to the active tab's DevTools Console log buffer.
+pub fn BrowserSession.console_log(mut s: BrowserSession, level: ConsoleLevel, message: str) {
+    if s.active_index < s.tabs.len() {
+        s.tabs[s.active_index].console.push(ConsoleEntry {
+            level
+            message: own_sess_str(message)
+        })
+    }
+}
+
+pub fn BrowserSession.console_len(s: BrowserSession) -> u64 {
+    let .Some(t) = s.tabs.get_view(s.active_index) else { return 0u64 }
+    t.console.len()
+}
+
+pub fn BrowserSession.clear_console(mut s: BrowserSession) {
+    if s.active_index < s.tabs.len() {
+        s.tabs[s.active_index].console = []
+    }
+}
+
+/// Formats all DevTools Console lines in the active tab as newline-separated text.
+pub fn BrowserSession.format_console(s: BrowserSession) -> str from {} {
+    let .Some(t) = s.tabs.get_view(s.active_index) else { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..t.console.len() {
+        let .Some(e) = t.console.get_view(i) else { continue }
+        out.push_str(e.message)
+        out.push_byte(10u8)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Persists cookies and `localStorage` into `config.profile_dir` if configured.
+pub fn BrowserSession.save_profile(s: BrowserSession) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.config.profile_dir is .Some(dir) {
+        s.cookies.save_to_profile(dir)?
+        s.local_storage.save_to_profile(dir, "local_storage.tsv")?
+    }
+}
+
+/// Loads persisted cookies and `localStorage` from `config.profile_dir` if configured.
+pub fn BrowserSession.load_profile(mut s: BrowserSession) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.config.profile_dir is .Some(dir) {
+        s.cookies.load_from_profile(dir)?
+        s.local_storage.load_from_profile(dir, "local_storage.tsv")?
+    }
+}

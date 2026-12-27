@@ -1,0 +1,1727 @@
+/// ECMA-262 (ES2024+) Pratt Expression Parser, Patterns & Cover Grammar.
+namespace vein_js_ast
+
+// ============================================================================
+// Binding Patterns (`let [a, {b = 1}, ...c] = ...`)
+// ============================================================================
+
+priv fn parse_binding_pat(mut p: Parser, mut atoms: vein_core.AtomTable) -> PatId fails { ParseError } {
+    match p.cur.kind {
+        .LBracket => parse_array_binding_pat(mut p, mut atoms)?
+        .LBrace => parse_object_binding_pat(mut p, mut atoms)?
+        _ => {
+            let pair = parse_binding_ident(mut p, mut atoms)?
+            p.prog.alloc_pat(.Ident(pair.0), pair.1)
+        }
+    }
+}
+
+priv fn parse_binding_pat_with_default(mut p: Parser, mut atoms: vein_core.AtomTable) -> PatId fails { ParseError } {
+    let start = p.cur.span.start
+    let pat = parse_binding_pat(mut p, mut atoms)?
+    if eat(mut p, mut atoms, .Eq)? {
+        let saved_in = p.allow_in
+        p.allow_in = true
+        let def_res: Result<ExprId, ParseError> = try parse_assign_expr(mut p, mut atoms)
+        p.allow_in = saved_in
+        let def_expr = match def_res {
+            .Ok(e) => e
+            .Err(e) => fail e
+        }
+        return p.prog.alloc_pat(.Assign { left: pat, right: def_expr }, vein_core.Span.new(start, p.prev_end))
+    }
+    pat
+}
+
+priv fn parse_array_binding_pat(mut p: Parser, mut atoms: vein_core.AtomTable) -> PatId fails { ParseError } {
+    let start = p.cur.span.start
+    expect(mut p, mut atoms, .LBracket, "Expected '['")?
+    let elems: Vec<Option<PatId>> = Vec.new()
+    let rest: Option<PatId> = .None
+
+    while p.cur.kind != .RBracket && p.cur.kind != .Eof {
+        if eat(mut p, mut atoms, .Comma)? {
+            elems.push(.None)
+            continue
+        }
+        if eat(mut p, mut atoms, .Spread)? {
+            let rpat = parse_binding_pat(mut p, mut atoms)?
+            if p.cur.kind == .Eq {
+                fail err_cur(p, "Rest element may not have a default initializer")
+            }
+            if p.cur.kind == .Comma {
+                fail err_cur(p, "Rest element must be last element in array pattern")
+            }
+            rest = .Some(rpat)
+            break
+        }
+        let elem = parse_binding_pat_with_default(mut p, mut atoms)?
+        elems.push(.Some(elem))
+        if !eat(mut p, mut atoms, .Comma)? {
+            break
+        }
+    }
+
+    expect(mut p, mut atoms, .RBracket, "Expected ']' after array binding pattern")?
+    p.prog.alloc_pat(.Array { elems: move elems, rest }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_object_binding_pat(mut p: Parser, mut atoms: vein_core.AtomTable) -> PatId fails { ParseError } {
+    let start = p.cur.span.start
+    expect(mut p, mut atoms, .LBrace, "Expected '{'")?
+    let props: Vec<ObjPatProp> = Vec.new()
+    let rest: Option<PatId> = .None
+
+    while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+        let p_start = p.cur.span.start
+        if eat(mut p, mut atoms, .Spread)? {
+            let pair = parse_binding_ident(mut p, mut atoms)?
+            let rpat = p.prog.alloc_pat(.Ident(pair.0), pair.1)
+            if p.cur.kind == .Comma {
+                fail err_cur(p, "Rest element must be last element in object pattern")
+            }
+            rest = .Some(rpat)
+            break
+        }
+
+        // Check shorthand `{ a }` or `{ a = 1 }` vs `{ key: pat }`
+        let key_tok_kind = p.cur.kind
+        let key_tok_span = p.cur.span
+        let is_computed = key_tok_kind == .LBracket
+        let is_lit_key = key_tok_kind == .StrLit || key_tok_kind == .IntLit || key_tok_kind == .NumLit || key_tok_kind == .BigIntLit
+
+        if !is_computed && !is_lit_key {
+            // IdentifierName: peek next to see if `:` follows or shorthand
+            let pk = peek_next(mut p, mut atoms)
+            if pk.kind != .Colon {
+                // Shorthand binding property `{ a }` or `{ a = default }`
+                let pair = parse_binding_ident(mut p, mut atoms)?
+                let base_pat = p.prog.alloc_pat(.Ident(pair.0), pair.1)
+                let val_pat = if eat(mut p, mut atoms, .Eq)? {
+                    let saved_in = p.allow_in
+                    p.allow_in = true
+                    let def_res: Result<ExprId, ParseError> = try parse_assign_expr(mut p, mut atoms)
+                    p.allow_in = saved_in
+                    let def_expr = match def_res {
+                        .Ok(e) => e
+                        .Err(e) => fail e
+                    }
+                    p.prog.alloc_pat(.Assign { left: base_pat, right: def_expr }, vein_core.Span.new(p_start, p.prev_end))
+                } else {
+                    base_pat
+                }
+                props.push(ObjPatProp {
+                    key: .Ident(pair.0)
+                    value: val_pat
+                    shorthand: true
+                    span: vein_core.Span.new(p_start, p.prev_end)
+                })
+                if !eat(mut p, mut atoms, .Comma)? {
+                    break
+                }
+                continue
+            }
+        }
+
+        let _ = key_tok_span
+        let key = parse_prop_key(mut p, mut atoms, false)?
+        expect(mut p, mut atoms, .Colon, "Expected ':' in object binding pattern")?
+        let val_pat = parse_binding_pat_with_default(mut p, mut atoms)?
+        props.push(ObjPatProp {
+            key: move key
+            value: val_pat
+            shorthand: false
+            span: vein_core.Span.new(p_start, p.prev_end)
+        })
+        if !eat(mut p, mut atoms, .Comma)? {
+            break
+        }
+    }
+
+    expect(mut p, mut atoms, .RBrace, "Expected '}' after object binding pattern")?
+    p.prog.alloc_pat(.Object { props: move props, rest }, vein_core.Span.new(start, p.prev_end))
+}
+
+// ============================================================================
+// Property Keys (shared by ObjectLit, ObjectPat, ClassBody)
+// ============================================================================
+
+priv fn parse_prop_key(mut p: Parser, mut atoms: vein_core.AtomTable, allow_private: bool) -> PropKey fails { ParseError } {
+    if p.cur.kind == .LBracket {
+        bump(mut p, mut atoms)?
+        let saved_in = p.allow_in
+        p.allow_in = true
+        let e_res: Result<ExprId, ParseError> = try parse_assign_expr(mut p, mut atoms)
+        p.allow_in = saved_in
+        let expr = match e_res {
+            .Ok(e) => e
+            .Err(e) => fail e
+        }
+        expect(mut p, mut atoms, .RBracket, "Expected ']' after computed property key")?
+        return .Computed(expr)
+    }
+    if p.cur.kind == .PrivateIdent {
+        if !allow_private {
+            fail err_cur(p, "Private identifier not allowed outside class body")
+        }
+        let atom = p.cur.atom
+        bump(mut p, mut atoms)?
+        return .Private(atom)
+    }
+    if p.cur.kind == .StrLit {
+        if p.strict && p.cur.legacy_octal {
+            fail err_cur(p, "Octal escape sequences are not allowed in strict mode")
+        }
+        let s = p.cur.str_val.clone()
+        bump(mut p, mut atoms)?
+        return .Str(move s)
+    }
+    if p.cur.kind == .IntLit || p.cur.kind == .NumLit {
+        if p.strict && p.cur.legacy_octal {
+            fail err_cur(p, "Octal literals are not allowed in strict mode")
+        }
+        let v = p.cur.num_val
+        bump(mut p, mut atoms)?
+        return .Num(v)
+    }
+    if p.cur.kind == .BigIntLit {
+        let s = p.cur.str_val.clone()
+        bump(mut p, mut atoms)?
+        return .BigInt(move s)
+    }
+    let pair = parse_ident_name(mut p, mut atoms)?
+    .Ident(pair.0)
+}
+
+// ============================================================================
+// Sequence & Assignment Expressions
+// ============================================================================
+
+priv fn parse_expr(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprId fails { ParseError } {
+    let res = parse_expr_res(mut p, mut atoms)?
+    if res.cover_init_span is .Some(sp) {
+        fail parse_err(p, sp, "Invalid shorthand property initializer")
+    }
+    res.id
+}
+
+priv fn parse_expr_res(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    let first = parse_assign_expr_res(mut p, mut atoms)?
+    if p.cur.kind != .Comma {
+        return first
+    }
+    if first.cover_init_span is .Some(sp) {
+        fail parse_err(p, sp, "Invalid shorthand property initializer")
+    }
+    let start = p.prog.expr(first.id).span.start
+    let items: Vec<ExprId> = Vec.new()
+    items.push(first.id)
+    while eat(mut p, mut atoms, .Comma)? {
+        let next = parse_assign_expr(mut p, mut atoms)?
+        items.push(next)
+    }
+    let id = p.prog.alloc_expr(.Sequence(move items), vein_core.Span.new(start, p.prev_end))
+    ExprRes { id, parenthesized: false, cover_init_span: .None }
+}
+
+priv fn parse_assign_expr(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprId fails { ParseError } {
+    let res = parse_assign_expr_res(mut p, mut atoms)?
+    if res.cover_init_span is .Some(sp) {
+        fail parse_err(p, sp, "Invalid shorthand property initializer")
+    }
+    res.id
+}
+
+priv fn token_to_assign_op(kind: TokenKind) -> Option<AssignOp> {
+    match kind {
+        .Eq => .Some(.Assign)
+        .PlusEq => .Some(.AddAssign)
+        .MinusEq => .Some(.SubAssign)
+        .StarEq => .Some(.MulAssign)
+        .SlashEq => .Some(.DivAssign)
+        .PercentEq => .Some(.ModAssign)
+        .StarStarEq => .Some(.ExpAssign)
+        .ShlEq => .Some(.ShlAssign)
+        .ShrEq => .Some(.ShrAssign)
+        .UShrEq => .Some(.UShrAssign)
+        .AmpEq => .Some(.BitAndAssign)
+        .PipeEq => .Some(.BitOrAssign)
+        .CaretEq => .Some(.BitXorAssign)
+        .AmpAmpEq => .Some(.AndAssign)
+        .PipePipeEq => .Some(.OrAssign)
+        .QuestionQuestionEq => .Some(.NullishAssign)
+        _ => .None
+    }
+}
+
+/// Scans from immediately after `(` to the matching `)`, respecting nested template literals,
+/// and returns `true` iff the token after `)` is `=>` with no preceding line terminator.
+priv fn scan_balanced_paren_arrow(mut lex: Lexer, mut atoms: vein_core.AtomTable) -> bool {
+    let paren_depth: u32 = 1
+    let brace_stack: Vec<u32> = Vec.new()
+    let is_arrow = false
+
+    loop {
+        let tok_res: Result<Token, ParseError> = try lex.next_token(mut atoms)
+        let .Ok(tok) = tok_res else { break }
+        match tok.kind {
+            .Eof => break
+            .LParen => paren_depth += 1
+            .RParen => {
+                if paren_depth == 1 {
+                    let after_res: Result<Token, ParseError> = try lex.next_token(mut atoms)
+                    if after_res is .Ok(after) {
+                        is_arrow = after.kind == .Arrow && !after.line_terminator_before
+                    }
+                    break
+                }
+                paren_depth -= 1
+            }
+            .TemplateHead => {
+                brace_stack.push(0)
+            }
+            .LBrace => {
+                if brace_stack.len() > 0 {
+                    let idx = brace_stack.len() - 1
+                    brace_stack[idx] = brace_stack[idx] + 1
+                }
+            }
+            .RBrace => {
+                if brace_stack.len() > 0 {
+                    let idx = brace_stack.len() - 1
+                    if brace_stack[idx] == 0 {
+                        brace_stack.truncate(brace_stack.len() - 1)
+                        let tail_res: Result<Token, ParseError> = try lex.scan_template_tail(tok.span.start.to_u64())
+                        if tail_res is .Ok(tt) {
+                            if tt.kind == .TemplateMiddle {
+                                brace_stack.push(0)
+                            }
+                        } else {
+                            break
+                        }
+                    } else {
+                        brace_stack[idx] = brace_stack[idx] - 1
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    is_arrow
+}
+
+/// Checks if the current `(` starts parenthesized arrow parameters `(...) =>` (no LT before `=>`).
+priv fn is_paren_arrow_ahead(mut p: Parser, mut atoms: vein_core.AtomTable) -> bool {
+    if p.cur.kind != .LParen {
+        return false
+    }
+    let cp = p.lex.checkpoint()
+    let is_arrow = scan_balanced_paren_arrow(mut p.lex, mut atoms)
+    p.lex.restore(cp)
+    is_arrow
+}
+
+/// Checks if `async` at `p.cur` begins an async arrow function (`async x =>` or `async (...) =>`).
+priv fn is_async_arrow_ahead(mut p: Parser, mut atoms: vein_core.AtomTable) -> bool {
+    if p.cur.kind != .KwAsync || p.cur.has_escape {
+        return false
+    }
+    let cp = p.lex.checkpoint()
+    let next_res: Result<Token, ParseError> = try p.lex.next_token(mut atoms)
+    let result = match next_res {
+        .Ok(tok) => {
+            if tok.line_terminator_before {
+                false
+            } else if tok.kind == .LParen {
+                scan_balanced_paren_arrow(mut p.lex, mut atoms)
+            } else {
+                // `async ident =>`
+                let a_res: Result<Token, ParseError> = try p.lex.next_token(mut atoms)
+                if a_res is .Ok(a) {
+                    a.kind == .Arrow && !a.line_terminator_before
+                } else {
+                    false
+                }
+            }
+        }
+        .Err(_) => false
+    }
+    p.lex.restore(cp)
+    result
+}
+
+priv fn parse_assign_expr_res(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    // `yield` expression inside generators
+    if p.in_generator && p.cur.kind == .KwYield && !p.cur.has_escape {
+        let id = parse_yield_expr(mut p, mut atoms)?
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    // Async arrow function: `async x => ...` or `async (...) => ...`
+    if p.cur.kind == .KwAsync && !p.cur.has_escape && is_async_arrow_ahead(mut p, mut atoms) {
+        let id = parse_arrow_fn(mut p, mut atoms, true)?
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    // Parenthesized arrow function: `(...) => ...`
+    if p.cur.kind == .LParen && is_paren_arrow_ahead(mut p, mut atoms) {
+        let id = parse_arrow_fn(mut p, mut atoms, false)?
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    // Single-identifier arrow function: `x => ...`
+    if is_valid_ident_ref_token(p, atoms) {
+        let pk = peek_next(mut p, mut atoms)
+        if pk.kind == .Arrow && !pk.lt_before {
+            let id = parse_arrow_fn(mut p, mut atoms, false)?
+            return ExprRes { id, parenthesized: false, cover_init_span: .None }
+        }
+    }
+
+    // Parse ConditionalExpression (which starts with binary/logical expression)
+    let lhs = parse_cond_expr_res(mut p, mut atoms)?
+
+    // Check for assignment operator
+    if token_to_assign_op(p.cur.kind) is .Some(op) {
+        let start = p.prog.expr(lhs.id).span.start
+        let target: AssignTarget = if op == .Assign {
+            convert_expr_to_assign_target(mut p, atoms, lhs)?
+        } else {
+            if lhs.cover_init_span is .Some(sp) {
+                fail parse_err(p, sp, "Invalid shorthand property initializer")
+            }
+            validate_simple_assign_target(p, atoms, lhs.id)?
+            .Expr(lhs.id)
+        }
+        bump(mut p, mut atoms)? // consume assignment op
+        let rhs = parse_assign_expr(mut p, mut atoms)?
+        let id = p.prog.alloc_expr(.Assign { op, target, value: rhs }, vein_core.Span.new(start, p.prev_end))
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    lhs
+}
+
+priv fn parse_yield_expr(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprId fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'yield'
+    if p.cur.line_terminator_before || p.cur.kind == .Semi || p.cur.kind == .RBrace
+        || p.cur.kind == .RParen || p.cur.kind == .RBracket || p.cur.kind == .Comma
+        || p.cur.kind == .Colon || p.cur.kind == .Question || p.cur.kind == .Eof {
+        return p.prog.alloc_expr(.Yield { arg: .None, delegate: false }, vein_core.Span.new(start, p.prev_end))
+    }
+    let delegate = eat(mut p, mut atoms, .Star)?
+    let arg = parse_assign_expr(mut p, mut atoms)?
+    p.prog.alloc_expr(.Yield { arg: .Some(arg), delegate }, vein_core.Span.new(start, p.prev_end))
+}
+
+priv fn parse_arrow_fn(mut p: Parser, mut atoms: vein_core.AtomTable, is_async: bool) -> ExprId fails { ParseError } {
+    let start = p.cur.span.start
+    if is_async {
+        bump(mut p, mut atoms)? // 'async'
+    }
+
+    let saved_strict = p.strict
+    let saved_in_fn = p.in_function
+    let saved_in_gen = p.in_generator
+    let saved_in_async = p.in_async
+    let saved_loop = p.loop_depth
+    let saved_switch = p.switch_depth
+    let saved_static = p.in_class_static_block
+
+    // Arrow functions inherit `allow_super_prop`, `allow_super_call`, `allow_new_target` from enclosing scope!
+    p.in_function = true
+    p.in_generator = false
+    p.in_async = is_async
+    p.loop_depth = 0
+    p.switch_depth = 0
+    p.in_class_static_block = false
+    let stashed_labels: Vec<LabelEntry> = Vec.new()
+    while p.labels.len() > 0 {
+        let lbl_opt: Option<LabelEntry> = try p.labels.pop()
+        if lbl_opt is .Some(lbl) {
+            stashed_labels.push(lbl)
+        }
+    }
+
+    let res: Result<ExprId, ParseError> = try {
+        let params: Vec<ParamId> = Vec.new()
+        let has_simple = true
+        let bound_names: Vec<(vein_core.AtomId, vein_core.Span)> = Vec.new()
+
+        if p.cur.kind == .LParen {
+            let saved_in = p.allow_in
+            p.allow_in = true
+            let pres_res: Result<(Vec<ParamId>, bool, Vec<(vein_core.AtomId, vein_core.Span)>), ParseError> =
+                try parse_formal_params(mut p, mut atoms, true)
+            p.allow_in = saved_in
+            let pres = match pres_res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+            params = move pres.0
+            has_simple = pres.1
+            bound_names = move pres.2
+        } else {
+            let pair = parse_binding_ident(mut p, mut atoms)?
+            let pat = p.prog.alloc_pat(.Ident(pair.0), pair.1)
+            let pid = p.prog.alloc_param(pat, false, pair.1)
+            params.push(pid)
+            bound_names.push(pair)
+        }
+
+        if p.cur.line_terminator_before {
+            fail err_cur(p, "Illegal newline before '=>'")
+        }
+        expect(mut p, mut atoms, .Arrow, "Expected '=>' in arrow function")?
+
+        let body: FuncBody = if p.cur.kind == .LBrace {
+            let b_start = p.cur.span.start
+            bump(mut p, mut atoms)? // '{'
+            let saved_in = p.allow_in
+            p.allow_in = true
+            let sres_res: Result<(Vec<StmtId>, bool), ParseError> = try parse_stmt_list(
+                mut p,
+                mut atoms,
+                .RBrace,
+                true,
+                has_simple,
+                true,
+                .Some(bound_names.clone()),
+            )
+            p.allow_in = saved_in
+            let sres = match sres_res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+            expect(mut p, mut atoms, .RBrace, "Expected '}' after arrow function body")?
+            if sres.1 && !saved_strict {
+                validate_strict_params(p, atoms, bound_names, .None)?
+            }
+            let bid = p.prog.alloc_block(move sres.0, vein_core.Span.new(b_start, p.prev_end))
+            .Block(bid)
+        } else {
+            let expr = parse_assign_expr(mut p, mut atoms)?
+            .Expr(expr)
+        }
+
+        let span = vein_core.Span.new(start, p.prev_end)
+        let fid = p.prog.alloc_func(FuncData {
+            name: .None
+            params: move params
+            body
+            is_async
+            is_generator: false
+            is_arrow: true
+            is_strict: p.strict
+            has_simple_params: has_simple
+            span
+        })
+        p.prog.alloc_expr(.ArrowFn(fid), span)
+    }
+
+    p.strict = saved_strict
+    p.in_function = saved_in_fn
+    p.in_generator = saved_in_gen
+    p.in_async = saved_in_async
+    p.loop_depth = saved_loop
+    p.switch_depth = saved_switch
+    p.in_class_static_block = saved_static
+    p.labels.clear()
+    while stashed_labels.len() > 0 {
+        let lbl_opt: Option<LabelEntry> = try stashed_labels.pop()
+        if lbl_opt is .Some(lbl) {
+            p.labels.push(lbl)
+        }
+    }
+
+    match res {
+        .Ok(eid) => eid
+        .Err(e) => fail e
+    }
+}
+
+// ============================================================================
+// Assignment Target Validation & Cover-Grammar Destructuring Conversion
+// ============================================================================
+
+priv fn validate_simple_assign_target(p: Parser, atoms: vein_core.AtomTable, eid: ExprId) fails { ParseError } {
+    let ex = p.prog.expr(eid)
+    match ex.kind {
+        .Ident(atom) => {
+            if p.strict && is_eval_or_arguments(atom) {
+                fail parse_err(p, ex.span, "Cannot assign to 'eval' or 'arguments' in strict mode")
+            }
+            let _ = atoms
+        }
+        .Member { object: _, property: _, optional } => {
+            if optional {
+                fail parse_err(p, ex.span, "Invalid left-hand side in assignment: optional chain")
+            }
+        }
+        .Call { callee: _, args: _, optional } => {
+            // Annex B (Web Compat): in non-strict mode, `f() = x` / `f()++` / `for (f() in o)` is a runtime ReferenceError, not a SyntaxError!
+            if p.strict || optional {
+                fail parse_err(p, ex.span, "Invalid left-hand side in assignment")
+            }
+        }
+        _ => fail parse_err(p, ex.span, "Invalid left-hand side in assignment")
+    }
+}
+
+priv fn convert_expr_to_assign_target(mut p: Parser, atoms: vein_core.AtomTable, res: ExprRes) -> AssignTarget fails { ParseError } {
+    let kind_is_destr = match p.prog.expr(res.id).kind {
+        .ArrayLit(_) | .ObjectLit(_) => true
+        _ => false
+    }
+    if kind_is_destr {
+        if res.parenthesized {
+            fail parse_err(p, p.prog.expr(res.id).span, "Invalid parenthesized destructuring assignment target")
+        }
+        let pid = expr_to_assign_pat(mut p, atoms, res.id)?
+        return .Pat(pid)
+    }
+    if res.cover_init_span is .Some(sp) {
+        fail parse_err(p, sp, "Invalid shorthand property initializer")
+    }
+    validate_simple_assign_target(p, atoms, res.id)?
+    .Expr(res.id)
+}
+
+/// Converts a cover-grammar ArrayLit / ObjectLit / Assign / Member / Ident expression into a destructuring `PatId`.
+priv fn expr_to_assign_pat(mut p: Parser, atoms: vein_core.AtomTable, eid: ExprId) -> PatId fails { ParseError } {
+    let span = p.prog.expr(eid).span
+    // Extract discriminant / copy fields carefully without holding borrow across mutations.
+    let kind_tag: u8 = match p.prog.expr(eid).kind {
+        .Ident(_) => 1
+        .Member { object: _, property: _, optional } => if optional { 99 } else { 2 }
+        .Assign { op, target: _, value: _ } => if op == .Assign { 3 } else { 99 }
+        .ArrayLit(_) => 4
+        .ObjectLit(_) => 5
+        _ => 99
+    }
+
+    if kind_tag == 1 {
+        let atom = match p.prog.expr(eid).kind {
+            .Ident(a) => a
+            _ => vein_core.ATOM_EMPTY
+        }
+        if p.strict && is_eval_or_arguments(atom) {
+            fail parse_err(p, span, "Cannot assign to 'eval' or 'arguments' in strict mode")
+        }
+        return p.prog.alloc_pat(.Ident(atom), span)
+    }
+    if kind_tag == 2 {
+        return p.prog.alloc_pat(.ExprTarget(eid), span)
+    }
+    if kind_tag == 3 {
+        let (target, value) = match p.prog.expr(eid).kind {
+            .Assign { op: _, target, value } => (target, value)
+            _ => fail parse_err(p, span, "Invalid destructuring target")
+        }
+        let left_pat = match target {
+            .Pat(pid) => pid
+            .Expr(le) => expr_to_assign_pat(mut p, atoms, le)?
+        }
+        return p.prog.alloc_pat(.Assign { left: left_pat, right: value }, span)
+    }
+    if kind_tag == 4 {
+        let elems_copy: Vec<ArrayElem> = match p.prog.expr(eid).kind {
+            .ArrayLit(arr) => arr.clone()
+            _ => Vec.new()
+        }
+        let pat_elems: Vec<Option<PatId>> = Vec.new()
+        let rest: Option<PatId> = .None
+        for i in 0..elems_copy.len() {
+            match elems_copy[i] {
+                .Hole => {
+                    if rest is .Some(_) {
+                        fail parse_err(p, span, "Rest element must be last element")
+                    }
+                    pat_elems.push(.None)
+                }
+                .Spread(se) => {
+                    if i + 1 != elems_copy.len() {
+                        fail parse_err(p, p.prog.expr(se).span, "Rest element must be last element")
+                    }
+                    // Rest target cannot itself have a default (`...a = 1`)
+                    if p.prog.expr(se).kind is .Assign { .. } {
+                        fail parse_err(p, p.prog.expr(se).span, "Rest element may not have a default initializer")
+                    }
+                    let rpat = expr_to_assign_pat(mut p, atoms, se)?
+                    rest = .Some(rpat)
+                }
+                .Expr(ee) => {
+                    if rest is .Some(_) {
+                        fail parse_err(p, p.prog.expr(ee).span, "Rest element must be last element")
+                    }
+                    let epat = expr_to_assign_pat(mut p, atoms, ee)?
+                    pat_elems.push(.Some(epat))
+                }
+            }
+        }
+        return p.prog.alloc_pat(.Array { elems: move pat_elems, rest }, span)
+    }
+    if kind_tag == 5 {
+        let props_copy: Vec<ObjProp> = match p.prog.expr(eid).kind {
+            .ObjectLit(ps) => ps.clone()
+            _ => Vec.new()
+        }
+        let pat_props: Vec<ObjPatProp> = Vec.new()
+        let rest: Option<PatId> = .None
+        for i in 0..props_copy.len() {
+            match props_copy[i] {
+                .Prop { key, value, shorthand, span: pspan } => {
+                    if rest is .Some(_) {
+                        fail parse_err(p, pspan, "Rest element must be last element in object pattern")
+                    }
+                    let vpat = expr_to_assign_pat(mut p, atoms, value)?
+                    pat_props.push(ObjPatProp {
+                        key: key.clone()
+                        value: vpat
+                        shorthand
+                        span: pspan
+                    })
+                }
+                .Spread { arg, span: sspan } => {
+                    if i + 1 != props_copy.len() {
+                        fail parse_err(p, sspan, "Rest element must be last element in object pattern")
+                    }
+                    // Object rest assignment target must be a simple assignment target (Ident or Member)
+                    validate_simple_assign_target(p, atoms, arg)?
+                    let rpat = expr_to_assign_pat(mut p, atoms, arg)?
+                    rest = .Some(rpat)
+                }
+                _ => fail parse_err(p, span, "Invalid method or accessor in destructuring assignment")
+            }
+        }
+        return p.prog.alloc_pat(.Object { props: move pat_props, rest }, span)
+    }
+
+    fail parse_err(p, span, "Invalid destructuring assignment target")
+}
+
+// ============================================================================
+// Conditional & Pratt Binary/Logical Precedence Climber
+// ============================================================================
+
+priv fn parse_cond_expr_res(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    let test_res = parse_binary_expr_res(mut p, mut atoms, 1)?
+    if !eat(mut p, mut atoms, .Question)? {
+        return test_res
+    }
+    if test_res.cover_init_span is .Some(sp) {
+        fail parse_err(p, sp, "Invalid shorthand property initializer")
+    }
+    let start = p.prog.expr(test_res.id).span.start
+    let saved_in = p.allow_in
+    p.allow_in = true
+    let cons_res: Result<ExprId, ParseError> = try parse_assign_expr(mut p, mut atoms)
+    p.allow_in = saved_in
+    let consequent = match cons_res {
+        .Ok(e) => e
+        .Err(e) => fail e
+    }
+    expect(mut p, mut atoms, .Colon, "Expected ':' in conditional expression")?
+    let alternate = parse_assign_expr(mut p, mut atoms)?
+    let id = p.prog.alloc_expr(
+        .Conditional { cond: test_res.id, consequent, alternate },
+        vein_core.Span.new(start, p.prev_end),
+    )
+    ExprRes { id, parenthesized: false, cover_init_span: .None }
+}
+
+/// Returns precedence level (1..12) for binary/logical operators, or 0 if not a binary op.
+priv fn binary_prec(kind: TokenKind, allow_in: bool) -> u8 {
+    match kind {
+        .QuestionQuestion => 1
+        .PipePipe => 2
+        .AmpAmp => 3
+        .Pipe => 4
+        .Caret => 5
+        .Amp => 6
+        .EqEq | .NotEq | .EqEqEq | .NotEqEq => 7
+        .Lt | .LtEq | .Gt | .GtEq | .KwInstanceof => 8
+        .KwIn => if allow_in { 8 } else { 0 }
+        .Shl | .Shr | .UShr => 9
+        .Plus | .Minus => 10
+        .Star | .Slash | .Percent => 11
+        .StarStar => 12
+        _ => 0
+    }
+}
+
+priv fn token_to_binary_op(kind: TokenKind) -> BinaryOp {
+    match kind {
+        .Pipe => .BitOr
+        .Caret => .BitXor
+        .Amp => .BitAnd
+        .EqEq => .Eq
+        .NotEq => .NotEq
+        .EqEqEq => .StrictEq
+        .NotEqEq => .StrictNotEq
+        .Lt => .Lt
+        .LtEq => .LtEq
+        .Gt => .Gt
+        .GtEq => .GtEq
+        .KwIn => .In
+        .KwInstanceof => .Instanceof
+        .Shl => .Shl
+        .Shr => .Shr
+        .UShr => .UShr
+        .Plus => .Add
+        .Minus => .Sub
+        .Star => .Mul
+        .Slash => .Div
+        .Percent => .Mod
+        _ => .Exp
+    }
+}
+
+priv fn parse_binary_expr_res(mut p: Parser, mut atoms: vein_core.AtomTable, min_prec: u8) -> ExprRes fails { ParseError } {
+    // ES2022 Private brand check: `#field in obj`
+    if p.cur.kind == .PrivateIdent {
+        if !p.in_class {
+            fail err_cur(p, "Private identifier cannot be used outside a class")
+        }
+        let p_atom = p.cur.atom
+        let p_span = p.cur.span
+        bump(mut p, mut atoms)?
+        if !p.allow_in || p.cur.kind != .KwIn {
+            fail parse_err(p, p_span, "Private identifier is only valid on the left-hand side of 'in'")
+        }
+        let lhs_id = p.prog.alloc_expr(.PrivateIdent(p_atom), p_span)
+        bump(mut p, mut atoms)? // consume 'in'
+        let rhs = parse_binary_expr_res(mut p, mut atoms, 9)?
+        if rhs.cover_init_span is .Some(sp) {
+            fail parse_err(p, sp, "Invalid shorthand property initializer")
+        }
+        let id = p.prog.alloc_expr(
+            .Binary { op: .In, left: lhs_id, right: rhs.id },
+            vein_core.Span.new(p_span.start, p.prev_end),
+        )
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    let left = parse_unary_expr_res(mut p, mut atoms)?
+    let has_nullish = false
+    let has_and_or = false
+
+    loop {
+        let op_kind = p.cur.kind
+        let prec = binary_prec(op_kind, p.allow_in)
+        if prec == 0 || prec < min_prec {
+            break
+        }
+        if left.cover_init_span is .Some(sp) {
+            fail parse_err(p, sp, "Invalid shorthand property initializer")
+        }
+
+        // ES2020: forbid unparenthesized mixing of `??` with `&&` or `||`
+        if op_kind == .QuestionQuestion {
+            if has_and_or {
+                fail err_cur(p, "Cannot mix '??' with '&&' or '||' without parentheses")
+            }
+            if !left.parenthesized {
+                match p.prog.expr(left.id).kind {
+                    .Logical { op, left: _, right: _ } => {
+                        if op == .And || op == .Or {
+                            fail err_cur(p, "Cannot mix '??' with '&&' or '||' without parentheses")
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            has_nullish = true
+        } else if op_kind == .AmpAmp || op_kind == .PipePipe {
+            if has_nullish {
+                fail err_cur(p, "Cannot mix '??' with '&&' or '||' without parentheses")
+            }
+            if !left.parenthesized {
+                match p.prog.expr(left.id).kind {
+                    .Logical { op, left: _, right: _ } => {
+                        if op == .Nullish {
+                            fail err_cur(p, "Cannot mix '??' with '&&' or '||' without parentheses")
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            has_and_or = true
+        }
+
+        // ES2016: forbid unparenthesized unary operator as LHS of `**`
+        if op_kind == .StarStar && !left.parenthesized {
+            match p.prog.expr(left.id).kind {
+                .Unary { op: _, arg: _ } | .Await(_) => {
+                    fail err_cur(p, "Unary operator used immediately before '**'; add parentheses")
+                }
+                _ => ()
+            }
+        }
+
+        let start = p.prog.expr(left.id).span.start
+        bump(mut p, mut atoms)? // consume operator
+
+        // `**` is right-associative; all other binary/logical ops are left-associative.
+        let next_min = if op_kind == .StarStar { prec } else { prec + 1 }
+        let right = parse_binary_expr_res(mut p, mut atoms, next_min)?
+        if right.cover_init_span is .Some(sp) {
+            fail parse_err(p, sp, "Invalid shorthand property initializer")
+        }
+
+        // Also forbid `a ?? (b && c)`? Parenthesized is fine; unparenthesized `a && b ?? c` or `a ?? b && c` caught here!
+        if op_kind == .QuestionQuestion && !right.parenthesized {
+            match p.prog.expr(right.id).kind {
+                .Logical { op, left: _, right: _ } => {
+                    if op == .And || op == .Or {
+                        fail parse_err(p, p.prog.expr(right.id).span, "Cannot mix '??' with '&&' or '||' without parentheses")
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        let end = p.prog.expr(right.id).span.end
+        let new_id = if op_kind == .AmpAmp {
+            p.prog.alloc_expr(.Logical { op: .And, left: left.id, right: right.id }, vein_core.Span.new(start, end))
+        } else if op_kind == .PipePipe {
+            p.prog.alloc_expr(.Logical { op: .Or, left: left.id, right: right.id }, vein_core.Span.new(start, end))
+        } else if op_kind == .QuestionQuestion {
+            p.prog.alloc_expr(.Logical { op: .Nullish, left: left.id, right: right.id }, vein_core.Span.new(start, end))
+        } else {
+            let bop = token_to_binary_op(op_kind)
+            p.prog.alloc_expr(.Binary { op: bop, left: left.id, right: right.id }, vein_core.Span.new(start, end))
+        }
+
+        left = ExprRes { id: new_id, parenthesized: false, cover_init_span: .None }
+    }
+
+    left
+}
+
+// ============================================================================
+// Unary & Update Expressions
+// ============================================================================
+
+priv fn parse_unary_expr_res(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    let start = p.cur.span.start
+
+    // `await expr` inside async functions or module top-level
+    if (p.in_async || p.is_module) && !p.in_class_static_block
+        && p.cur.kind == .KwAwait && !p.cur.has_escape {
+        bump(mut p, mut atoms)?
+        let arg = parse_unary_expr_res(mut p, mut atoms)?
+        if arg.cover_init_span is .Some(sp) {
+            fail parse_err(p, sp, "Invalid shorthand property initializer")
+        }
+        let id = p.prog.alloc_expr(.Await(arg.id), vein_core.Span.new(start, p.prev_end))
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    let uop_opt: Option<UnaryOp> = match p.cur.kind {
+        .Plus => .Some(.Plus)
+        .Minus => .Some(.Minus)
+        .Tilde => .Some(.BitNot)
+        .Bang => .Some(.LogNot)
+        .KwTypeof => .Some(.Typeof)
+        .KwVoid => .Some(.Void)
+        .KwDelete => .Some(.Delete)
+        _ => .None
+    }
+    if uop_opt is .Some(op) {
+        bump(mut p, mut atoms)?
+        let arg = parse_unary_expr_res(mut p, mut atoms)?
+        if arg.cover_init_span is .Some(sp) {
+            fail parse_err(p, sp, "Invalid shorthand property initializer")
+        }
+        if op == .Delete {
+            let target_id = match p.prog.expr(arg.id).kind {
+                .OptionalChain(inner) => inner
+                _ => arg.id
+            }
+            match p.prog.expr(target_id).kind {
+                .Ident(_) => {
+                    if p.strict {
+                        fail parse_err(p, vein_core.Span.new(start, p.prev_end), "Delete of an unqualified identifier in strict mode")
+                    }
+                }
+                .Member { object: _, property, optional: _ } => {
+                    if property is .Private(_) {
+                        fail parse_err(p, vein_core.Span.new(start, p.prev_end), "Private fields cannot be deleted")
+                    }
+                }
+                _ => ()
+            }
+        }
+        let id = p.prog.alloc_expr(.Unary { op, arg: arg.id }, vein_core.Span.new(start, p.prev_end))
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    // Prefix `++` / `--`
+    if p.cur.kind == .PlusPlus || p.cur.kind == .MinusMinus {
+        let up_op: UpdateOp = if p.cur.kind == .PlusPlus { .Inc } else { .Dec }
+        bump(mut p, mut atoms)?
+        let arg = parse_unary_expr_res(mut p, mut atoms)?
+        if arg.cover_init_span is .Some(sp) {
+            fail parse_err(p, sp, "Invalid shorthand property initializer")
+        }
+        validate_simple_assign_target(p, atoms, arg.id)?
+        let id = p.prog.alloc_expr(.Update { op: up_op, arg: arg.id, prefix: true }, vein_core.Span.new(start, p.prev_end))
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    // LeftHandSideExpression followed by optional postfix `[no LT] ++ / --`
+    let lhs = parse_lhs_expr(mut p, mut atoms)?
+    if !p.cur.line_terminator_before && (p.cur.kind == .PlusPlus || p.cur.kind == .MinusMinus) {
+        if lhs.cover_init_span is .Some(sp) {
+            fail parse_err(p, sp, "Invalid shorthand property initializer")
+        }
+        validate_simple_assign_target(p, atoms, lhs.id)?
+        let up_op: UpdateOp = if p.cur.kind == .PlusPlus { .Inc } else { .Dec }
+        let lstart = p.prog.expr(lhs.id).span.start
+        bump(mut p, mut atoms)?
+        let id = p.prog.alloc_expr(.Update { op: up_op, arg: lhs.id, prefix: false }, vein_core.Span.new(lstart, p.prev_end))
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+    lhs
+}
+
+// ============================================================================
+// Left-Hand-Side, Member, Call, New & Optional Chaining
+// ============================================================================
+
+priv fn parse_call_args(mut p: Parser, mut atoms: vein_core.AtomTable) -> Vec<CallArg> fails { ParseError } {
+    expect(mut p, mut atoms, .LParen, "Expected '('")?
+    let args: Vec<CallArg> = Vec.new()
+    let saved_in = p.allow_in
+    p.allow_in = true
+
+    let res: Result<(), ParseError> = try {
+        while p.cur.kind != .RParen && p.cur.kind != .Eof {
+            if eat(mut p, mut atoms, .Spread)? {
+                let e = parse_assign_expr(mut p, mut atoms)?
+                args.push(.Spread(e))
+            } else {
+                let e = parse_assign_expr(mut p, mut atoms)?
+                args.push(.Expr(e))
+            }
+            if !eat(mut p, mut atoms, .Comma)? {
+                break
+            }
+        }
+        expect(mut p, mut atoms, .RParen, "Expected ')' after argument list")?
+    }
+    p.allow_in = saved_in
+    match res {
+        .Ok(_) => args
+        .Err(e) => fail e
+    }
+}
+
+priv fn parse_new_expr(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    let start = p.cur.span.start
+    bump(mut p, mut atoms)? // 'new'
+
+    // `new.target` meta-property
+    if eat(mut p, mut atoms, .Dot)? {
+        if p.cur.kind != .KwTarget || p.cur.has_escape {
+            fail err_cur(p, "Expected 'target' after 'new.'")
+        }
+        if !p.allow_new_target {
+            fail err_cur(p, "'new.target' expression is not allowed here")
+        }
+        bump(mut p, mut atoms)?
+        let id = p.prog.alloc_expr(.NewTarget, vein_core.Span.new(start, p.prev_end))
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    // Callee is MemberExpression or nested NewExpression (no optional chaining, no bare CallExpression).
+    let callee_res = if p.cur.kind == .KwNew {
+        parse_new_expr(mut p, mut atoms)?
+    } else {
+        parse_member_expr(mut p, mut atoms, false)?
+    }
+    if callee_res.cover_init_span is .Some(sp) {
+        fail parse_err(p, sp, "Invalid shorthand property initializer")
+    }
+    if !callee_res.parenthesized {
+        if p.prog.expr(callee_res.id).kind is .DynamicImport { .. } {
+            fail parse_err(p, p.prog.expr(callee_res.id).span, "Cannot use 'new' with dynamic import()")
+        }
+    }
+
+    let args: Vec<CallArg> = if p.cur.kind == .LParen {
+        parse_call_args(mut p, mut atoms)?
+    } else {
+        Vec.new()
+    }
+    let id = p.prog.alloc_expr(.New { callee: callee_res.id, args: move args }, vein_core.Span.new(start, p.prev_end))
+    ExprRes { id, parenthesized: false, cover_init_span: .None }
+}
+
+priv fn parse_lhs_expr(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    parse_member_expr(mut p, mut atoms, true)?
+}
+
+/// Parses `MemberExpression` (when `allow_call == false`) or `CallExpression`/`OptionalExpression` (when `allow_call == true`).
+priv fn parse_member_expr(mut p: Parser, mut atoms: vein_core.AtomTable, allow_call: bool) -> ExprRes fails { ParseError } {
+    let base = if p.cur.kind == .KwNew {
+        parse_new_expr(mut p, mut atoms)?
+    } else {
+        parse_primary_expr(mut p, mut atoms)?
+    }
+
+    let is_super_base = p.prog.expr(base.id).kind is .Super
+    let has_optional = false
+    let cur_res = base
+
+    loop {
+        if p.cur.kind == .Dot {
+            if cur_res.cover_init_span is .Some(sp) {
+                fail parse_err(p, sp, "Invalid shorthand property initializer")
+            }
+            let start = p.prog.expr(cur_res.id).span.start
+            bump(mut p, mut atoms)? // '.'
+            let prop: MemberProp = if p.cur.kind == .PrivateIdent {
+                if !p.in_class {
+                    fail err_cur(p, "Private field access is only allowed inside a class")
+                }
+                if is_super_base {
+                    fail err_cur(p, "Private fields cannot be accessed on 'super'")
+                }
+                let a = p.cur.atom
+                bump(mut p, mut atoms)?
+                .Private(a)
+            } else {
+                let pair = parse_ident_name(mut p, mut atoms)?
+                .Ident(pair.0)
+            }
+            if is_super_base && !p.allow_super_prop {
+                fail parse_err(p, vein_core.Span.new(start, p.prev_end), "'super' property access is not allowed here")
+            }
+            is_super_base = false
+            let id = p.prog.alloc_expr(
+                .Member { object: cur_res.id, property: prop, optional: false },
+                vein_core.Span.new(start, p.prev_end),
+            )
+            cur_res = ExprRes { id, parenthesized: false, cover_init_span: .None }
+            continue
+        }
+
+        if p.cur.kind == .LBracket {
+            if cur_res.cover_init_span is .Some(sp) {
+                fail parse_err(p, sp, "Invalid shorthand property initializer")
+            }
+            let start = p.prog.expr(cur_res.id).span.start
+            bump(mut p, mut atoms)? // '['
+            let saved_in = p.allow_in
+            p.allow_in = true
+            let idx_res: Result<ExprId, ParseError> = try parse_expr(mut p, mut atoms)
+            p.allow_in = saved_in
+            let idx = match idx_res {
+                .Ok(e) => e
+                .Err(e) => fail e
+            }
+            expect(mut p, mut atoms, .RBracket, "Expected ']' after computed property")?
+            if is_super_base && !p.allow_super_prop {
+                fail parse_err(p, vein_core.Span.new(start, p.prev_end), "'super' property access is not allowed here")
+            }
+            is_super_base = false
+            let id = p.prog.alloc_expr(
+                .Member { object: cur_res.id, property: .Computed(idx), optional: false },
+                vein_core.Span.new(start, p.prev_end),
+            )
+            cur_res = ExprRes { id, parenthesized: false, cover_init_span: .None }
+            continue
+        }
+
+        if p.cur.kind == .QuestionDot {
+            if !allow_call {
+                fail err_cur(p, "Optional chaining is not permitted in 'new' expression")
+            }
+            if is_super_base {
+                fail err_cur(p, "Optional chaining cannot be used with 'super'")
+            }
+            if cur_res.cover_init_span is .Some(sp) {
+                fail parse_err(p, sp, "Invalid shorthand property initializer")
+            }
+            has_optional = true
+            let start = p.prog.expr(cur_res.id).span.start
+            bump(mut p, mut atoms)? // '?.'
+            if p.cur.kind == .LParen {
+                let args = parse_call_args(mut p, mut atoms)?
+                let id = p.prog.alloc_expr(
+                    .Call { callee: cur_res.id, args: move args, optional: true },
+                    vein_core.Span.new(start, p.prev_end),
+                )
+                cur_res = ExprRes { id, parenthesized: false, cover_init_span: .None }
+            } else if p.cur.kind == .LBracket {
+                bump(mut p, mut atoms)?
+                let saved_in = p.allow_in
+                p.allow_in = true
+                let idx_res: Result<ExprId, ParseError> = try parse_expr(mut p, mut atoms)
+                p.allow_in = saved_in
+                let idx = match idx_res {
+                    .Ok(e) => e
+                    .Err(e) => fail e
+                }
+                expect(mut p, mut atoms, .RBracket, "Expected ']' after optional computed property")?
+                let id = p.prog.alloc_expr(
+                    .Member { object: cur_res.id, property: .Computed(idx), optional: true },
+                    vein_core.Span.new(start, p.prev_end),
+                )
+                cur_res = ExprRes { id, parenthesized: false, cover_init_span: .None }
+            } else if p.cur.kind == .TemplateNoSub || p.cur.kind == .TemplateHead {
+                fail err_cur(p, "Tagged template literals cannot be used in an optional chain")
+            } else if p.cur.kind == .PrivateIdent {
+                if !p.in_class {
+                    fail err_cur(p, "Private field access is only allowed inside a class")
+                }
+                let a = p.cur.atom
+                bump(mut p, mut atoms)?
+                let id = p.prog.alloc_expr(
+                    .Member { object: cur_res.id, property: .Private(a), optional: true },
+                    vein_core.Span.new(start, p.prev_end),
+                )
+                cur_res = ExprRes { id, parenthesized: false, cover_init_span: .None }
+            } else {
+                let pair = parse_ident_name(mut p, mut atoms)?
+                let id = p.prog.alloc_expr(
+                    .Member { object: cur_res.id, property: .Ident(pair.0), optional: true },
+                    vein_core.Span.new(start, p.prev_end),
+                )
+                cur_res = ExprRes { id, parenthesized: false, cover_init_span: .None }
+            }
+            continue
+        }
+
+        if allow_call && p.cur.kind == .LParen {
+            if cur_res.cover_init_span is .Some(sp) {
+                fail parse_err(p, sp, "Invalid shorthand property initializer")
+            }
+            let start = p.prog.expr(cur_res.id).span.start
+            if is_super_base && !p.allow_super_call {
+                fail parse_err(p, vein_core.Span.new(start, p.cur.span.end), "'super()' call is only allowed in derived class constructors")
+            }
+            is_super_base = false
+            let args = parse_call_args(mut p, mut atoms)?
+            let id = p.prog.alloc_expr(
+                .Call { callee: cur_res.id, args: move args, optional: false },
+                vein_core.Span.new(start, p.prev_end),
+            )
+            cur_res = ExprRes { id, parenthesized: false, cover_init_span: .None }
+            continue
+        }
+
+        if p.cur.kind == .TemplateNoSub || p.cur.kind == .TemplateHead {
+            if has_optional {
+                fail err_cur(p, "Tagged template literals cannot be used in an optional chain")
+            }
+            if is_super_base {
+                fail err_cur(p, "'super' cannot be used as a template tag")
+            }
+            if cur_res.cover_init_span is .Some(sp) {
+                fail parse_err(p, sp, "Invalid shorthand property initializer")
+            }
+            let start = p.prog.expr(cur_res.id).span.start
+            let tpl = parse_template_parts(mut p, mut atoms, true)?
+            let id = p.prog.alloc_expr(
+                .TaggedTemplate { tag: cur_res.id, quasis: move tpl.0, exprs: move tpl.1 },
+                vein_core.Span.new(start, p.prev_end),
+            )
+            cur_res = ExprRes { id, parenthesized: false, cover_init_span: .None }
+            continue
+        }
+
+        break
+    }
+
+    if is_super_base {
+        fail parse_err(p, p.prog.expr(cur_res.id).span, "'super' must be followed by a property access or call")
+    }
+
+    if has_optional {
+        let span = p.prog.expr(cur_res.id).span
+        let wrapped = p.prog.alloc_expr(.OptionalChain(cur_res.id), span)
+        return ExprRes { id: wrapped, parenthesized: false, cover_init_span: .None }
+    }
+
+    cur_res
+}
+
+// ============================================================================
+// Primary Expressions (Literals, Templates, Regex, Array, Object, Import)
+// ============================================================================
+
+priv fn parse_primary_expr(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    if p.expr_depth >= MAX_PARSE_DEPTH {
+        fail err_cur(p, "Maximum expression nesting depth exceeded")
+    }
+    p.expr_depth += 1
+    let res: Result<ExprRes, ParseError> = try parse_primary_expr_inner(mut p, mut atoms)
+    p.expr_depth -= 1
+    match res {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+priv fn parse_primary_expr_inner(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    let start = p.cur.span.start
+
+    match p.cur.kind {
+        .KwNull => {
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            return ExprRes { id: p.prog.alloc_expr(.NullLit, span), parenthesized: false, cover_init_span: .None }
+        }
+        .KwTrue => {
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            return ExprRes { id: p.prog.alloc_expr(.BoolLit(true), span), parenthesized: false, cover_init_span: .None }
+        }
+        .KwFalse => {
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            return ExprRes { id: p.prog.alloc_expr(.BoolLit(false), span), parenthesized: false, cover_init_span: .None }
+        }
+        .KwThis => {
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            return ExprRes { id: p.prog.alloc_expr(.This, span), parenthesized: false, cover_init_span: .None }
+        }
+        .KwSuper => {
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            return ExprRes { id: p.prog.alloc_expr(.Super, span), parenthesized: false, cover_init_span: .None }
+        }
+        .IntLit => {
+            if p.strict && p.cur.legacy_octal {
+                fail err_cur(p, "Octal literals are not allowed in strict mode")
+            }
+            let v = p.cur.int_val
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            return ExprRes { id: p.prog.alloc_expr(.IntLit(v), span), parenthesized: false, cover_init_span: .None }
+        }
+        .NumLit => {
+            if p.strict && p.cur.legacy_octal {
+                fail err_cur(p, "Octal literals are not allowed in strict mode")
+            }
+            let v = p.cur.num_val
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            return ExprRes { id: p.prog.alloc_expr(.NumLit(v), span), parenthesized: false, cover_init_span: .None }
+        }
+        .BigIntLit => {
+            let s = p.cur.str_val.clone()
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            return ExprRes { id: p.prog.alloc_expr(.BigIntLit(move s), span), parenthesized: false, cover_init_span: .None }
+        }
+        .StrLit => {
+            if p.strict && p.cur.legacy_octal {
+                fail err_cur(p, "Octal escape sequences are not allowed in strict mode")
+            }
+            let s = p.cur.str_val.clone()
+            let u16s = p.cur.utf16_units.clone()
+            let span = p.cur.span
+            bump(mut p, mut atoms)?
+            let kind: ExprKind = match u16s {
+                .Some(units) => .StrLitUtf16(move units)
+                .None => .StrLit(move s)
+            }
+            return ExprRes { id: p.prog.alloc_expr(move kind, span), parenthesized: false, cover_init_span: .None }
+        }
+        .Slash | .SlashEq => {
+            // Re-scan `/` or `/=` as a regular expression literal!
+            let slash_pos = p.cur.span.start.to_u64()
+            let lt_before = p.cur.line_terminator_before
+            let re_tok = p.lex.rescan_regexp(slash_pos, lt_before)?
+            let pattern = re_tok.str_val.clone()
+            let flags = re_tok.raw_val.clone()
+            let span = re_tok.span
+            p.prev_end = span.end
+            let next_tok = p.lex.next_token(mut atoms)?
+            p.cur = move next_tok
+            let id = p.prog.alloc_expr(.RegexLit { pattern: move pattern, flags: move flags }, span)
+            return ExprRes { id, parenthesized: false, cover_init_span: .None }
+        }
+        .TemplateNoSub | .TemplateHead => {
+            let tpl = parse_template_parts(mut p, mut atoms, false)?
+            let id = p.prog.alloc_expr(
+                .TemplateLit { quasis: move tpl.0, exprs: move tpl.1 },
+                vein_core.Span.new(start, p.prev_end),
+            )
+            return ExprRes { id, parenthesized: false, cover_init_span: .None }
+        }
+        .LBracket => return parse_array_lit(mut p, mut atoms)?
+        .LBrace => return parse_object_lit(mut p, mut atoms)?
+        .LParen => {
+            bump(mut p, mut atoms)? // '('
+            let saved_in = p.allow_in
+            p.allow_in = true
+            let inner_res: Result<ExprRes, ParseError> = try parse_expr_res(mut p, mut atoms)
+            p.allow_in = saved_in
+            let inner = match inner_res {
+                .Ok(r) => r
+                .Err(e) => fail e
+            }
+            if inner.cover_init_span is .Some(sp) {
+                fail parse_err(p, sp, "Invalid shorthand property initializer")
+            }
+            expect(mut p, mut atoms, .RParen, "Expected ')' after parenthesized expression")?
+            return ExprRes { id: inner.id, parenthesized: true, cover_init_span: .None }
+        }
+        .KwFunction => {
+            let id = parse_fn_expr(mut p, mut atoms, false)?
+            return ExprRes { id, parenthesized: false, cover_init_span: .None }
+        }
+        .KwClass => {
+            let id = parse_class_expr(mut p, mut atoms)?
+            return ExprRes { id, parenthesized: false, cover_init_span: .None }
+        }
+        .KwAsync => {
+            if is_async_fn_start(mut p, mut atoms) {
+                let id = parse_fn_expr(mut p, mut atoms, true)?
+                return ExprRes { id, parenthesized: false, cover_init_span: .None }
+            }
+        }
+        .KwImport => {
+            bump(mut p, mut atoms)? // 'import'
+            if eat(mut p, mut atoms, .Dot)? {
+                if !p.is_module {
+                    fail err_cur(p, "'import.meta' is only allowed in a module")
+                }
+                if p.cur.kind != .KwMeta || p.cur.has_escape {
+                    fail err_cur(p, "Expected 'meta' after 'import.'")
+                }
+                bump(mut p, mut atoms)?
+                let id = p.prog.alloc_expr(.ImportMeta, vein_core.Span.new(start, p.prev_end))
+                return ExprRes { id, parenthesized: false, cover_init_span: .None }
+            }
+            if eat(mut p, mut atoms, .LParen)? {
+                let saved_in = p.allow_in
+                p.allow_in = true
+                let dyn_res: Result<(ExprId, Option<ExprId>), ParseError> = try {
+                    let source = parse_assign_expr(mut p, mut atoms)?
+                    let options: Option<ExprId> = if eat(mut p, mut atoms, .Comma)? {
+                        if p.cur.kind != .RParen {
+                            let opt = parse_assign_expr(mut p, mut atoms)?
+                            let _ = eat(mut p, mut atoms, .Comma)?
+                            .Some(opt)
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                    expect(mut p, mut atoms, .RParen, "Expected ')' after dynamic import")?
+                    (source, options)
+                }
+                p.allow_in = saved_in
+                let pair = match dyn_res {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+                let id = p.prog.alloc_expr(
+                    .DynamicImport { source: pair.0, options: pair.1 },
+                    vein_core.Span.new(start, p.prev_end),
+                )
+                return ExprRes { id, parenthesized: false, cover_init_span: .None }
+            }
+            fail err_cur(p, "Unexpected 'import' keyword")
+        }
+        _ => ()
+    }
+
+    if is_valid_ident_ref_token(p, atoms) {
+        let pair = parse_ident_ref(mut p, mut atoms)?
+        let id = p.prog.alloc_expr(.Ident(pair.0), pair.1)
+        return ExprRes { id, parenthesized: false, cover_init_span: .None }
+    }
+
+    fail err_cur(p, "Unexpected token in expression")
+}
+
+priv fn parse_template_parts(
+    mut p: Parser,
+    mut atoms: vein_core.AtomTable,
+    is_tagged: bool,
+) -> (Vec<TemplateElement>, Vec<ExprId>) fails { ParseError } {
+    let quasis: Vec<TemplateElement> = Vec.new()
+    let exprs: Vec<ExprId> = Vec.new()
+
+    if p.cur.kind == .TemplateNoSub {
+        if !is_tagged && !p.cur.cooked_valid {
+            fail err_cur(p, "Invalid escape sequence in untagged template literal")
+        }
+        let cooked: Option<str> = if p.cur.cooked_valid { .Some(p.cur.str_val.clone()) } else { .None }
+        let raw = p.cur.raw_val.clone()
+        let span = p.cur.span
+        bump(mut p, mut atoms)?
+        quasis.push(TemplateElement { raw: move raw, cooked: move cooked, tail: true, span })
+        return (move quasis, move exprs)
+    }
+
+    // TemplateHead ... ${ expr } ... TemplateMiddle ... TemplateTail
+    if !is_tagged && !p.cur.cooked_valid {
+        fail err_cur(p, "Invalid escape sequence in untagged template literal")
+    }
+    let head_cooked: Option<str> = if p.cur.cooked_valid { .Some(p.cur.str_val.clone()) } else { .None }
+    quasis.push(TemplateElement {
+        raw: p.cur.raw_val.clone()
+        cooked: move head_cooked
+        tail: false
+        span: p.cur.span
+    })
+    bump(mut p, mut atoms)?
+
+    loop {
+        let saved_in = p.allow_in
+        p.allow_in = true
+        let e_res: Result<ExprId, ParseError> = try parse_expr(mut p, mut atoms)
+        p.allow_in = saved_in
+        let expr = match e_res {
+            .Ok(e) => e
+            .Err(e) => fail e
+        }
+        exprs.push(expr)
+
+        if p.cur.kind != .RBrace {
+            fail err_cur(p, "Expected '}' to close template expression")
+        }
+        let rbrace_start = p.cur.span.start.to_u64()
+        let tail_tok = p.lex.scan_template_tail(rbrace_start)?
+        let is_tail = tail_tok.kind == .TemplateTail
+        if !is_tagged && !tail_tok.cooked_valid {
+            fail parse_err(p, tail_tok.span, "Invalid escape sequence in untagged template literal")
+        }
+        let cooked: Option<str> = if tail_tok.cooked_valid { .Some(tail_tok.str_val.clone()) } else { .None }
+        quasis.push(TemplateElement {
+            raw: tail_tok.raw_val.clone()
+            cooked: move cooked
+            tail: is_tail
+            span: tail_tok.span
+        })
+        p.prev_end = tail_tok.span.end
+        let next_tok = p.lex.next_token(mut atoms)?
+        p.cur = move next_tok
+
+        if is_tail {
+            break
+        }
+    }
+
+    (move quasis, move exprs)
+}
+
+priv fn parse_array_lit(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    let start = p.cur.span.start
+    expect(mut p, mut atoms, .LBracket, "Expected '['")?
+    let elems: Vec<ArrayElem> = Vec.new()
+    let cover_init: Option<vein_core.Span> = .None
+    let saved_in = p.allow_in
+    p.allow_in = true
+
+    let res: Result<(), ParseError> = try {
+        while p.cur.kind != .RBracket && p.cur.kind != .Eof {
+            if eat(mut p, mut atoms, .Comma)? {
+                elems.push(.Hole)
+                continue
+            }
+            if eat(mut p, mut atoms, .Spread)? {
+                let er = parse_assign_expr_res(mut p, mut atoms)?
+                if cover_init is .None && er.cover_init_span is .Some(sp) {
+                    cover_init = .Some(sp)
+                }
+                elems.push(.Spread(er.id))
+            } else {
+                let er = parse_assign_expr_res(mut p, mut atoms)?
+                if cover_init is .None && er.cover_init_span is .Some(sp) {
+                    cover_init = .Some(sp)
+                }
+                elems.push(.Expr(er.id))
+            }
+            if !eat(mut p, mut atoms, .Comma)? {
+                break
+            }
+        }
+        expect(mut p, mut atoms, .RBracket, "Expected ']' after array literal")?
+    }
+    p.allow_in = saved_in
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+    let id = p.prog.alloc_expr(.ArrayLit(move elems), vein_core.Span.new(start, p.prev_end))
+    ExprRes { id, parenthesized: false, cover_init_span: cover_init }
+}
+
+priv fn parse_object_lit(mut p: Parser, mut atoms: vein_core.AtomTable) -> ExprRes fails { ParseError } {
+    let start = p.cur.span.start
+    expect(mut p, mut atoms, .LBrace, "Expected '{'")?
+    let props: Vec<ObjProp> = Vec.new()
+    let cover_init: Option<vein_core.Span> = .None
+    let saw_proto = false
+    let saved_in = p.allow_in
+    p.allow_in = true
+
+    let res: Result<(), ParseError> = try {
+        while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+            let p_start = p.cur.span.start
+
+            // Spread property `{ ...obj }`
+            if eat(mut p, mut atoms, .Spread)? {
+                let er = parse_assign_expr_res(mut p, mut atoms)?
+                if cover_init is .None && er.cover_init_span is .Some(sp) {
+                    cover_init = .Some(sp)
+                }
+                props.push(.Spread { arg: er.id, span: vein_core.Span.new(p_start, p.prev_end) })
+                if !eat(mut p, mut atoms, .Comma)? {
+                    break
+                }
+                continue
+            }
+
+            // Detect method modifiers: `async`, `*`, `get`, `set`
+            let is_async = false
+            let is_gen = false
+            let is_get = false
+            let is_set = false
+
+            if p.cur.kind == .KwAsync && !p.cur.has_escape {
+                let pk = peek_next(mut p, mut atoms)
+                if !pk.lt_before && pk.kind != .Colon && pk.kind != .Comma
+                    && pk.kind != .RBrace && pk.kind != .LParen && pk.kind != .Eq {
+                    is_async = true
+                    bump(mut p, mut atoms)?
+                }
+            }
+            if eat(mut p, mut atoms, .Star)? {
+                is_gen = true
+            }
+            if !is_async && !is_gen && (p.cur.kind == .KwGet || p.cur.kind == .KwSet) && !p.cur.has_escape {
+                let pk = peek_next(mut p, mut atoms)
+                if pk.kind != .Colon && pk.kind != .Comma && pk.kind != .RBrace
+                    && pk.kind != .LParen && pk.kind != .Eq {
+                    is_get = p.cur.kind == .KwGet
+                    is_set = p.cur.kind == .KwSet
+                    bump(mut p, mut atoms)?
+                }
+            }
+
+            // Check shorthand `{ a }` or cover-initialized `{ a = 1 }` before consuming key
+            let key_is_ident_ref = !is_async && !is_gen && !is_get && !is_set && is_valid_ident_ref_token(p, atoms)
+            let key_span = p.cur.span
+            let key = parse_prop_key(mut p, mut atoms, false)?
+
+            if p.cur.kind == .LParen {
+                // Method / Getter / Setter
+                let fid = parse_fn_params_and_body(
+                    mut p,
+                    mut atoms,
+                    p_start,
+                    .None,
+                    is_async,
+                    is_gen,
+                    true,
+                    true,
+                    false,
+                    true,
+                )?
+                let fdata = p.prog.func(fid)
+                if is_get {
+                    if fdata.params.len() != 0 {
+                        fail parse_err(p, fdata.span, "Getter must not have any formal parameters")
+                    }
+                    props.push(.Getter { key: move key, func: fid, span: vein_core.Span.new(p_start, p.prev_end) })
+                } else if is_set {
+                    if fdata.params.len() != 1 || p.prog.param(fdata.params[0]).is_rest {
+                        fail parse_err(p, fdata.span, "Setter must have exactly one formal parameter")
+                    }
+                    props.push(.Setter { key: move key, func: fid, span: vein_core.Span.new(p_start, p.prev_end) })
+                } else {
+                    props.push(.Method { key: move key, func: fid, span: vein_core.Span.new(p_start, p.prev_end) })
+                }
+            } else if eat(mut p, mut atoms, .Colon)? {
+                if is_async || is_gen || is_get || is_set {
+                    fail err_cur(p, "Unexpected ':' after method modifier")
+                }
+                // Check duplicate `__proto__` data property (Annex B early error in object literals)
+                let is_proto = match key {
+                    .Ident(a) => a == vein_core.ATOM_PROTO
+                    .Str(s) => s == "__proto__"
+                    _ => false
+                }
+                if is_proto {
+                    if saw_proto {
+                        // Tracked as cover error only if NOT destructuring; for simplicity, allow in destructuring via cover_init_span!
+                        if cover_init is .None {
+                            cover_init = .Some(key_span)
+                        }
+                    }
+                    saw_proto = true
+                }
+                let val_res = parse_assign_expr_res(mut p, mut atoms)?
+                if cover_init is .None && val_res.cover_init_span is .Some(sp) {
+                    cover_init = .Some(sp)
+                }
+                props.push(.Prop {
+                    key: move key
+                    value: val_res.id
+                    shorthand: false
+                    span: vein_core.Span.new(p_start, p.prev_end)
+                })
+            } else if key_is_ident_ref {
+                let atom = match key {
+                    .Ident(a) => a
+                    _ => fail parse_err(p, key_span, "Expected ':' in object literal property")
+                }
+                let ident_expr = p.prog.alloc_expr(.Ident(atom), key_span)
+                if p.cur.kind == .Eq {
+                    // CoverInitializedName `{ a = expr }` (only legal when destructured with `=`!)
+                    let eq_span = p.cur.span
+                    if cover_init is .None {
+                        cover_init = .Some(eq_span)
+                    }
+                    bump(mut p, mut atoms)?
+                    let def_expr = parse_assign_expr(mut p, mut atoms)?
+                    let assign_expr = p.prog.alloc_expr(
+                        .Assign { op: .Assign, target: .Expr(ident_expr), value: def_expr },
+                        vein_core.Span.new(p_start, p.prev_end),
+                    )
+                    props.push(.Prop {
+                        key: .Ident(atom)
+                        value: assign_expr
+                        shorthand: true
+                        span: vein_core.Span.new(p_start, p.prev_end)
+                    })
+                } else {
+                    props.push(.Prop {
+                        key: .Ident(atom)
+                        value: ident_expr
+                        shorthand: true
+                        span: key_span
+                    })
+                }
+            } else {
+                fail err_cur(p, "Expected ':' or '(' after property key in object literal")
+            }
+
+            if !eat(mut p, mut atoms, .Comma)? {
+                break
+            }
+        }
+        expect(mut p, mut atoms, .RBrace, "Expected '}' after object literal")?
+    }
+    p.allow_in = saved_in
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+    let id = p.prog.alloc_expr(.ObjectLit(move props), vein_core.Span.new(start, p.prev_end))
+    ExprRes { id, parenthesized: false, cover_init_span: cover_init }
+}

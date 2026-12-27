@@ -1,0 +1,61 @@
+/// Test262 Host Bindings (`print(s)` and `$262 = { global, evalScript, createRealm, detachArrayBuffer, gc }`)
+/// per `/tmp/test262/INTERPRETING.md` (writable, configurable, non-enumerable global properties).
+namespace vein_node_rt
+
+/// Writable + configurable, non-enumerable (`ATTR_WRITABLE | ATTR_CONFIGURABLE = 5`).
+priv const T262_GLOBAL_ATTRS: u8 = 5
+
+/// Installs `print` and `$262` onto `rt.vm` according to Test262 `INTERPRETING.md`.
+pub fn install_test262_host(mut rt: NodeRuntime) {
+    let print_fn = rt.vm.alloc_host_fn(HOST_PRINT)
+    let print_atom = rt.vm.atoms.intern("print")
+    rt.vm.define_prop(rt.vm.global_obj, print_atom, vein_js_vm.JsValue.from_obj(print_fn), T262_GLOBAL_ATTRS)
+
+    let host_obj = rt.vm.alloc_object()
+    let global_val = vein_js_vm.JsValue.from_obj(rt.vm.global_obj)
+
+    let global_atom = rt.vm.atoms.intern("global")
+    rt.vm.define_prop(host_obj, global_atom, global_val, vein_js_vm.ATTR_DEFAULT)
+
+    let eval_fn = rt.vm.alloc_host_fn(HOST_T262_EVAL_SCRIPT)
+    let eval_atom = rt.vm.atoms.intern("evalScript")
+    rt.vm.define_prop(host_obj, eval_atom, vein_js_vm.JsValue.from_obj(eval_fn), vein_js_vm.ATTR_DEFAULT)
+
+    let realm_fn = rt.vm.alloc_host_fn(HOST_T262_CREATE_REALM)
+    let realm_atom = rt.vm.atoms.intern("createRealm")
+    rt.vm.define_prop(host_obj, realm_atom, vein_js_vm.JsValue.from_obj(realm_fn), vein_js_vm.ATTR_DEFAULT)
+
+    let detach_fn = rt.vm.alloc_host_fn(HOST_T262_DETACH_AB)
+    let detach_atom = rt.vm.atoms.intern("detachArrayBuffer")
+    rt.vm.define_prop(host_obj, detach_atom, vein_js_vm.JsValue.from_obj(detach_fn), vein_js_vm.ATTR_DEFAULT)
+
+    let gc_fn = rt.vm.alloc_host_fn(HOST_T262_GC)
+    let gc_atom = rt.vm.atoms.intern("gc")
+    rt.vm.define_prop(host_obj, gc_atom, vein_js_vm.JsValue.from_obj(gc_fn), vein_js_vm.ATTR_DEFAULT)
+
+    let t262_atom = rt.vm.atoms.intern("$262")
+    rt.vm.define_prop(rt.vm.global_obj, t262_atom, vein_js_vm.JsValue.from_obj(host_obj), T262_GLOBAL_ATTRS)
+    rt.test262_mode = true
+}
+
+/// Checks Test262 async completion status from captured `print(...)` messages.
+@derive(Copy, Eq, Show)
+pub enum AsyncTestStatus {
+    Pending
+    Complete
+    Failed
+}
+
+pub fn check_test262_async_status(rt: NodeRuntime) -> AsyncTestStatus {
+    let saw_complete = false
+    for i in 0..rt.captured_prints.len() {
+        let msg = rt.captured_prints[i]
+        if starts_with_str(msg, "Test262:AsyncTestFailure:") {
+            return .Failed
+        }
+        if msg == "Test262:AsyncTestComplete" {
+            saw_complete = true
+        }
+    }
+    if saw_complete { .Complete } else { .Pending }
+}

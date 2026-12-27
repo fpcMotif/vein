@@ -1,0 +1,343 @@
+/// WHATWG HTML5 Tokenizer state enum, token definitions, parse errors,
+/// tokenizer options, and `html5lib-tests` JSON serialization.
+namespace vein_html
+
+/// All 80 WHATWG HTML5 tokenizer states (§13.2.5).
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenizerState {
+    Data,
+    Rcdata,
+    Rawtext,
+    ScriptData,
+    Plaintext,
+    TagOpen,
+    EndTagOpen,
+    TagName,
+    RcdataLessThanSign,
+    RcdataEndTagOpen,
+    RcdataEndTagName,
+    RawtextLessThanSign,
+    RawtextEndTagOpen,
+    RawtextEndTagName,
+    ScriptDataLessThanSign,
+    ScriptDataEndTagOpen,
+    ScriptDataEndTagName,
+    ScriptDataEscapeStart,
+    ScriptDataEscapeStartDash,
+    ScriptDataEscaped,
+    ScriptDataEscapedDash,
+    ScriptDataEscapedDashDash,
+    ScriptDataEscapedLessThanSign,
+    ScriptDataEscapedEndTagOpen,
+    ScriptDataEscapedEndTagName,
+    ScriptDataDoubleEscapeStart,
+    ScriptDataDoubleEscaped,
+    ScriptDataDoubleEscapedDash,
+    ScriptDataDoubleEscapedDashDash,
+    ScriptDataDoubleEscapedLessThanSign,
+    ScriptDataDoubleEscapeEnd,
+    BeforeAttributeName,
+    AttributeName,
+    AfterAttributeName,
+    BeforeAttributeValue,
+    AttributeValueDoubleQuoted,
+    AttributeValueSingleQuoted,
+    AttributeValueUnquoted,
+    AfterAttributeValueQuoted,
+    SelfClosingStartTag,
+    BogusComment,
+    MarkupDeclarationOpen,
+    CommentStart,
+    CommentStartDash,
+    Comment,
+    CommentLessThanSign,
+    CommentLessThanSignBang,
+    CommentLessThanSignBangDash,
+    CommentLessThanSignBangDashDash,
+    CommentEndDash,
+    CommentEnd,
+    CommentEndBang,
+    Doctype,
+    BeforeDoctypeName,
+    DoctypeName,
+    AfterDoctypeName,
+    AfterDoctypePublicKeyword,
+    BeforeDoctypePublicIdentifier,
+    DoctypePublicIdentifierDoubleQuoted,
+    DoctypePublicIdentifierSingleQuoted,
+    AfterDoctypePublicIdentifier,
+    BetweenDoctypePublicAndSystemIdentifiers,
+    AfterDoctypeSystemKeyword,
+    BeforeDoctypeSystemIdentifier,
+    DoctypeSystemIdentifierDoubleQuoted,
+    DoctypeSystemIdentifierSingleQuoted,
+    AfterDoctypeSystemIdentifier,
+    BogusDoctype,
+    CdataSection,
+    CdataSectionBracket,
+    CdataSectionEnd,
+    CharacterReference,
+    NamedCharacterReference,
+    AmbiguousAmpersand,
+    NumericCharacterReference,
+    HexadecimalCharacterReferenceStart,
+    DecimalCharacterReferenceStart,
+    HexadecimalCharacterReference,
+    DecimalCharacterReference,
+    NumericCharacterReferenceEnd,
+    ProcessingInstructionTargetStart,
+    ProcessingInstructionTarget,
+    ProcessingInstructionBeforeData,
+    ProcessingInstructionData,
+    ProcessingInstructionQuestionMark,
+}
+
+/// Maps an `html5lib-tests` `initialStates` string to its `TokenizerState`.
+pub fn TokenizerState.from_html5lib_name(name: str) -> Option<TokenizerState> {
+    match name {
+        "Data state" => .Some(.Data),
+        "PLAINTEXT state" => .Some(.Plaintext),
+        "RCDATA state" => .Some(.Rcdata),
+        "RAWTEXT state" => .Some(.Rawtext),
+        "Script data state" => .Some(.ScriptData),
+        "CDATA section state" => .Some(.CdataSection),
+        _ => .None,
+    }
+}
+
+/// An HTML tag attribute name/value pair (first-wins duplicate handling per WHATWG §13.2.5).
+@derive(Eq, Show)
+pub struct TokenAttribute {
+    pub name: str
+    pub value: str
+}
+
+/// Emitted WHATWG HTML5 token.
+@derive(Eq, Show)
+pub enum Token {
+    Doctype {
+        name: Option<str>,
+        public_id: Option<str>,
+        system_id: Option<str>,
+        force_quirks: bool,
+    },
+    StartTag {
+        name: str,
+        attrs: Vec<TokenAttribute>,
+        self_closing: bool,
+    },
+    EndTag {
+        name: str,
+    },
+    Comment {
+        data: str,
+    },
+    ProcessingInstruction {
+        target: str,
+        data: str,
+    },
+    Character {
+        data: str,
+    },
+    Eof,
+}
+
+/// A WHATWG HTML5 tokenizer parse error with 1-based line and column indices.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub code: str
+    pub line: u32
+    pub col: u32
+}
+
+/// Configuration for running the HTML5 tokenizer standalone or via `html5lib-tests`.
+pub struct TokenizerOptions {
+    pub initial_state: TokenizerState
+    pub last_start_tag: Option<str>
+    /// Whether `<![CDATA[` is recognized (true when adjusted current node is not in HTML namespace).
+    pub cdata_allowed: bool
+    /// Whether adjacent `Character` tokens are coalesced into a single `Character` token.
+    pub coalesce_characters: bool
+    /// Whether parse errors are recorded.
+    pub emit_errors: bool
+}
+
+pub fn TokenizerOptions.default() -> TokenizerOptions {
+    TokenizerOptions {
+        initial_state: .Data,
+        last_start_tag: .None,
+        cdata_allowed: false,
+        coalesce_characters: true,
+        emit_errors: true,
+    }
+}
+
+/// Complete output of a standalone tokenization pass.
+pub struct TokenizeResult {
+    pub tokens: Vec<Token>
+    pub errors: Vec<ParseError>
+}
+
+/// Pushes a WTF-8 byte slice as a JSON string literal (with `"` quotes) into `out`.
+/// If `escape_surrogates_double` is true, lone surrogates U+D800..U+DFFF (stored as 3-byte
+/// WTF-8 `0xED 0xA0..0xBF 0x80..0xBF`) are encoded as `\\uHHHH` so they match `html5lib-tests`
+/// `doubleEscaped` output; otherwise they are encoded as `\uHHHH`.
+pub fn push_wtf8_json_string(
+    mut out: std.bytes.Bytes,
+    bytes: [u8],
+    escape_surrogates_double: bool,
+) {
+    out.push_byte('"')
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b == '"' {
+            out.push_str("\\\"")
+            i += 1
+        } else if b == '\\' {
+            out.push_str("\\\\")
+            i += 1
+        } else if b == 0x08 {
+            out.push_str("\\b")
+            i += 1
+        } else if b == 0x0C {
+            out.push_str("\\f")
+            i += 1
+        } else if b == '\n' {
+            out.push_str("\\n")
+            i += 1
+        } else if b == '\r' {
+            out.push_str("\\r")
+            i += 1
+        } else if b == '\t' {
+            out.push_str("\\t")
+            i += 1
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((b & 0x0F).to_u64()))
+            i += 1
+        } else if b == 0xED && i + 2 < n && bytes[i + 1] >= 0xA0 && bytes[i + 1] <= 0xBF && bytes[i + 2] >= 0x80 && bytes[i + 2] <= 0xBF {
+            // WTF-8 lone surrogate U+D800..U+DFFF
+            let cp: u64 = ((b.to_u64() & 0x0F) << 12)
+                | ((bytes[i + 1].to_u64() & 0x3F) << 6)
+                | (bytes[i + 2].to_u64() & 0x3F)
+            if escape_surrogates_double {
+                out.push_str("\\\\u")
+            } else {
+                out.push_str("\\u")
+            }
+            out.push_byte(std.enc.hex_digit_upper((cp >> 12) & 0xF))
+            out.push_byte(std.enc.hex_digit_upper((cp >> 8) & 0xF))
+            out.push_byte(std.enc.hex_digit_upper((cp >> 4) & 0xF))
+            out.push_byte(std.enc.hex_digit_upper(cp & 0xF))
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Serializes a `Vec<Token>` into the exact `html5lib-tests` JSON array representation
+/// (omitting the terminal `Eof` token, coalescing adjacent `Character` tokens if needed).
+pub fn tokens_to_html5lib_json(tokens: Vec<Token>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let first = true
+    let toks = tokens.view_of()
+    for i in 0..toks.len() {
+        let tok = toks[i]
+        if tok is .Eof { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        match tok {
+            .Doctype { name, public_id, system_id, force_quirks } => {
+                out.push_str("[\"DOCTYPE\",")
+                match name {
+                    .Some(s) => {
+                        let bs: [u8] = s
+                        push_wtf8_json_string(mut out, bs, false)
+                    }
+                    .None => out.push_str("null"),
+                }
+                out.push_byte(',')
+                match public_id {
+                    .Some(s) => {
+                        let bs: [u8] = s
+                        push_wtf8_json_string(mut out, bs, false)
+                    }
+                    .None => out.push_str("null"),
+                }
+                out.push_byte(',')
+                match system_id {
+                    .Some(s) => {
+                        let bs: [u8] = s
+                        push_wtf8_json_string(mut out, bs, false)
+                    }
+                    .None => out.push_str("null"),
+                }
+                out.push_byte(',')
+                if !force_quirks {
+                    out.push_str("true")
+                } else {
+                    out.push_str("false")
+                }
+                out.push_byte(']')
+            }
+            .StartTag { name, attrs, self_closing } => {
+                out.push_str("[\"StartTag\",")
+                let nbs: [u8] = name
+                push_wtf8_json_string(mut out, nbs, false)
+                out.push_str(",{")
+                let attr_slice = attrs.view_of()
+                for j in 0..attr_slice.len() {
+                    if j > 0 { out.push_byte(',') }
+                    let a = attr_slice[j]
+                    let abs: [u8] = a.name
+                    let vbs: [u8] = a.value
+                    push_wtf8_json_string(mut out, abs, false)
+                    out.push_byte(':')
+                    push_wtf8_json_string(mut out, vbs, false)
+                }
+                out.push_byte('}')
+                if self_closing {
+                    out.push_str(",true")
+                }
+                out.push_byte(']')
+            }
+            .EndTag { name } => {
+                out.push_str("[\"EndTag\",")
+                let nbs: [u8] = name
+                push_wtf8_json_string(mut out, nbs, false)
+                out.push_byte(']')
+            }
+            .Comment { data } => {
+                out.push_str("[\"Comment\",")
+                let dbs: [u8] = data
+                push_wtf8_json_string(mut out, dbs, false)
+                out.push_byte(']')
+            }
+            .ProcessingInstruction { target, data } => {
+                out.push_str("[\"ProcessingInstruction\",")
+                let tbs: [u8] = target
+                let dbs: [u8] = data
+                push_wtf8_json_string(mut out, tbs, false)
+                out.push_byte(',')
+                push_wtf8_json_string(mut out, dbs, false)
+                out.push_byte(']')
+            }
+            .Character { data } => {
+                out.push_str("[\"Character\",")
+                let dbs: [u8] = data
+                push_wtf8_json_string(mut out, dbs, false)
+                out.push_byte(']')
+            }
+            .Eof => {}
+        }
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "vein_formal_models"
+    version: "0.1.0"
+    toolchain: "0.0.24"
+    caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

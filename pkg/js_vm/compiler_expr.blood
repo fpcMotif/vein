@@ -1,0 +1,2751 @@
+/// ES2024+ Expression, Pattern, Function, and Class Bytecode Compiler.
+namespace vein_js_vm
+
+/// Maps a private identifier `#foo` to an internal non-colliding atom `"#foo"`.
+priv fn private_prop_atom(mut vm: Vm, atom: vein_core.AtomId) -> vein_core.AtomId {
+    let raw = vm.atoms.get(atom)
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    buf.push_byte(35) // '#'
+    buf.push_str(raw)
+    let key = buf.into_str_lossy()
+    vm.atoms.intern(key)
+}
+
+/// Resolves a non-computed `PropKey` to an `AtomId`, or `.None` if `Computed`.
+priv fn prop_key_static_atom(mut vm: Vm, key: vein_js_ast.PropKey) -> Option<vein_core.AtomId> {
+    match key {
+        .Ident(a) => .Some(a)
+        .Private(a) => .Some(private_prop_atom(mut vm, a))
+        .Str(s) => .Some(vm.atoms.intern(s))
+        .Num(n) => .Some(vm.atoms.intern(format_js_number(n)))
+        .BigInt(s) => .Some(vm.atoms.intern(s))
+        .Computed(_) => .None
+    }
+}
+
+priv fn accessor_fn_name(mut vm: Vm, prefix: str, atom: vein_core.AtomId) -> vein_core.AtomId {
+    let raw = vm.atoms.get(atom)
+    let buf = std.bytes.Bytes.with_capacity(prefix.len() + raw.len())
+    buf.push_str(prefix)
+    buf.push_str(raw)
+    vm.atoms.intern(buf.into_str_lossy())
+}
+
+/// Compiles an expression with an optional inferred name (for anonymous functions/arrows/classes).
+priv fn compile_expr_named(
+    mut c: Compiler,
+    mut vm: Vm,
+    eid: vein_js_ast.ExprId,
+    dst: u16,
+    inferred_name: Option<vein_core.AtomId>,
+) fails { CompileError } {
+    if inferred_name is .Some(name) {
+        let tag: u8 = match c.prog.expr(eid).kind {
+            .ArrowFn(_) => 1
+            .FnExpr(_) => 2
+            .ClassExpr(_) => 3
+            _ => 0
+        }
+        if tag == 1 {
+            let fid = match c.prog.expr(eid).kind { .ArrowFn(f) => f, _ => vein_js_ast.FuncId { raw: 0 } }
+            let proto = compile_function(mut c, mut vm, fid, .Some(name))?
+            let _ = emit(mut c, .NewClosure { dst, proto })
+            return
+        }
+        if tag == 2 {
+            let fid = match c.prog.expr(eid).kind { .FnExpr(f) => f, _ => vein_js_ast.FuncId { raw: 0 } }
+            if c.prog.func(fid).name is .None {
+                let proto = compile_function(mut c, mut vm, fid, .Some(name))?
+                let _ = emit(mut c, .NewClosure { dst, proto })
+                return
+            }
+        }
+        if tag == 3 {
+            let cid = match c.prog.expr(eid).kind { .ClassExpr(cl) => cl, _ => vein_js_ast.ClassId { raw: 0 } }
+            if c.prog.class(cid).name is .None {
+                compile_class_named(mut c, mut vm, cid, dst, .Some(name))?
+                return
+            }
+        }
+    }
+    compile_expr(mut c, mut vm, eid, dst)?
+}
+
+/// Compiles an expression into a register, returning `(reg, is_temp)`.
+/// When the expression is an already-initialized local variable, returns its register directly with zero `Move`!
+priv fn compile_operand(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId) -> (u16, bool) fails { CompileError } {
+    let is_ident: Option<vein_core.AtomId> = match c.prog.expr(eid).kind {
+        .Ident(a) => .Some(a)
+        _ => .None
+    }
+    if is_ident is .Some(atom) {
+        let fi = c.fns.len() - 1
+        if !(atom == vein_core.ATOM_ARGUMENTS && !c.fns[fi].is_script && !c.fns[fi].is_arrow) {
+            if find_local_idx(c, fi, atom) is .Some(lidx) {
+                let loc = c.fns[fi].locals[lidx]
+                let is_mapped = c.fns[fi].has_mapped_args && loc.kind == .Param
+                if !is_mapped && (loc.is_initialized || (loc.kind != .Let && loc.kind != .Const && loc.kind != .Param)) {
+                    return (loc.reg, false)
+                }
+            }
+        }
+    }
+    let r = alloc_reg(mut c)?
+    compile_expr(mut c, mut vm, eid, r)?
+    (r, true)
+}
+
+/// Emits a conditional jump for `cond_expr` using fused `LtJump` / `LeJump` when `jump_if_true == true`.
+/// Returns the PC of the emitted jump instruction so the caller can patch it.
+priv fn compile_cond_jump(
+    mut c: Compiler,
+    mut vm: Vm,
+    cond_expr: vein_js_ast.ExprId,
+    jump_if_true: bool,
+    target: u32,
+) -> u32 fails { CompileError } {
+    if jump_if_true {
+        let bin_opt: Option<(vein_js_ast.BinaryOp, vein_js_ast.ExprId, vein_js_ast.ExprId)> = match c.prog.expr(cond_expr).kind {
+            .Binary { op, left, right } => .Some((op, left, right))
+            _ => .None
+        }
+        if bin_opt is .Some(triple) {
+            let op = triple.0
+            let left = triple.1
+            let right = triple.2
+            if op == .Lt || op == .LtEq || op == .Gt || op == .GtEq {
+                let mark = reg_mark(c)
+                let lr = compile_operand(mut c, mut vm, left)?
+                let rr = compile_operand(mut c, mut vm, right)?
+                let jpc = match op {
+                    .Lt => emit_jump(mut c, .LtJump { lhs: lr.0, rhs: rr.0, target })
+                    .LtEq => emit_jump(mut c, .LeJump { lhs: lr.0, rhs: rr.0, target })
+                    .Gt => emit_jump(mut c, .LtJump { lhs: rr.0, rhs: lr.0, target })
+                    _ => emit_jump(mut c, .LeJump { lhs: rr.0, rhs: lr.0, target })
+                }
+                free_to(mut c, mark)
+                return jpc
+            }
+        }
+    }
+
+    let mark = reg_mark(c)
+    let cr = compile_operand(mut c, mut vm, cond_expr)?
+    let jpc = if jump_if_true {
+        emit_jump(mut c, .JumpIfTrue { cond: cr.0, target })
+    } else {
+        emit_jump(mut c, .JumpIfFalse { cond: cr.0, target })
+    }
+    free_to(mut c, mark)
+    jpc
+}
+
+/// Main expression compiler: evaluates `eid` and writes the result into `dst`.
+priv fn compile_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    // Copy out discriminant tag cleanly before mutating `c` / `vm`.
+    let tag: u8 = match c.prog.expr(eid).kind {
+        .NullLit => 1
+        .BoolLit(_) => 2
+        .IntLit(_) => 3
+        .NumLit(_) => 4
+        .BigIntLit(_) => 5
+        .StrLit(_) => 6
+        .StrLitUtf16(_) => 35
+        .RegexLit { .. } => 7
+        .TemplateLit { .. } => 8
+        .TaggedTemplate { .. } => 9
+        .Ident(_) => 10
+        .PrivateIdent(_) => 11
+        .This => 12
+        .Super => 13
+        .ArrayLit(_) => 14
+        .ObjectLit(_) => 15
+        .Unary { .. } => 16
+        .Update { .. } => 17
+        .Binary { .. } => 18
+        .Logical { .. } => 19
+        .Assign { .. } => 20
+        .Conditional { .. } => 21
+        .Sequence(_) => 22
+        .Member { .. } => 23
+        .Call { .. } => 24
+        .New { .. } => 25
+        .NewTarget => 26
+        .ImportMeta => 27
+        .DynamicImport { .. } => 28
+        .OptionalChain(_) => 29
+        .ArrowFn(_) => 30
+        .FnExpr(_) => 31
+        .ClassExpr(_) => 32
+        .Yield { .. } => 33
+        .Await(_) => 34
+    }
+
+    match tag {
+        1 => {
+            let _ = emit(mut c, .LoadNull { dst })
+        }
+        2 => {
+            let b = match c.prog.expr(eid).kind { .BoolLit(v) => v, _ => false }
+            if b {
+                let _ = emit(mut c, .LoadTrue { dst })
+            } else {
+                let _ = emit(mut c, .LoadFalse { dst })
+            }
+        }
+        3 => {
+            let n = match c.prog.expr(eid).kind { .IntLit(v) => v, _ => 0 }
+            if n >= -2147483648i64 && n <= 2147483647i64 {
+                let _ = emit(mut c, .LoadInt { dst, val: n.to_i32() })
+            } else {
+                let idx = add_const(mut c, JsValue.from_f64(n.to_f64()))
+                let _ = emit(mut c, .LoadConst { dst, idx })
+            }
+        }
+        4 => {
+            let x = match c.prog.expr(eid).kind { .NumLit(v) => v, _ => 0.0 }
+            let val = JsValue.from_number(x)
+            if val.is_int() {
+                let _ = emit(mut c, .LoadInt { dst, val: val.as_i32() })
+            } else {
+                let idx = add_const(mut c, val)
+                let _ = emit(mut c, .LoadConst { dst, idx })
+            }
+        }
+        5 => {
+            let s = match c.prog.expr(eid).kind { .BigIntLit(v) => v.clone(), _ => "0" }
+            let limbs = parse_bigint_limbs(s)
+            let bid = vm.heap.alloc_bigint(false, move limbs)
+            let idx = add_const(mut c, JsValue.from_bigint(bid))
+            let _ = emit(mut c, .LoadConst { dst, idx })
+        }
+        6 => {
+            let s = match c.prog.expr(eid).kind { .StrLit(v) => v.clone(), _ => "" }
+            let sid = vm.alloc_string(s)
+            let idx = add_const(mut c, JsValue.from_str(sid))
+            let _ = emit(mut c, .LoadConst { dst, idx })
+        }
+        7 => {
+            let (pat, flags) = match c.prog.expr(eid).kind {
+                .RegexLit { pattern, flags } => (pattern.clone(), flags.clone())
+                _ => ("", "")
+            }
+            let mark = reg_mark(c)
+            let ctor_r = alloc_reg(mut c)?
+            let args_base = alloc_regs(mut c, 2)?
+            let re_atom = vm.atoms.intern("RegExp")
+            let _ = emit(mut c, .GetGlobal { dst: ctor_r, atom: re_atom })
+            let p_idx = add_const(mut c, JsValue.from_str(vm.alloc_string(pat)))
+            let f_idx = add_const(mut c, JsValue.from_str(vm.alloc_string(flags)))
+            let _ = emit(mut c, .LoadConst { dst: args_base, idx: p_idx })
+            let _ = emit(mut c, .LoadConst { dst: args_base + 1, idx: f_idx })
+            let _ = emit(mut c, .Construct { dst, callee: ctor_r, arg_base: args_base, argc: 2 })
+            free_to(mut c, mark)
+        }
+        8 => compile_template_lit(mut c, mut vm, eid, dst)?
+        9 => compile_tagged_template(mut c, mut vm, eid, dst)?
+        10 => {
+            let atom = match c.prog.expr(eid).kind { .Ident(a) => a, _ => vein_core.ATOM_EMPTY }
+            emit_get_var(mut c, mut vm, atom, dst)?
+        }
+        11 => {
+            let atom = match c.prog.expr(eid).kind { .PrivateIdent(a) => a, _ => vein_core.ATOM_EMPTY }
+            let patom = private_prop_atom(mut vm, atom)
+            let sid = vm.alloc_string_from_atom(patom)
+            let idx = add_const(mut c, JsValue.from_str(sid))
+            let _ = emit(mut c, .LoadConst { dst, idx })
+        }
+        12 => compile_this_expr(mut c, mut vm, dst)?
+        13 => {
+            // Standalone `super` is resolved via `this` in `Member`/`Call` contexts.
+            compile_this_expr(mut c, mut vm, dst)?
+        }
+        14 => compile_array_lit(mut c, mut vm, eid, dst)?
+        15 => compile_object_lit(mut c, mut vm, eid, dst)?
+        16 => compile_unary_expr(mut c, mut vm, eid, dst)?
+        17 => compile_update_expr(mut c, mut vm, eid, dst)?
+        18 => compile_binary_expr(mut c, mut vm, eid, dst)?
+        19 => compile_logical_expr(mut c, mut vm, eid, dst)?
+        20 => compile_assign_expr(mut c, mut vm, eid, dst)?
+        21 => compile_conditional_expr(mut c, mut vm, eid, dst)?
+        22 => {
+            let items: Vec<vein_js_ast.ExprId> = match c.prog.expr(eid).kind {
+                .Sequence(xs) => xs.clone()
+                _ => Vec.new()
+            }
+            for i in 0..items.len() {
+                compile_expr(mut c, mut vm, items[i], dst)?
+            }
+        }
+        23 => compile_member_expr(mut c, mut vm, eid, dst)?
+        24 => compile_call_expr(mut c, mut vm, eid, dst)?
+        25 => compile_new_expr(mut c, mut vm, eid, dst)?
+        26 => {
+            let _ = emit(mut c, .LoadNewTarget { dst })
+        }
+        27 => {
+            // `import.meta`: returns an object with `{ url: "" }`
+            let _ = emit(mut c, .NewObj { dst })
+            let mark = reg_mark(c)
+            let tmp = alloc_reg(mut c)?
+            let url_idx = add_const(mut c, JsValue.from_str(vm.alloc_string("")))
+            let _ = emit(mut c, .LoadConst { dst: tmp, idx: url_idx })
+            let url_atom = vm.atoms.intern("url")
+            let ic = alloc_ic(mut c)
+            let _ = emit(mut c, .SetPropIC { obj: dst, atom: url_atom, val: tmp, ic })
+            free_to(mut c, mark)
+        }
+        28 => {
+            let (source, _opts): (vein_js_ast.ExprId, Option<vein_js_ast.ExprId>) = match c.prog.expr(eid).kind {
+                .DynamicImport { source, options } => (source, options)
+                _ => (eid, .None)
+            }
+            let mark = reg_mark(c)
+            let fn_r = alloc_reg(mut c)?
+            let arg_r = alloc_reg(mut c)?
+            let imp_atom = vm.atoms.intern("__vein_dynamic_import__")
+            let _ = emit(mut c, .GetGlobal { dst: fn_r, atom: imp_atom })
+            compile_expr(mut c, mut vm, source, arg_r)?
+            let _ = emit(mut c, .Call { dst, callee: fn_r, arg_base: arg_r, argc: 1 })
+            free_to(mut c, mark)
+        }
+        29 => {
+            let inner = match c.prog.expr(eid).kind { .OptionalChain(e) => e, _ => eid }
+            let short_jumps: Vec<u32> = Vec.new()
+            compile_optional_inner(mut c, mut vm, inner, dst, mut short_jumps)?
+            if short_jumps.len() > 0 {
+                let done_j = emit_jump(mut c, .Jump { target: 0 })
+                let undef_pc = cur_pc(c)
+                for i in 0..short_jumps.len() {
+                    patch_jump(mut c, short_jumps[i], undef_pc)
+                }
+                let _ = emit(mut c, .LoadUndef { dst })
+                patch_jump_here(mut c, done_j)
+            }
+        }
+        30 => {
+            let fid = match c.prog.expr(eid).kind { .ArrowFn(f) => f, _ => vein_js_ast.FuncId { raw: 0 } }
+            let proto = compile_function(mut c, mut vm, fid, .None)?
+            let _ = emit(mut c, .NewClosure { dst, proto })
+        }
+        31 => {
+            let fid = match c.prog.expr(eid).kind { .FnExpr(f) => f, _ => vein_js_ast.FuncId { raw: 0 } }
+            let nfe_name = c.prog.func(fid).name
+            if nfe_name is .Some(name) {
+                // Named Function Expression: immutable self-binding visible ONLY inside `fid`!
+                enter_scope(mut c)
+                let nfe_reg = declare_local(mut c, name, .NfeSelf, true)?
+                let proto = compile_function(mut c, mut vm, fid, .Some(name))?
+                let _ = emit(mut c, .NewClosure { dst: nfe_reg, proto })
+                if dst != nfe_reg {
+                    let _ = emit(mut c, .Move { dst, src: nfe_reg })
+                }
+                exit_scope(mut c)
+            } else {
+                let proto = compile_function(mut c, mut vm, fid, .None)?
+                let _ = emit(mut c, .NewClosure { dst, proto })
+            }
+        }
+        32 => {
+            let cid = match c.prog.expr(eid).kind { .ClassExpr(cl) => cl, _ => vein_js_ast.ClassId { raw: 0 } }
+            compile_class(mut c, mut vm, cid, dst)?
+        }
+        33 => compile_yield_expr(mut c, mut vm, eid, dst)?
+        34 => {
+            let arg = match c.prog.expr(eid).kind { .Await(a) => a, _ => eid }
+            let mark = reg_mark(c)
+            let fi = c.fns.len() - 1
+            if c.fns[fi].in_async_gen {
+                // Inside lowered `async function*`: yield `[0, awaited_val]` to async-gen pump!
+                let pair_base = alloc_regs(mut c, 2)?
+                let arr_r = alloc_reg(mut c)?
+                let _ = emit(mut c, .LoadInt { dst: pair_base, val: 0 })
+                compile_expr(mut c, mut vm, arg, pair_base + 1)?
+                let _ = emit(mut c, .NewArr { dst: arr_r, start: pair_base, count: 2 })
+                let _ = emit(mut c, .Yield { dst, val: arr_r })
+            } else {
+                let val_r = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, arg, val_r)?
+                let _ = emit(mut c, .Await { dst, val: val_r })
+            }
+            free_to(mut c, mark)
+        }
+        35 => {
+            let units: Vec<u16> = match c.prog.expr(eid).kind { .StrLitUtf16(u) => u.clone(), _ => Vec.new() }
+            let js_str = JsString.from_utf16(units.view_of())
+            let sid = vm.alloc_js_string(move js_str)
+            let idx = add_const(mut c, JsValue.from_str(sid))
+            let _ = emit(mut c, .LoadConst { dst, idx })
+        }
+        _ => {
+            let _ = emit(mut c, .LoadUndef { dst })
+        }
+    }
+}
+
+priv fn compile_this_expr(mut c: Compiler, mut vm: Vm, dst: u16) fails { CompileError } {
+    let fi = c.fns.len() - 1
+    if c.fns[fi].is_arrow {
+        let this_atom = vm.atoms.intern("__vein_this__")
+        emit_get_var(mut c, mut vm, this_atom, dst)?
+    } else if c.fns[fi].this_reg is .Some(tr) {
+        if c.fns[fi].is_derived_ctor {
+            emit_tdz_check(mut c, mut vm, tr)?
+        }
+        if dst != tr {
+            let _ = emit(mut c, .Move { dst, src: tr })
+        }
+    } else {
+        let _ = emit(mut c, .LoadThis { dst })
+    }
+}
+
+priv fn compile_template_lit(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (quasis, exprs): (Vec<vein_js_ast.TemplateElement>, Vec<vein_js_ast.ExprId>) = match c.prog.expr(eid).kind {
+        .TemplateLit { quasis, exprs } => (quasis.clone(), exprs.clone())
+        _ => (Vec.new(), Vec.new())
+    }
+    if quasis.len() == 0 {
+        let sid = vm.alloc_string("")
+        let idx = add_const(mut c, JsValue.from_str(sid))
+        let _ = emit(mut c, .LoadConst { dst, idx })
+        return
+    }
+    let first_s = match quasis[0].cooked {
+        .Some(s) => s
+        .None => quasis[0].raw
+    }
+    let idx0 = add_const(mut c, JsValue.from_str(vm.alloc_string(first_s)))
+    let _ = emit(mut c, .LoadConst { dst, idx: idx0 })
+
+    let mark = reg_mark(c)
+    let tmp = alloc_reg(mut c)?
+    let str_fn_r = if exprs.len() > 0 {
+        let r = alloc_reg(mut c)?
+        let str_atom = vm.atoms.intern("String")
+        let _ = emit(mut c, .GetGlobal { dst: r, atom: str_atom })
+        r
+    } else {
+        tmp
+    }
+    for i in 0..exprs.len() {
+        // ECMA-262 §13.2.8.6: template substitutions use `ToString` (hint "string"), NOT `Add` (hint "default")!
+        compile_expr(mut c, mut vm, exprs[i], tmp)?
+        let _ = emit(mut c, .Call { dst: tmp, callee: str_fn_r, arg_base: tmp, argc: 1 })
+        let _ = emit(mut c, .Add { dst, lhs: dst, rhs: tmp })
+        if i + 1 < quasis.len() {
+            let qs = match quasis[i + 1].cooked {
+                .Some(s) => s
+                .None => quasis[i + 1].raw
+            }
+            if qs.len() > 0 {
+                let qidx = add_const(mut c, JsValue.from_str(vm.alloc_string(qs)))
+                let _ = emit(mut c, .LoadConst { dst: tmp, idx: qidx })
+                let _ = emit(mut c, .Add { dst, lhs: dst, rhs: tmp })
+            }
+        }
+    }
+    free_to(mut c, mark)
+}
+
+priv fn compile_tagged_template(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (tag, quasis, exprs): (vein_js_ast.ExprId, Vec<vein_js_ast.TemplateElement>, Vec<vein_js_ast.ExprId>) = match c.prog.expr(eid).kind {
+        .TaggedTemplate { tag, quasis, exprs } => (tag, quasis.clone(), exprs.clone())
+        _ => (eid, Vec.new(), Vec.new())
+    }
+    let mark = reg_mark(c)
+    let cooked_vals: Vec<JsValue> = Vec.with_capacity(quasis.len())
+    let raw_vals: Vec<JsValue> = Vec.with_capacity(quasis.len())
+    for i in 0..quasis.len() {
+        let cv = match quasis[i].cooked {
+            .Some(s) => JsValue.from_str(vm.alloc_string(s))
+            .None => JS_UNDEFINED
+        }
+        cooked_vals.push(cv)
+        raw_vals.push(JsValue.from_str(vm.alloc_string(quasis[i].raw)))
+    }
+    let cooked_arr = vm.alloc_array(move cooked_vals)
+    let raw_arr = vm.alloc_array(move raw_vals)
+    let raw_atom = vm.atoms.intern("raw")
+    vm.define_prop(cooked_arr, raw_atom, JsValue.from_obj(raw_arr), ATTR_READONLY)
+
+    let callee_r = alloc_reg(mut c)?
+    compile_expr(mut c, mut vm, tag, callee_r)?
+    let argc = (1 + exprs.len()).to_u16()
+    let arg_base = alloc_regs(mut c, argc)?
+    let cidx = add_const(mut c, JsValue.from_obj(cooked_arr))
+    let _ = emit(mut c, .LoadConst { dst: arg_base, idx: cidx })
+    for i in 0..exprs.len() {
+        compile_expr(mut c, mut vm, exprs[i], arg_base + 1 + i.to_u16())?
+    }
+    let _ = emit(mut c, .Call { dst, callee: callee_r, arg_base, argc })
+    free_to(mut c, mark)
+}
+
+priv fn compile_array_lit(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let elems: Vec<vein_js_ast.ArrayElem> = match c.prog.expr(eid).kind {
+        .ArrayLit(es) => es.clone()
+        _ => Vec.new()
+    }
+    let has_special = for i in 0..elems.len() {
+        match elems[i] {
+            .Expr(_) => ()
+            .Hole | .Spread(_) => break true
+        }
+    } else {
+        false
+    }
+
+    if !has_special && elems.len() <= 255 {
+        let mark = reg_mark(c)
+        let n = elems.len().to_u16()
+        let start = if n > 0 { alloc_regs(mut c, n)? } else { mark }
+        for i in 0..elems.len() {
+            if elems[i] is .Expr(ee) {
+                compile_expr(mut c, mut vm, ee, start + i.to_u16())?
+            }
+        }
+        let _ = emit(mut c, .NewArr { dst, start, count: n })
+        free_to(mut c, mark)
+        return
+    }
+
+    // General path with holes and/or spread elements
+    let mark = reg_mark(c)
+    let _ = emit(mut c, .NewArr { dst, start: mark, count: 0 })
+    let idx_r = alloc_reg(mut c)?
+    let val_r = alloc_reg(mut c)?
+    let _ = emit(mut c, .LoadInt { dst: idx_r, val: 0 })
+    for i in 0..elems.len() {
+        match elems[i] {
+            .Expr(ee) => {
+                compile_expr(mut c, mut vm, ee, val_r)?
+                let _ = emit(mut c, .SetElem { obj: dst, key: idx_r, val: val_r })
+                let _ = emit(mut c, .Inc { reg: idx_r })
+            }
+            .Hole => {
+                let _ = emit(mut c, .Inc { reg: idx_r })
+                let ic = alloc_ic(mut c)
+                let _ = emit(mut c, .SetPropIC { obj: dst, atom: vein_core.ATOM_LENGTH, val: idx_r, ic })
+            }
+            .Spread(se) => {
+                compile_expr(mut c, mut vm, se, val_r)?
+                let _ = emit(mut c, .Spread { dst_arr: dst, src: val_r })
+                let ic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst: idx_r, obj: dst, atom: vein_core.ATOM_LENGTH, ic })
+            }
+        }
+    }
+    free_to(mut c, mark)
+}
+
+priv fn compile_object_lit(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let props: Vec<vein_js_ast.ObjProp> = match c.prog.expr(eid).kind {
+        .ObjectLit(ps) => ps.clone()
+        _ => Vec.new()
+    }
+    let _ = emit(mut c, .NewObj { dst })
+    let mark = reg_mark(c)
+    let val_r = alloc_reg(mut c)?
+
+    for i in 0..props.len() {
+        match props[i] {
+            .Prop { key, value, shorthand: _, span: _ } => {
+                if prop_key_static_atom(mut vm, key) is .Some(atom) {
+                    compile_expr_named(mut c, mut vm, value, val_r, .Some(atom))?
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .SetPropIC { obj: dst, atom, val: val_r, ic })
+                } else if key is .Computed(ke) {
+                    let key_r = alloc_reg(mut c)?
+                    compile_expr(mut c, mut vm, ke, key_r)?
+                    compile_expr(mut c, mut vm, value, val_r)?
+                    let _ = emit(mut c, .SetElem { obj: dst, key: key_r, val: val_r })
+                    free_to(mut c, key_r)
+                }
+            }
+            .Method { key, func, span: _ } => {
+                if prop_key_static_atom(mut vm, key) is .Some(atom) {
+                    let proto = compile_function(mut c, mut vm, func, .Some(atom))?
+                    let _ = emit(mut c, .NewClosure { dst: val_r, proto })
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .SetPropIC { obj: dst, atom, val: val_r, ic })
+                } else if key is .Computed(ke) {
+                    let key_r = alloc_reg(mut c)?
+                    compile_expr(mut c, mut vm, ke, key_r)?
+                    let proto = compile_function(mut c, mut vm, func, .None)?
+                    let _ = emit(mut c, .NewClosure { dst: val_r, proto })
+                    let _ = emit(mut c, .SetElem { obj: dst, key: key_r, val: val_r })
+                    free_to(mut c, key_r)
+                }
+            }
+            .Getter { key, func, span: _ } => {
+                if prop_key_static_atom(mut vm, key) is .Some(atom) {
+                    let gname = accessor_fn_name(mut vm, "get ", atom)
+                    let proto = compile_function(mut c, mut vm, func, .Some(gname))?
+                    let _ = emit(mut c, .NewClosure { dst: val_r, proto })
+                    let _ = emit(mut c, .DefineAccessor { obj: dst, atom, fn_reg: val_r, is_setter: false })
+                }
+            }
+            .Setter { key, func, span: _ } => {
+                if prop_key_static_atom(mut vm, key) is .Some(atom) {
+                    let sname = accessor_fn_name(mut vm, "set ", atom)
+                    let proto = compile_function(mut c, mut vm, func, .Some(sname))?
+                    let _ = emit(mut c, .NewClosure { dst: val_r, proto })
+                    let _ = emit(mut c, .DefineAccessor { obj: dst, atom, fn_reg: val_r, is_setter: true })
+                }
+            }
+            .Spread { arg, span: _ } => {
+                compile_expr(mut c, mut vm, arg, val_r)?
+                let _ = emit(mut c, .ObjectCopyDataProps { dst, src: val_r })
+            }
+        }
+    }
+    free_to(mut c, mark)
+}
+
+priv fn compile_unary_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (op, arg) = match c.prog.expr(eid).kind {
+        .Unary { op, arg } => (op, arg)
+        _ => (vein_js_ast.UnaryOp.Void, eid)
+    }
+    match op {
+        .Plus => {
+            // Exact JS `ToNumber`: `arg - 0` (preserves -0.0, NaN, converts strings/bools).
+            let mark = reg_mark(c)
+            let ar = compile_operand(mut c, mut vm, arg)?
+            let zr = alloc_reg(mut c)?
+            let _ = emit(mut c, .LoadInt { dst: zr, val: 0 })
+            let _ = emit(mut c, .Sub { dst, lhs: ar.0, rhs: zr })
+            free_to(mut c, mark)
+        }
+        .Minus => {
+            let mark = reg_mark(c)
+            let ar = compile_operand(mut c, mut vm, arg)?
+            let _ = emit(mut c, .Neg { dst, src: ar.0 })
+            free_to(mut c, mark)
+        }
+        .BitNot => {
+            let mark = reg_mark(c)
+            let ar = compile_operand(mut c, mut vm, arg)?
+            let _ = emit(mut c, .BitNot { dst, src: ar.0 })
+            free_to(mut c, mark)
+        }
+        .LogNot => {
+            let mark = reg_mark(c)
+            let ar = compile_operand(mut c, mut vm, arg)?
+            let _ = emit(mut c, .Not { dst, src: ar.0 })
+            free_to(mut c, mark)
+        }
+        .Typeof => {
+            let mark = reg_mark(c)
+            let ident_opt: Option<vein_core.AtomId> = match c.prog.expr(arg).kind {
+                .Ident(a) => .Some(a)
+                _ => .None
+            }
+            if ident_opt is .Some(atom) {
+                let tmp = alloc_reg(mut c)?
+                emit_get_var_typeof(mut c, mut vm, atom, tmp)?
+                let _ = emit(mut c, .TypeOf { dst, src: tmp })
+            } else {
+                let ar = compile_operand(mut c, mut vm, arg)?
+                let _ = emit(mut c, .TypeOf { dst, src: ar.0 })
+            }
+            free_to(mut c, mark)
+        }
+        .Void => {
+            compile_expr(mut c, mut vm, arg, dst)?
+            let _ = emit(mut c, .LoadUndef { dst })
+        }
+        .Delete => {
+            let target_id = match c.prog.expr(arg).kind {
+                .OptionalChain(inner) => inner
+                _ => arg
+            }
+            let mem_opt: Option<(vein_js_ast.ExprId, vein_js_ast.MemberProp)> = match c.prog.expr(target_id).kind {
+                .Member { object, property, optional: _ } => .Some((object, property))
+                _ => .None
+            }
+            if mem_opt is .Some(pair) {
+                let mark = reg_mark(c)
+                let obj_r = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, pair.0, obj_r)?
+                match pair.1 {
+                    .Ident(atom) => {
+                        let _ = emit(mut c, .DelProp { dst, obj: obj_r, atom })
+                    }
+                    .Private(atom) => {
+                        let patom = private_prop_atom(mut vm, atom)
+                        let _ = emit(mut c, .DelProp { dst, obj: obj_r, atom: patom })
+                    }
+                    .Computed(ke) => {
+                        let key_r = alloc_reg(mut c)?
+                        compile_expr(mut c, mut vm, ke, key_r)?
+                        let _ = emit(mut c, .DelElem { dst, obj: obj_r, key: key_r })
+                    }
+                }
+                free_to(mut c, mark)
+                return
+            }
+            let ident_opt: Option<vein_core.AtomId> = match c.prog.expr(target_id).kind {
+                .Ident(a) => .Some(a)
+                _ => .None
+            }
+            if ident_opt is .Some(atom) {
+                match resolve_var(mut c, atom) {
+                    .Global { atom: gatom } => {
+                        let mark = reg_mark(c)
+                        let gr = alloc_reg(mut c)?
+                        let _ = emit(mut c, .GetGlobal { dst: gr, atom: vein_core.ATOM_GLOBAL_THIS })
+                        let _ = emit(mut c, .DelProp { dst, obj: gr, atom: gatom })
+                        free_to(mut c, mark)
+                    }
+                    _ => {
+                        let _ = emit(mut c, .LoadFalse { dst })
+                    }
+                }
+                return
+            }
+            compile_expr(mut c, mut vm, arg, dst)?
+            let _ = emit(mut c, .LoadTrue { dst })
+        }
+    }
+}
+
+priv fn compile_update_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (op, arg, prefix) = match c.prog.expr(eid).kind {
+        .Update { op, arg, prefix } => (op, arg, prefix)
+        _ => (vein_js_ast.UpdateOp.Inc, eid, true)
+    }
+
+    // Fast path: local variable `++i` / `i++`
+    let ident_opt: Option<vein_core.AtomId> = match c.prog.expr(arg).kind {
+        .Ident(a) => .Some(a)
+        _ => .None
+    }
+    if ident_opt is .Some(atom) {
+        match resolve_var(mut c, atom) {
+            .Local { reg, kind, is_initialized } => {
+                if kind == .Const {
+                    emit_throw_const_assign(mut c, mut vm)?
+                    return
+                }
+                if kind == .Let && !is_initialized {
+                    emit_tdz_check(mut c, mut vm, reg)?
+                }
+                if !prefix {
+                    // Postfix: coerce old value into `dst` before incrementing `reg`.
+                    let mark = reg_mark(c)
+                    let zr = alloc_reg(mut c)?
+                    let _ = emit(mut c, .LoadInt { dst: zr, val: 0 })
+                    let _ = emit(mut c, .Sub { dst, lhs: reg, rhs: zr })
+                    free_to(mut c, mark)
+                }
+                if op == .Inc {
+                    let _ = emit(mut c, .Inc { reg })
+                } else {
+                    let _ = emit(mut c, .Dec { reg })
+                }
+                if prefix && dst != reg {
+                    let _ = emit(mut c, .Move { dst, src: reg })
+                }
+                return
+            }
+            _ => {
+                let mark = reg_mark(c)
+                let cur_r = alloc_reg(mut c)?
+                emit_get_var(mut c, mut vm, atom, cur_r)?
+                if !prefix {
+                    let zr = alloc_reg(mut c)?
+                    let _ = emit(mut c, .LoadInt { dst: zr, val: 0 })
+                    let _ = emit(mut c, .Sub { dst, lhs: cur_r, rhs: zr })
+                    free_to(mut c, zr)
+                }
+                if op == .Inc {
+                    let _ = emit(mut c, .Inc { reg: cur_r })
+                } else {
+                    let _ = emit(mut c, .Dec { reg: cur_r })
+                }
+                emit_set_var(mut c, mut vm, atom, cur_r)?
+                if prefix && dst != cur_r {
+                    let _ = emit(mut c, .Move { dst, src: cur_r })
+                }
+                free_to(mut c, mark)
+                return
+            }
+        }
+    }
+
+    // Member target: `obj.x++`, `arr[i]++`
+    let mem_opt: Option<(vein_js_ast.ExprId, vein_js_ast.MemberProp)> = match c.prog.expr(arg).kind {
+        .Member { object, property, optional: _ } => .Some((object, property))
+        _ => .None
+    }
+    if mem_opt is .Some(pair) {
+        let mark = reg_mark(c)
+        let obj_r = alloc_reg(mut c)?
+        compile_expr(mut c, mut vm, pair.0, obj_r)?
+        let val_r = alloc_reg(mut c)?
+        match pair.1 {
+            .Ident(atom) => {
+                let gic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst: val_r, obj: obj_r, atom, ic: gic })
+                if !prefix {
+                    let zr = alloc_reg(mut c)?
+                    let _ = emit(mut c, .LoadInt { dst: zr, val: 0 })
+                    let _ = emit(mut c, .Sub { dst, lhs: val_r, rhs: zr })
+                    free_to(mut c, zr)
+                }
+                if op == .Inc { let _ = emit(mut c, .Inc { reg: val_r }) } else { let _ = emit(mut c, .Dec { reg: val_r }) }
+                let sic = alloc_ic(mut c)
+                let _ = emit(mut c, .SetPropIC { obj: obj_r, atom, val: val_r, ic: sic })
+            }
+            .Private(atom) => {
+                let patom = private_prop_atom(mut vm, atom)
+                let gic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst: val_r, obj: obj_r, atom: patom, ic: gic })
+                if !prefix {
+                    let zr = alloc_reg(mut c)?
+                    let _ = emit(mut c, .LoadInt { dst: zr, val: 0 })
+                    let _ = emit(mut c, .Sub { dst, lhs: val_r, rhs: zr })
+                    free_to(mut c, zr)
+                }
+                if op == .Inc { let _ = emit(mut c, .Inc { reg: val_r }) } else { let _ = emit(mut c, .Dec { reg: val_r }) }
+                let sic = alloc_ic(mut c)
+                let _ = emit(mut c, .SetPropIC { obj: obj_r, atom: patom, val: val_r, ic: sic })
+            }
+            .Computed(ke) => {
+                let key_r = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, ke, key_r)?
+                let _ = emit(mut c, .GetElem { dst: val_r, obj: obj_r, key: key_r })
+                if !prefix {
+                    let zr = alloc_reg(mut c)?
+                    let _ = emit(mut c, .LoadInt { dst: zr, val: 0 })
+                    let _ = emit(mut c, .Sub { dst, lhs: val_r, rhs: zr })
+                    free_to(mut c, zr)
+                }
+                if op == .Inc { let _ = emit(mut c, .Inc { reg: val_r }) } else { let _ = emit(mut c, .Dec { reg: val_r }) }
+                let _ = emit(mut c, .SetElem { obj: obj_r, key: key_r, val: val_r })
+            }
+        }
+        if prefix && dst != val_r {
+            let _ = emit(mut c, .Move { dst, src: val_r })
+        }
+        free_to(mut c, mark)
+        return
+    }
+
+    // Annex B web-compat: CallExpression as update target (`f()++` / `++f()`) evaluates `f()` then throws ReferenceError!
+    let mark = reg_mark(c)
+    let tmp = alloc_reg(mut c)?
+    compile_expr(mut c, mut vm, arg, tmp)?
+    emit_throw_invalid_lhs(mut c, mut vm)?
+    free_to(mut c, mark)
+}
+
+priv fn emit_binary_op(mut c: Compiler, op: vein_js_ast.BinaryOp, dst: u16, lhs: u16, rhs: u16) {
+    let instr: Op = match op {
+        .Add => .Add { dst, lhs, rhs }
+        .Sub => .Sub { dst, lhs, rhs }
+        .Mul => .Mul { dst, lhs, rhs }
+        .Div => .Div { dst, lhs, rhs }
+        .Mod => .Mod { dst, lhs, rhs }
+        .Exp => .Pow { dst, lhs, rhs }
+        .Eq => .Eq { dst, lhs, rhs }
+        .NotEq => .Neq { dst, lhs, rhs }
+        .StrictEq => .StrictEq { dst, lhs, rhs }
+        .StrictNotEq => .StrictNeq { dst, lhs, rhs }
+        .Lt => .Lt { dst, lhs, rhs }
+        .LtEq => .Le { dst, lhs, rhs }
+        .Gt => .Gt { dst, lhs, rhs }
+        .GtEq => .Ge { dst, lhs, rhs }
+        .Shl => .Shl { dst, lhs, rhs }
+        .Shr => .Shr { dst, lhs, rhs }
+        .UShr => .Ushr { dst, lhs, rhs }
+        .BitAnd => .BitAnd { dst, lhs, rhs }
+        .BitOr => .BitOr { dst, lhs, rhs }
+        .BitXor => .BitXor { dst, lhs, rhs }
+        .In => .In { dst, prop: lhs, obj: rhs }
+        .Instanceof => .InstanceOf { dst, lhs, rhs }
+    }
+    let _ = emit(mut c, instr)
+}
+
+priv fn compile_binary_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (op, left, right) = match c.prog.expr(eid).kind {
+        .Binary { op, left, right } => (op, left, right)
+        _ => (vein_js_ast.BinaryOp.Add, eid, eid)
+    }
+    let mark = reg_mark(c)
+    let lr = compile_operand(mut c, mut vm, left)?
+    let rr = compile_operand(mut c, mut vm, right)?
+    emit_binary_op(mut c, op, dst, lr.0, rr.0)
+    free_to(mut c, mark)
+}
+
+priv fn compile_logical_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (op, left, right) = match c.prog.expr(eid).kind {
+        .Logical { op, left, right } => (op, left, right)
+        _ => (vein_js_ast.LogicalOp.And, eid, eid)
+    }
+    compile_expr(mut c, mut vm, left, dst)?
+    match op {
+        .And => {
+            let skip = emit_jump(mut c, .JumpIfFalse { cond: dst, target: 0 })
+            compile_expr(mut c, mut vm, right, dst)?
+            patch_jump_here(mut c, skip)
+        }
+        .Or => {
+            let skip = emit_jump(mut c, .JumpIfTrue { cond: dst, target: 0 })
+            compile_expr(mut c, mut vm, right, dst)?
+            patch_jump_here(mut c, skip)
+        }
+        .Nullish => {
+            let eval_rhs = emit_jump(mut c, .JumpIfNullish { cond: dst, target: 0 })
+            let skip = emit_jump(mut c, .Jump { target: 0 })
+            patch_jump_here(mut c, eval_rhs)
+            compile_expr(mut c, mut vm, right, dst)?
+            patch_jump_here(mut c, skip)
+        }
+    }
+}
+
+priv fn assign_op_to_binary(op: vein_js_ast.AssignOp) -> Option<vein_js_ast.BinaryOp> {
+    match op {
+        .AddAssign => .Some(.Add)
+        .SubAssign => .Some(.Sub)
+        .MulAssign => .Some(.Mul)
+        .DivAssign => .Some(.Div)
+        .ModAssign => .Some(.Mod)
+        .ExpAssign => .Some(.Exp)
+        .ShlAssign => .Some(.Shl)
+        .ShrAssign => .Some(.Shr)
+        .UShrAssign => .Some(.UShr)
+        .BitAndAssign => .Some(.BitAnd)
+        .BitOrAssign => .Some(.BitOr)
+        .BitXorAssign => .Some(.BitXor)
+        _ => .None
+    }
+}
+
+priv fn compile_assign_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (op, target, value) = match c.prog.expr(eid).kind {
+        .Assign { op, target, value } => (op, target, value)
+        _ => (vein_js_ast.AssignOp.Assign, vein_js_ast.AssignTarget.Expr(eid), eid)
+    }
+
+    // Destructuring assignment (`[a, b] = arr`, `({x, y} = obj)`)
+    if target is .Pat(pid) {
+        compile_expr(mut c, mut vm, value, dst)?
+        compile_pat_assign(mut c, mut vm, pid, dst, false, .Var)?
+        return
+    }
+
+    let lhs_id = match target {
+        .Expr(e) => e
+        .Pat(_) => eid
+    }
+
+    // Identifier target
+    let ident_opt: Option<vein_core.AtomId> = match c.prog.expr(lhs_id).kind {
+        .Ident(a) => .Some(a)
+        _ => .None
+    }
+    if ident_opt is .Some(atom) {
+        if op == .Assign {
+            compile_expr_named(mut c, mut vm, value, dst, .Some(atom))?
+            emit_set_var(mut c, mut vm, atom, dst)?
+            return
+        }
+        // Logical assignment (`&&=`, `||=`, `??=`)
+        if op == .AndAssign || op == .OrAssign || op == .NullishAssign {
+            emit_get_var(mut c, mut vm, atom, dst)?
+            let skip = if op == .AndAssign {
+                emit_jump(mut c, .JumpIfFalse { cond: dst, target: 0 })
+            } else if op == .OrAssign {
+                emit_jump(mut c, .JumpIfTrue { cond: dst, target: 0 })
+            } else {
+                let eval_r = emit_jump(mut c, .JumpIfNullish { cond: dst, target: 0 })
+                let sk = emit_jump(mut c, .Jump { target: 0 })
+                patch_jump_here(mut c, eval_r)
+                sk
+            }
+            compile_expr(mut c, mut vm, value, dst)?
+            emit_set_var(mut c, mut vm, atom, dst)?
+            patch_jump_here(mut c, skip)
+            return
+        }
+        // Compound arithmetic/bitwise assignment (`+=`, `-=`, etc.)
+        if assign_op_to_binary(op) is .Some(bop) {
+            let mark = reg_mark(c)
+            let lhs_r = alloc_reg(mut c)?
+            emit_get_var(mut c, mut vm, atom, lhs_r)?
+            let rhs_r = compile_operand(mut c, mut vm, value)?
+            emit_binary_op(mut c, bop, dst, lhs_r, rhs_r.0)
+            emit_set_var(mut c, mut vm, atom, dst)?
+            free_to(mut c, mark)
+            return
+        }
+    }
+
+    // Member target (`obj.prop = v`, `obj[k] += v`, `obj.prop ??= v`)
+    let mem_opt: Option<(vein_js_ast.ExprId, vein_js_ast.MemberProp)> = match c.prog.expr(lhs_id).kind {
+        .Member { object, property, optional: _ } => .Some((object, property))
+        _ => .None
+    }
+    if mem_opt is .Some(pair) {
+        let mark = reg_mark(c)
+        let obj_r = alloc_reg(mut c)?
+        compile_expr(mut c, mut vm, pair.0, obj_r)?
+        match pair.1 {
+            .Ident(atom) => {
+                compile_member_prop_assign(mut c, mut vm, op, obj_r, atom, value, dst)?
+            }
+            .Private(atom) => {
+                let patom = private_prop_atom(mut vm, atom)
+                compile_member_prop_assign(mut c, mut vm, op, obj_r, patom, value, dst)?
+            }
+            .Computed(ke) => {
+                let key_r = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, ke, key_r)?
+                if op == .Assign {
+                    compile_expr(mut c, mut vm, value, dst)?
+                    let _ = emit(mut c, .SetElem { obj: obj_r, key: key_r, val: dst })
+                } else if op == .AndAssign || op == .OrAssign || op == .NullishAssign {
+                    let _ = emit(mut c, .GetElem { dst, obj: obj_r, key: key_r })
+                    let skip = if op == .AndAssign {
+                        emit_jump(mut c, .JumpIfFalse { cond: dst, target: 0 })
+                    } else if op == .OrAssign {
+                        emit_jump(mut c, .JumpIfTrue { cond: dst, target: 0 })
+                    } else {
+                        let eval_r = emit_jump(mut c, .JumpIfNullish { cond: dst, target: 0 })
+                        let sk = emit_jump(mut c, .Jump { target: 0 })
+                        patch_jump_here(mut c, eval_r)
+                        sk
+                    }
+                    compile_expr(mut c, mut vm, value, dst)?
+                    let _ = emit(mut c, .SetElem { obj: obj_r, key: key_r, val: dst })
+                    patch_jump_here(mut c, skip)
+                } else if assign_op_to_binary(op) is .Some(bop) {
+                    let cur_r = alloc_reg(mut c)?
+                    let _ = emit(mut c, .GetElem { dst: cur_r, obj: obj_r, key: key_r })
+                    let rhs_r = compile_operand(mut c, mut vm, value)?
+                    emit_binary_op(mut c, bop, dst, cur_r, rhs_r.0)
+                    let _ = emit(mut c, .SetElem { obj: obj_r, key: key_r, val: dst })
+                }
+            }
+        }
+        free_to(mut c, mark)
+        return
+    }
+
+    // Annex B web-compat: CallExpression as assignment target (`f() = g()`, `f() += g()`) evaluates `f()` first then throws ReferenceError!
+    let mark = reg_mark(c)
+    let tmp = alloc_reg(mut c)?
+    compile_expr(mut c, mut vm, lhs_id, tmp)?
+    emit_throw_invalid_lhs(mut c, mut vm)?
+    free_to(mut c, mark)
+}
+
+priv fn compile_member_prop_assign(
+    mut c: Compiler,
+    mut vm: Vm,
+    op: vein_js_ast.AssignOp,
+    obj_r: u16,
+    atom: vein_core.AtomId,
+    value: vein_js_ast.ExprId,
+    dst: u16,
+) fails { CompileError } {
+    if op == .Assign {
+        compile_expr(mut c, mut vm, value, dst)?
+        let sic = alloc_ic(mut c)
+        let _ = emit(mut c, .SetPropIC { obj: obj_r, atom, val: dst, ic: sic })
+    } else if op == .AndAssign || op == .OrAssign || op == .NullishAssign {
+        let gic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst, obj: obj_r, atom, ic: gic })
+        let skip = if op == .AndAssign {
+            emit_jump(mut c, .JumpIfFalse { cond: dst, target: 0 })
+        } else if op == .OrAssign {
+            emit_jump(mut c, .JumpIfTrue { cond: dst, target: 0 })
+        } else {
+            let eval_r = emit_jump(mut c, .JumpIfNullish { cond: dst, target: 0 })
+            let sk = emit_jump(mut c, .Jump { target: 0 })
+            patch_jump_here(mut c, eval_r)
+            sk
+        }
+        compile_expr(mut c, mut vm, value, dst)?
+        let sic = alloc_ic(mut c)
+        let _ = emit(mut c, .SetPropIC { obj: obj_r, atom, val: dst, ic: sic })
+        patch_jump_here(mut c, skip)
+    } else if assign_op_to_binary(op) is .Some(bop) {
+        let mark = reg_mark(c)
+        let cur_r = alloc_reg(mut c)?
+        let gic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst: cur_r, obj: obj_r, atom, ic: gic })
+        let rhs_r = compile_operand(mut c, mut vm, value)?
+        emit_binary_op(mut c, bop, dst, cur_r, rhs_r.0)
+        let sic = alloc_ic(mut c)
+        let _ = emit(mut c, .SetPropIC { obj: obj_r, atom, val: dst, ic: sic })
+        free_to(mut c, mark)
+    }
+}
+
+priv fn compile_conditional_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (cond, cons, alt) = match c.prog.expr(eid).kind {
+        .Conditional { cond, consequent, alternate } => (cond, consequent, alternate)
+        _ => (eid, eid, eid)
+    }
+    let else_j = compile_cond_jump(mut c, mut vm, cond, false, 0)?
+    compile_expr(mut c, mut vm, cons, dst)?
+    let end_j = emit_jump(mut c, .Jump { target: 0 })
+    patch_jump_here(mut c, else_j)
+    compile_expr(mut c, mut vm, alt, dst)?
+    patch_jump_here(mut c, end_j)
+}
+
+priv fn compile_member_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (object, prop) = match c.prog.expr(eid).kind {
+        .Member { object, property, optional: _ } => (object, property)
+        _ => (eid, vein_js_ast.MemberProp.Ident(vein_core.ATOM_EMPTY))
+    }
+    let is_super = c.prog.expr(object).kind is .Super
+    let mark = reg_mark(c)
+    let obj_r = if is_super {
+        let r = alloc_reg(mut c)?
+        let home_atom = vm.atoms.intern("__vein_home__")
+        emit_get_var(mut c, mut vm, home_atom, r)?
+        r
+    } else {
+        let or = compile_operand(mut c, mut vm, object)?
+        or.0
+    }
+    match prop {
+        .Ident(atom) => {
+            if is_super {
+                let _ = emit(mut c, .GetSuper { dst, obj: obj_r, atom })
+            } else {
+                let ic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst, obj: obj_r, atom, ic })
+            }
+        }
+        .Private(atom) => {
+            let patom = private_prop_atom(mut vm, atom)
+            let ic = alloc_ic(mut c)
+            let _ = emit(mut c, .GetPropIC { dst, obj: obj_r, atom: patom, ic })
+        }
+        .Computed(ke) => {
+            let kr = compile_operand(mut c, mut vm, ke)?
+            let _ = emit(mut c, .GetElem { dst, obj: obj_r, key: kr.0 })
+        }
+    }
+    free_to(mut c, mark)
+}
+
+priv fn args_have_spread(args: Vec<vein_js_ast.CallArg>) -> bool {
+    for i in 0..args.len() {
+        if args[i] is .Spread(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a JS array containing all `CallArg`s (expanding spreads) into `dst_arr`.
+priv fn compile_args_array(mut c: Compiler, mut vm: Vm, args: Vec<vein_js_ast.CallArg>, dst_arr: u16) fails { CompileError } {
+    let mark = reg_mark(c)
+    let _ = emit(mut c, .NewArr { dst: dst_arr, start: mark, count: 0 })
+    let idx_r = alloc_reg(mut c)?
+    let val_r = alloc_reg(mut c)?
+    let _ = emit(mut c, .LoadInt { dst: idx_r, val: 0 })
+    for i in 0..args.len() {
+        match args[i] {
+            .Expr(e) => {
+                compile_expr(mut c, mut vm, e, val_r)?
+                let _ = emit(mut c, .SetElem { obj: dst_arr, key: idx_r, val: val_r })
+                let _ = emit(mut c, .Inc { reg: idx_r })
+            }
+            .Spread(e) => {
+                compile_expr(mut c, mut vm, e, val_r)?
+                let _ = emit(mut c, .Spread { dst_arr, src: val_r })
+                let ic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst: idx_r, obj: dst_arr, atom: vein_core.ATOM_LENGTH, ic })
+            }
+        }
+    }
+    free_to(mut c, mark)
+}
+
+priv fn compile_call_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (callee, args): (vein_js_ast.ExprId, Vec<vein_js_ast.CallArg>) = match c.prog.expr(eid).kind {
+        .Call { callee, args, optional: _ } => (callee, args.clone())
+        _ => (eid, Vec.new())
+    }
+    let has_spread = args_have_spread(args)
+
+    // `super(...args)` inside a derived class constructor
+    if c.prog.expr(callee).kind is .Super {
+        let mark = reg_mark(c)
+        let super_ctor_r = alloc_reg(mut c)?
+        let fi = c.fns.len() - 1
+        let sc_atom = match c.fns[fi].super_ctor_atom {
+            .Some(a) => a
+            .None => vm.atoms.intern("__vein_super__")
+        }
+        emit_get_var(mut c, mut vm, sc_atom, super_ctor_r)?
+        let args_arr = alloc_reg(mut c)?
+        compile_args_array(mut c, mut vm, args, args_arr)?
+        emit_super_construct(mut c, mut vm, super_ctor_r, args_arr, dst)?
+        // Initialize derived `this` binding (ends derived `this` TDZ!)
+        if c.fns[fi].this_reg is .Some(tr) {
+            let _ = emit(mut c, .Move { dst: tr, src: dst })
+        }
+        // Initialize derived instance fields right after `super()`!
+        let dfields = c.fns[fi].derived_fields.clone()
+        if dfields.len() > 0 {
+            emit_instance_fields(mut c, mut vm, dfields)?
+        }
+        free_to(mut c, mark)
+        return
+    }
+
+    // Method call fast path: `obj.method(a, b)` -> `CallMethod` (1 opcode + IC!)
+    let mem_opt: Option<(vein_js_ast.ExprId, vein_js_ast.MemberProp)> = match c.prog.expr(callee).kind {
+        .Member { object, property, optional: _ } => .Some((object, property))
+        _ => .None
+    }
+    if mem_opt is .Some(pair) {
+        let is_super_obj = c.prog.expr(pair.0).kind is .Super
+        let mark = reg_mark(c)
+        let obj_r = alloc_reg(mut c)?
+        if is_super_obj {
+            compile_this_expr(mut c, mut vm, obj_r)?
+        } else {
+            compile_expr(mut c, mut vm, pair.0, obj_r)?
+        }
+
+        if !has_spread && !is_super_obj {
+            match pair.1 {
+                .Ident(atom) => {
+                    let argc = args.len().to_u16()
+                    let arg_base = if argc > 0 { alloc_regs(mut c, argc)? } else { reg_mark(c) }
+                    for i in 0..args.len() {
+                        if args[i] is .Expr(ae) {
+                            compile_expr(mut c, mut vm, ae, arg_base + i.to_u16())?
+                        }
+                    }
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .CallMethod { dst, obj: obj_r, atom, arg_base, argc, ic })
+                    free_to(mut c, mark)
+                    return
+                }
+                .Private(atom) => {
+                    let patom = private_prop_atom(mut vm, atom)
+                    let argc = args.len().to_u16()
+                    let arg_base = if argc > 0 { alloc_regs(mut c, argc)? } else { reg_mark(c) }
+                    for i in 0..args.len() {
+                        if args[i] is .Expr(ae) {
+                            compile_expr(mut c, mut vm, ae, arg_base + i.to_u16())?
+                        }
+                    }
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .CallMethod { dst, obj: obj_r, atom: patom, arg_base, argc, ic })
+                    free_to(mut c, mark)
+                    return
+                }
+                .Computed(_) => ()
+            }
+        }
+
+        // General member call (computed key, super.m(), or spread args): preserve `this = obj_r` via `CallSpread`!
+        let fn_r = alloc_reg(mut c)?
+        match pair.1 {
+            .Ident(atom) => {
+                if is_super_obj {
+                    let home_r = alloc_reg(mut c)?
+                    let home_atom = vm.atoms.intern("__vein_home__")
+                    emit_get_var(mut c, mut vm, home_atom, home_r)?
+                    let _ = emit(mut c, .GetSuper { dst: fn_r, obj: home_r, atom })
+                    free_to(mut c, home_r)
+                } else {
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .GetPropIC { dst: fn_r, obj: obj_r, atom, ic })
+                }
+            }
+            .Private(atom) => {
+                let patom = private_prop_atom(mut vm, atom)
+                let ic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst: fn_r, obj: obj_r, atom: patom, ic })
+            }
+            .Computed(ke) => {
+                let key_r = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, ke, key_r)?
+                let _ = emit(mut c, .GetElem { dst: fn_r, obj: obj_r, key: key_r })
+            }
+        }
+        let args_arr = alloc_reg(mut c)?
+        compile_args_array(mut c, mut vm, args, args_arr)?
+        let _ = emit(mut c, .CallSpread { dst, callee: fn_r, this_reg: obj_r, args_arr })
+        free_to(mut c, mark)
+        return
+    }
+
+    // Direct `eval(src)` with active lexical locals: bind visible in-scope locals via `Function` wrapper!
+    let is_direct_eval = if !has_spread && args.len() >= 1 {
+        match c.prog.expr(callee).kind {
+            .Ident(a) => vm.atoms.get(a) == "eval" && resolve_var(mut c, a) is .Global { .. }
+            _ => false
+        }
+    } else {
+        false
+    }
+    if is_direct_eval {
+        let fi = c.fns.len() - 1
+        // Collect unique visible initialized user locals in current function
+        let vis_names: Vec<vein_core.AtomId> = Vec.new()
+        let vis_regs: Vec<u16> = Vec.new()
+        let lidx = c.fns[fi].locals.len()
+        while lidx > 0 {
+            lidx -= 1
+            let loc = c.fns[fi].locals[lidx]
+            if !loc.is_initialized { continue }
+            let nm = vm.atoms.get(loc.name)
+            if nm.len() == 0 || nm.starts_with("__vein_") { continue }
+            let dup = for k in 0..vis_names.len() {
+                if vis_names[k] == loc.name { break true }
+            } else { false }
+            if !dup {
+                vis_names.push(loc.name)
+                vis_regs.push(loc.reg)
+            }
+        }
+        if vis_names.len() > 0 {
+            let mark = reg_mark(c)
+            let eval_arg_r = alloc_reg(mut c)?
+            if args[0] is .Expr(ae) {
+                compile_expr(mut c, mut vm, ae, eval_arg_r)?
+            }
+            // Evaluate any extra ignored arguments for side effects
+            let disc_r = alloc_reg(mut c)?
+            for i in 1..args.len() {
+                if args[i] is .Expr(ae) {
+                    compile_expr(mut c, mut vm, ae, disc_r)?
+                }
+            }
+            // Non-string argument to `eval(x)` returns `x` unchanged
+            let typeof_r = alloc_reg(mut c)?
+            let str_tag_r = alloc_reg(mut c)?
+            let is_str_r = alloc_reg(mut c)?
+            let _ = emit(mut c, .TypeOf { dst: typeof_r, src: eval_arg_r })
+            let s_idx = add_const(mut c, JsValue.from_str(vm.alloc_string("string")))
+            let _ = emit(mut c, .LoadConst { dst: str_tag_r, idx: s_idx })
+            let _ = emit(mut c, .StrictEq { dst: is_str_r, lhs: typeof_r, rhs: str_tag_r })
+            let is_str_j = emit_jump(mut c, .JumpIfTrue { cond: is_str_r, target: 0 })
+            let _ = emit(mut c, .Move { dst, src: eval_arg_r })
+            let done_j = emit_jump(mut c, .Jump { target: 0 })
+
+            patch_jump_here(mut c, is_str_j)
+            // Build `Function(p0, p1, ..., "return (" + code + ")")`? No: wrap body as:
+            // `Function(p0, ..., "__vein_ec__", "try { return eval(__vein_ec__); } ... ")`?
+            // Even cleaner & exact: `Function(p0, ..., "return " + code)` fails on statements; instead compile
+            // `Function(p0, ..., body)` where body is `eval_arg_r` prefixed with `"return "` if single expr,
+            // OR `Function(p0, ..., "__vein_s__", "return (0, eval)(...)")` — wait: passing `p0..` as parameters
+            // to `Function(p0, ..., "return (" + code + ")")` won't handle statements like `var a = 1; a`.
+            // Using `var` / `let` in `Function(p0, ..., code)`: direct `Function` returns `undefined` unless `return`.
+            // Wait: if we call `Function(p0, ..., "return (" + code + ")")` inside a `try` and fall back to
+            // `Function(p0, ..., code)` on SyntaxError, BOTH expressions (`eval("local + 5")`) AND statements work!
+            let fn_ctor_r = alloc_reg(mut c)?
+            let fn_atom = vm.atoms.intern("Function")
+            let _ = emit(mut c, .GetGlobal { dst: fn_ctor_r, atom: fn_atom })
+
+            let n_vis = vis_names.len()
+            let f_argc = (n_vis + 1).to_u16()
+            let f_arg_base = alloc_regs(mut c, f_argc)?
+            for i in 0..n_vis {
+                let nidx = add_const(mut c, JsValue.from_str(vm.alloc_string_from_atom(vis_names[i])))
+                let _ = emit(mut c, .LoadConst { dst: f_arg_base + i.to_u16(), idx: nidx })
+            }
+            // Build `"return (" + eval_arg_r + ")"`
+            let pre_r = alloc_reg(mut c)?
+            let suf_r = alloc_reg(mut c)?
+            let body_r = f_arg_base + n_vis.to_u16()
+            let pre_idx = add_const(mut c, JsValue.from_str(vm.alloc_string("return (")))
+            let suf_idx = add_const(mut c, JsValue.from_str(vm.alloc_string(")")))
+            let _ = emit(mut c, .LoadConst { dst: pre_r, idx: pre_idx })
+            let _ = emit(mut c, .LoadConst { dst: suf_r, idx: suf_idx })
+            let _ = emit(mut c, .Add { dst: body_r, lhs: pre_r, rhs: eval_arg_r })
+            let _ = emit(mut c, .Add { dst: body_r, lhs: body_r, rhs: suf_r })
+
+            // Try compiling as expression first; if SyntaxError, compile as raw statement list!
+            let built_fn_r = alloc_reg(mut c)?
+            let err_r = alloc_reg(mut c)?
+            let try_start = cur_pc(c)
+            let hidx = add_handler(mut c, ExceptionHandler {
+                try_start
+                try_end: try_start
+                catch_pc: .None
+                catch_reg: err_r
+                finally_pc: .None
+            })
+            let _ = emit(mut c, .EnterTry { handler_idx: hidx })
+            let _ = emit(mut c, .Call { dst: built_fn_r, callee: fn_ctor_r, arg_base: f_arg_base, argc: f_argc })
+            let _ = emit(mut c, .LeaveTry)
+            let try_end = cur_pc(c)
+            let got_fn_j = emit_jump(mut c, .Jump { target: 0 })
+
+            let catch_pc = cur_pc(c)
+            c.fns[fi].proto.chunk.handlers[hidx.to_u64()] = ExceptionHandler {
+                try_start
+                try_end
+                catch_pc: .Some(catch_pc)
+                catch_reg: err_r
+                finally_pc: .None
+            }
+            let _ = emit(mut c, .Move { dst: body_r, src: eval_arg_r })
+            let _ = emit(mut c, .Call { dst: built_fn_r, callee: fn_ctor_r, arg_base: f_arg_base, argc: f_argc })
+
+            patch_jump_here(mut c, got_fn_j)
+            let call_base = alloc_regs(mut c, n_vis.to_u16())?
+            for i in 0..n_vis {
+                let _ = emit(mut c, .Move { dst: call_base + i.to_u16(), src: vis_regs[i] })
+            }
+            let _ = emit(mut c, .Call { dst, callee: built_fn_r, arg_base: call_base, argc: n_vis.to_u16() })
+            patch_jump_here(mut c, done_j)
+            free_to(mut c, mark)
+            return
+        } else {
+            // Direct `eval(code)` with no user locals: use `Op.EvalDirect` so caller's strict mode propagates!
+            let mark = reg_mark(c)
+            let eval_arg_r = alloc_reg(mut c)?
+            if args[0] is .Expr(ae) {
+                compile_expr(mut c, mut vm, ae, eval_arg_r)?
+            }
+            let disc_r = alloc_reg(mut c)?
+            for i in 1..args.len() {
+                if args[i] is .Expr(ae) {
+                    compile_expr(mut c, mut vm, ae, disc_r)?
+                }
+            }
+            let _ = emit(mut c, .EvalDirect { dst, src: eval_arg_r })
+            free_to(mut c, mark)
+            return
+        }
+    }
+
+    // Plain function call
+    let mark = reg_mark(c)
+    let callee_r = alloc_reg(mut c)?
+    compile_expr(mut c, mut vm, callee, callee_r)?
+    if !has_spread {
+        let argc = args.len().to_u16()
+        let arg_base = if argc > 0 { alloc_regs(mut c, argc)? } else { reg_mark(c) }
+        for i in 0..args.len() {
+            if args[i] is .Expr(ae) {
+                compile_expr(mut c, mut vm, ae, arg_base + i.to_u16())?
+            }
+        }
+        let _ = emit(mut c, .Call { dst, callee: callee_r, arg_base, argc })
+    } else {
+        let this_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .LoadUndef { dst: this_r })
+        let args_arr = alloc_reg(mut c)?
+        compile_args_array(mut c, mut vm, args, args_arr)?
+        let _ = emit(mut c, .CallSpread { dst, callee: callee_r, this_reg: this_r, args_arr })
+    }
+    free_to(mut c, mark)
+}
+
+priv fn compile_new_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (callee, args): (vein_js_ast.ExprId, Vec<vein_js_ast.CallArg>) = match c.prog.expr(eid).kind {
+        .New { callee, args } => (callee, args.clone())
+        _ => (eid, Vec.new())
+    }
+    let mark = reg_mark(c)
+    let callee_r = alloc_reg(mut c)?
+    compile_expr(mut c, mut vm, callee, callee_r)?
+    if !args_have_spread(args) {
+        let argc = args.len().to_u16()
+        let arg_base = if argc > 0 { alloc_regs(mut c, argc)? } else { reg_mark(c) }
+        for i in 0..args.len() {
+            if args[i] is .Expr(ae) {
+                compile_expr(mut c, mut vm, ae, arg_base + i.to_u16())?
+            }
+        }
+        let _ = emit(mut c, .Construct { dst, callee: callee_r, arg_base, argc })
+    } else {
+        let args_arr = alloc_reg(mut c)?
+        compile_args_array(mut c, mut vm, args, args_arr)?
+        let _ = emit(mut c, .ConstructSpread { dst, callee: callee_r, args_arr })
+    }
+    free_to(mut c, mark)
+}
+
+/// Recursively compiles an optional chain step, collecting nullish short-circuit jumps.
+priv fn compile_optional_inner(
+    mut c: Compiler,
+    mut vm: Vm,
+    eid: vein_js_ast.ExprId,
+    dst: u16,
+    mut short_jumps: Vec<u32>,
+) fails { CompileError } {
+    let mem_opt: Option<(vein_js_ast.ExprId, vein_js_ast.MemberProp, bool)> = match c.prog.expr(eid).kind {
+        .Member { object, property, optional } => .Some((object, property, optional))
+        _ => .None
+    }
+    if mem_opt is .Some(triple) {
+        let mark = reg_mark(c)
+        let obj_r = alloc_reg(mut c)?
+        compile_optional_inner(mut c, mut vm, triple.0, obj_r, mut short_jumps)?
+        if triple.2 {
+            let j = emit_jump(mut c, .JumpIfNullish { cond: obj_r, target: 0 })
+            short_jumps.push(j)
+        }
+        match triple.1 {
+            .Ident(atom) => {
+                let ic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst, obj: obj_r, atom, ic })
+            }
+            .Private(atom) => {
+                let patom = private_prop_atom(mut vm, atom)
+                let ic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst, obj: obj_r, atom: patom, ic })
+            }
+            .Computed(ke) => {
+                let key_r = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, ke, key_r)?
+                let _ = emit(mut c, .GetElem { dst, obj: obj_r, key: key_r })
+            }
+        }
+        free_to(mut c, mark)
+        return
+    }
+
+    let call_opt: Option<(vein_js_ast.ExprId, Vec<vein_js_ast.CallArg>, bool)> = match c.prog.expr(eid).kind {
+        .Call { callee, args, optional } => .Some((callee, args.clone(), optional))
+        _ => .None
+    }
+    if call_opt is .Some(triple) {
+        let callee = triple.0
+        let args = triple.1
+        let is_opt = triple.2
+        let mark = reg_mark(c)
+        // Preserve `this` when calling an optional member `a?.b(x)` or `a.b?.(x)`!
+        let cmem_opt: Option<(vein_js_ast.ExprId, vein_js_ast.MemberProp, bool)> = match c.prog.expr(callee).kind {
+            .Member { object, property, optional } => .Some((object, property, optional))
+            _ => .None
+        }
+        if cmem_opt is .Some(mp) {
+            let obj_r = alloc_reg(mut c)?
+            compile_optional_inner(mut c, mut vm, mp.0, obj_r, mut short_jumps)?
+            if mp.2 {
+                let j = emit_jump(mut c, .JumpIfNullish { cond: obj_r, target: 0 })
+                short_jumps.push(j)
+            }
+            let fn_r = alloc_reg(mut c)?
+            match mp.1 {
+                .Ident(atom) => {
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .GetPropIC { dst: fn_r, obj: obj_r, atom, ic })
+                }
+                .Private(atom) => {
+                    let patom = private_prop_atom(mut vm, atom)
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .GetPropIC { dst: fn_r, obj: obj_r, atom: patom, ic })
+                }
+                .Computed(ke) => {
+                    let key_r = alloc_reg(mut c)?
+                    compile_expr(mut c, mut vm, ke, key_r)?
+                    let _ = emit(mut c, .GetElem { dst: fn_r, obj: obj_r, key: key_r })
+                }
+            }
+            if is_opt {
+                let j = emit_jump(mut c, .JumpIfNullish { cond: fn_r, target: 0 })
+                short_jumps.push(j)
+            }
+            let args_arr = alloc_reg(mut c)?
+            compile_args_array(mut c, mut vm, args, args_arr)?
+            let _ = emit(mut c, .CallSpread { dst, callee: fn_r, this_reg: obj_r, args_arr })
+            free_to(mut c, mark)
+            return
+        }
+
+        let callee_r = alloc_reg(mut c)?
+        compile_optional_inner(mut c, mut vm, callee, callee_r, mut short_jumps)?
+        if is_opt {
+            let j = emit_jump(mut c, .JumpIfNullish { cond: callee_r, target: 0 })
+            short_jumps.push(j)
+        }
+        if !args_have_spread(args) {
+            let argc = args.len().to_u16()
+            let arg_base = if argc > 0 { alloc_regs(mut c, argc)? } else { reg_mark(c) }
+            for i in 0..args.len() {
+                if args[i] is .Expr(ae) {
+                    compile_expr(mut c, mut vm, ae, arg_base + i.to_u16())?
+                }
+            }
+            let _ = emit(mut c, .Call { dst, callee: callee_r, arg_base, argc })
+        } else {
+            let this_r = alloc_reg(mut c)?
+            let _ = emit(mut c, .LoadUndef { dst: this_r })
+            let args_arr = alloc_reg(mut c)?
+            compile_args_array(mut c, mut vm, args, args_arr)?
+            let _ = emit(mut c, .CallSpread { dst, callee: callee_r, this_reg: this_r, args_arr })
+        }
+        free_to(mut c, mark)
+        return
+    }
+
+    // Base expression of optional chain
+    compile_expr(mut c, mut vm, eid, dst)?
+}
+
+priv fn compile_yield_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, dst: u16) fails { CompileError } {
+    let (arg, delegate): (Option<vein_js_ast.ExprId>, bool) = match c.prog.expr(eid).kind {
+        .Yield { arg, delegate } => (arg, delegate)
+        _ => (.None, false)
+    }
+    let mark = reg_mark(c)
+    let val_r = alloc_reg(mut c)?
+    if arg is .Some(ae) {
+        compile_expr(mut c, mut vm, ae, val_r)?
+    } else {
+        let _ = emit(mut c, .LoadUndef { dst: val_r })
+    }
+    let fi = c.fns.len() - 1
+    let in_ag = c.fns[fi].in_async_gen
+
+    if delegate {
+        // `yield* iterable`: if `iterable` has `.next` (generator/iterator), forward `.next(received)` and capture final `step.value`!
+        let iter_r = alloc_reg(mut c)?
+        let next_fn_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .IterInit { dst: iter_r, obj: val_r })
+        let gic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst: next_fn_r, obj: iter_r, atom: vein_core.ATOM_NEXT, ic: gic })
+        let fallback_j = emit_jump(mut c, .JumpIfNullish { cond: next_fn_r, target: 0 })
+
+        // Iterator protocol path (`step = iter.next(received)`): preserves return value of inner generator!
+        let recv_r = alloc_reg(mut c)?
+        let step_r = alloc_reg(mut c)?
+        let done_r = alloc_reg(mut c)?
+        let step_val_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .LoadUndef { dst: recv_r })
+        let iter_loop_pc = cur_pc(c)
+        let call_ic = alloc_ic(mut c)
+        let _ = emit(mut c, .CallMethod { dst: step_r, obj: iter_r, atom: vein_core.ATOM_NEXT, arg_base: recv_r, argc: 1, ic: call_ic })
+        let dic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst: done_r, obj: step_r, atom: vein_core.ATOM_DONE, ic: dic })
+        let vic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst: step_val_r, obj: step_r, atom: vein_core.ATOM_VALUE, ic: vic })
+        let iter_done_j = emit_jump(mut c, .JumpIfTrue { cond: done_r, target: 0 })
+        if in_ag {
+            let pair_base = alloc_regs(mut c, 2)?
+            let arr_r = alloc_reg(mut c)?
+            let _ = emit(mut c, .LoadInt { dst: pair_base, val: 1 })
+            let _ = emit(mut c, .Move { dst: pair_base + 1, src: step_val_r })
+            let _ = emit(mut c, .NewArr { dst: arr_r, start: pair_base, count: 2 })
+            let _ = emit(mut c, .Yield { dst: recv_r, val: arr_r })
+            free_to(mut c, pair_base)
+        } else {
+            let _ = emit(mut c, .Yield { dst: recv_r, val: step_val_r })
+        }
+        let _ = emit(mut c, .Jump { target: iter_loop_pc })
+        patch_jump_here(mut c, iter_done_j)
+        let _ = emit(mut c, .Move { dst, src: step_val_r })
+        let finish_j = emit_jump(mut c, .Jump { target: 0 })
+
+        // Fast built-in sequence fallback (e.g. `yield* [2, 3]` or `yield* "ab"`)
+        patch_jump_here(mut c, fallback_j)
+        let item_r = alloc_reg(mut c)?
+        let loop_pc = cur_pc(c)
+        let done_j = emit_jump(mut c, .IterNext { dst: item_r, iter: iter_r, done_target: 0 })
+        if in_ag {
+            let pair_base = alloc_regs(mut c, 2)?
+            let arr_r = alloc_reg(mut c)?
+            let _ = emit(mut c, .LoadInt { dst: pair_base, val: 1 })
+            let _ = emit(mut c, .Move { dst: pair_base + 1, src: item_r })
+            let _ = emit(mut c, .NewArr { dst: arr_r, start: pair_base, count: 2 })
+            let _ = emit(mut c, .Yield { dst, val: arr_r })
+            free_to(mut c, pair_base)
+        } else {
+            let _ = emit(mut c, .Yield { dst, val: item_r })
+        }
+        let _ = emit(mut c, .Jump { target: loop_pc })
+        patch_jump_here(mut c, done_j)
+        let _ = emit(mut c, .LoadUndef { dst })
+        patch_jump_here(mut c, finish_j)
+    } else if in_ag {
+        // Inside lowered `async function*`: yield `[1, yielded_val]` to async-gen pump!
+        let pair_base = alloc_regs(mut c, 2)?
+        let arr_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .LoadInt { dst: pair_base, val: 1 })
+        let _ = emit(mut c, .Move { dst: pair_base + 1, src: val_r })
+        let _ = emit(mut c, .NewArr { dst: arr_r, start: pair_base, count: 2 })
+        let _ = emit(mut c, .Yield { dst, val: arr_r })
+    } else {
+        let _ = emit(mut c, .Yield { dst, val: val_r })
+    }
+    free_to(mut c, mark)
+}
+
+// ============================================================================
+// Destructuring Pattern Assignment (Bindings, Params & Assignment)
+// ============================================================================
+
+/// Assigns `val_reg` into pattern `pid` (either initializing a declaration or performing assignment).
+priv fn compile_pat_assign(
+    mut c: Compiler,
+    mut vm: Vm,
+    pid: vein_js_ast.PatId,
+    val_reg: u16,
+    is_decl: bool,
+    decl_kind: BindingKind,
+) fails { CompileError } {
+    let ptag: u8 = match c.prog.pat(pid).kind {
+        .Ident(_) => 1
+        .Assign { .. } => 2
+        .Array { .. } => 3
+        .Object { .. } => 4
+        .ExprTarget(_) => 5
+    }
+
+    if ptag == 1 {
+        let atom = match c.prog.pat(pid).kind { .Ident(a) => a, _ => vein_core.ATOM_EMPTY }
+        if is_decl {
+            let fi = c.fns.len() - 1
+            if find_local_idx(c, fi, atom) is .Some(lidx) {
+                let reg = c.fns[fi].locals[lidx].reg
+                if reg != val_reg {
+                    let _ = emit(mut c, .Move { dst: reg, src: val_reg })
+                }
+                c.fns[fi].locals[lidx].is_initialized = true
+            } else if c.fns[fi].is_script && decl_kind == .Var {
+                let _ = emit(mut c, .SetGlobal { atom, val: val_reg })
+            } else {
+                let reg = declare_local(mut c, atom, decl_kind, true)?
+                if reg != val_reg {
+                    let _ = emit(mut c, .Move { dst: reg, src: val_reg })
+                }
+            }
+        } else {
+            emit_set_var(mut c, mut vm, atom, val_reg)?
+        }
+        return
+    }
+
+    if ptag == 2 {
+        let (left, right) = match c.prog.pat(pid).kind {
+            .Assign { left, right } => (left, right)
+            _ => (pid, vein_js_ast.ExprId { raw: 0 })
+        }
+        let inferred: Option<vein_core.AtomId> = match c.prog.pat(left).kind {
+            .Ident(a) => .Some(a)
+            _ => .None
+        }
+        let mark = reg_mark(c)
+        let eff_r = alloc_reg(mut c)?
+        let undef_r = alloc_reg(mut c)?
+        let cmp_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .Move { dst: eff_r, src: val_reg })
+        let _ = emit(mut c, .LoadUndef { dst: undef_r })
+        let _ = emit(mut c, .StrictEq { dst: cmp_r, lhs: eff_r, rhs: undef_r })
+        let skip_def = emit_jump(mut c, .JumpIfFalse { cond: cmp_r, target: 0 })
+        compile_expr_named(mut c, mut vm, right, eff_r, inferred)?
+        patch_jump_here(mut c, skip_def)
+        compile_pat_assign(mut c, mut vm, left, eff_r, is_decl, decl_kind)?
+        free_to(mut c, mark)
+        return
+    }
+
+    if ptag == 3 {
+        let (elems, rest): (Vec<Option<vein_js_ast.PatId>>, Option<vein_js_ast.PatId>) = match c.prog.pat(pid).kind {
+            .Array { elems, rest } => (elems.clone(), rest)
+            _ => (Vec.new(), .None)
+        }
+        let mark = reg_mark(c)
+        let iter_r = alloc_reg(mut c)?
+        let elem_r = alloc_reg(mut c)?
+        let done_flag_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .LoadFalse { dst: done_flag_r })
+        let _ = emit(mut c, .IterInit { dst: iter_r, obj: val_reg })
+        for i in 0..elems.len() {
+            let already_done_j = emit_jump(mut c, .JumpIfTrue { cond: done_flag_r, target: 0 })
+            let done_j = emit_jump(mut c, .IterNext { dst: elem_r, iter: iter_r, done_target: 0 })
+            let got_j = emit_jump(mut c, .Jump { target: 0 })
+            patch_jump_here(mut c, done_j)
+            let _ = emit(mut c, .LoadTrue { dst: done_flag_r })
+            patch_jump_here(mut c, already_done_j)
+            let _ = emit(mut c, .LoadUndef { dst: elem_r })
+            patch_jump_here(mut c, got_j)
+            if elems[i] is .Some(epid) {
+                compile_pat_assign(mut c, mut vm, epid, elem_r, is_decl, decl_kind)?
+            }
+        }
+        if rest is .Some(rpid) {
+            let arr_r = alloc_reg(mut c)?
+            let idx_r = alloc_reg(mut c)?
+            let _ = emit(mut c, .NewArr { dst: arr_r, start: idx_r, count: 0 })
+            let _ = emit(mut c, .LoadInt { dst: idx_r, val: 0 })
+            let skip_rest_j = emit_jump(mut c, .JumpIfTrue { cond: done_flag_r, target: 0 })
+            let loop_pc = cur_pc(c)
+            let done_j = emit_jump(mut c, .IterNext { dst: elem_r, iter: iter_r, done_target: 0 })
+            let _ = emit(mut c, .SetElem { obj: arr_r, key: idx_r, val: elem_r })
+            let _ = emit(mut c, .Inc { reg: idx_r })
+            let _ = emit(mut c, .Jump { target: loop_pc })
+            patch_jump_here(mut c, done_j)
+            patch_jump_here(mut c, skip_rest_j)
+            compile_pat_assign(mut c, mut vm, rpid, arr_r, is_decl, decl_kind)?
+        } else {
+            // ECMA-262 IteratorClose: if iterator was not exhausted, call `iter.return()`!
+            let skip_close_j = emit_jump(mut c, .JumpIfTrue { cond: done_flag_r, target: 0 })
+            emit_iterator_close(mut c, mut vm, iter_r)?
+            patch_jump_here(mut c, skip_close_j)
+        }
+        free_to(mut c, mark)
+        return
+    }
+
+    if ptag == 4 {
+        let (props, rest): (Vec<vein_js_ast.ObjPatProp>, Option<vein_js_ast.PatId>) = match c.prog.pat(pid).kind {
+            .Object { props, rest } => (props.clone(), rest)
+            _ => (Vec.new(), .None)
+        }
+        let mark = reg_mark(c)
+        let prop_r = alloc_reg(mut c)?
+        let excluded_atoms: Vec<vein_core.AtomId> = Vec.new()
+        let excluded_regs: Vec<u16> = Vec.new()
+
+        for i in 0..props.len() {
+            let pr = props[i]
+            if prop_key_static_atom(mut vm, pr.key) is .Some(atom) {
+                let ic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst: prop_r, obj: val_reg, atom, ic })
+                if rest is .Some(_) {
+                    excluded_atoms.push(atom)
+                }
+                compile_pat_assign(mut c, mut vm, pr.value, prop_r, is_decl, decl_kind)?
+            } else if pr.key is .Computed(ke) {
+                let kr = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, ke, kr)?
+                let _ = emit(mut c, .GetElem { dst: prop_r, obj: val_reg, key: kr })
+                if rest is .Some(_) {
+                    excluded_regs.push(kr)
+                }
+                compile_pat_assign(mut c, mut vm, pr.value, prop_r, is_decl, decl_kind)?
+            }
+        }
+        if rest is .Some(rpid) {
+            let rest_r = alloc_reg(mut c)?
+            let tmp_del = alloc_reg(mut c)?
+            let _ = emit(mut c, .NewObj { dst: rest_r })
+            let _ = emit(mut c, .ObjectCopyDataProps { dst: rest_r, src: val_reg })
+            for i in 0..excluded_atoms.len() {
+                let _ = emit(mut c, .DelProp { dst: tmp_del, obj: rest_r, atom: excluded_atoms[i] })
+            }
+            for i in 0..excluded_regs.len() {
+                let _ = emit(mut c, .DelElem { dst: tmp_del, obj: rest_r, key: excluded_regs[i] })
+            }
+            compile_pat_assign(mut c, mut vm, rpid, rest_r, is_decl, decl_kind)?
+        }
+        free_to(mut c, mark)
+        return
+    }
+
+    if ptag == 5 {
+        let target_eid = match c.prog.pat(pid).kind { .ExprTarget(e) => e, _ => vein_js_ast.ExprId { raw: 0 } }
+        let mem_opt: Option<(vein_js_ast.ExprId, vein_js_ast.MemberProp)> = match c.prog.expr(target_eid).kind {
+            .Member { object, property, optional: _ } => .Some((object, property))
+            _ => .None
+        }
+        if mem_opt is .Some(pair) {
+            let mark = reg_mark(c)
+            let obj_r = alloc_reg(mut c)?
+            compile_expr(mut c, mut vm, pair.0, obj_r)?
+            match pair.1 {
+                .Ident(atom) => {
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .SetPropIC { obj: obj_r, atom, val: val_reg, ic })
+                }
+                .Private(atom) => {
+                    let patom = private_prop_atom(mut vm, atom)
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .SetPropIC { obj: obj_r, atom: patom, val: val_reg, ic })
+                }
+                .Computed(ke) => {
+                    let kr = alloc_reg(mut c)?
+                    compile_expr(mut c, mut vm, ke, kr)?
+                    let _ = emit(mut c, .SetElem { obj: obj_r, key: kr, val: val_reg })
+                }
+            }
+            free_to(mut c, mark)
+        }
+    }
+}
+
+// ============================================================================
+// Function & Class Compilation
+// ============================================================================
+
+/// Invokes `super(...args)` preserving `new.target.prototype` BEFORE the base constructor body runs!
+/// - For JS class constructors (marked with non-enumerable `__vein_is_cls__`), reuses `raw_this_reg`
+///   (already allocated with `new.target.prototype` by `new Sub(...)`) via `CallSpread`, supporting
+///   arbitrarily deep hierarchies (`C extends B extends A` calling overridden methods during `B`'s ctor!).
+/// - For native/builtin constructors (`extends Array`, `extends Error`, etc.), uses `ConstructSpread`
+///   followed by `Object.setPrototypeOf(res, new.target.prototype)`.
+priv fn emit_super_construct(
+    mut c: Compiler,
+    mut vm: Vm,
+    super_ctor_r: u16,
+    args_arr: u16,
+    dst: u16,
+) fails { CompileError } {
+    let fi = c.fns.len() - 1
+    let mark = reg_mark(c)
+    let is_cls_r = alloc_reg(mut c)?
+    let cls_tag_atom = vm.atoms.intern("__vein_is_cls__")
+    let gic = alloc_ic(mut c)
+    let _ = emit(mut c, .GetPropIC { dst: is_cls_r, obj: super_ctor_r, atom: cls_tag_atom, ic: gic })
+    let builtin_path_j = emit_jump(mut c, .JumpIfFalse { cond: is_cls_r, target: 0 })
+
+    // JS class constructor fast path: pass `raw_this_reg` (already has `new.target.prototype`!)
+    // Also mark `raw_this_reg.__vein_ctor_ok__`? Even cleaner: check `LoadNewTarget` or pass `raw_this` via CallSpread!
+    // Wait: inside the super class constructor, `LoadNewTarget` is `undefined` during `CallSpread`, so
+    // `compile_class_ctor` checks `LoadNewTarget` OR `raw_this instanceof Super` — wait: even simpler,
+    // `is_cls_r` holds the super constructor's internal `__vein_ctor_body__` function (which skips the
+    // `new.target` guard because ONLY `super(...)` calls it!).
+    let raw_this = match c.fns[fi].raw_this_reg {
+        .Some(r) => r
+        .None => {
+            let r = alloc_reg(mut c)?
+            let _ = emit(mut c, .LoadThis { dst: r })
+            r
+        }
+    }
+    let ret_r = alloc_reg(mut c)?
+    let _ = emit(mut c, .CallSpread { dst: ret_r, callee: is_cls_r, this_reg: raw_this, args_arr })
+    // Per ECMA-262: if super constructor returned an object, use it; otherwise use `raw_this`!
+    let typeof_r = alloc_reg(mut c)?
+    let obj_tag_r = alloc_reg(mut c)?
+    let is_obj_r = alloc_reg(mut c)?
+    let _ = emit(mut c, .TypeOf { dst: typeof_r, src: ret_r })
+    let oidx = add_const(mut c, JsValue.from_str(vm.alloc_string("object")))
+    let _ = emit(mut c, .LoadConst { dst: obj_tag_r, idx: oidx })
+    let _ = emit(mut c, .StrictEq { dst: is_obj_r, lhs: typeof_r, rhs: obj_tag_r })
+    let use_raw_j = emit_jump(mut c, .JumpIfFalse { cond: is_obj_r, target: 0 })
+    let use_raw2_j = emit_jump(mut c, .JumpIfNullish { cond: ret_r, target: 0 })
+    let _ = emit(mut c, .Move { dst, src: ret_r })
+    let after_cls_j = emit_jump(mut c, .Jump { target: 0 })
+    patch_jump_here(mut c, use_raw_j)
+    patch_jump_here(mut c, use_raw2_j)
+    let _ = emit(mut c, .Move { dst, src: raw_this })
+    let done_j = emit_jump(mut c, .Jump { target: 0 })
+
+    // Native/builtin constructor path (`extends Array`, `extends Error`, custom function ctors):
+    patch_jump_here(mut c, builtin_path_j)
+    let _ = emit(mut c, .ConstructSpread { dst, callee: super_ctor_r, args_arr })
+    emit_set_derived_proto(mut c, mut vm, dst)?
+
+    patch_jump_here(mut c, after_cls_j)
+    patch_jump_here(mut c, done_j)
+    free_to(mut c, mark)
+}
+
+/// Sets prototype of `obj_r` to `new.target.prototype` for derived class constructors (`extends Array`/`Error`).
+priv fn emit_set_derived_proto(mut c: Compiler, mut vm: Vm, obj_r: u16) fails { CompileError } {
+    let mark = reg_mark(c)
+    let nt_r = alloc_reg(mut c)?
+    let proto_r = alloc_reg(mut c)?
+    let _ = emit(mut c, .LoadNewTarget { dst: nt_r })
+    let skip_j = emit_jump(mut c, .JumpIfNullish { cond: nt_r, target: 0 })
+    let pic = alloc_ic(mut c)
+    let _ = emit(mut c, .GetPropIC { dst: proto_r, obj: nt_r, atom: vein_core.ATOM_PROTOTYPE, ic: pic })
+    let skip2_j = emit_jump(mut c, .JumpIfNullish { cond: proto_r, target: 0 })
+    let obj_ctor = alloc_reg(mut c)?
+    let arg_base = alloc_regs(mut c, 2)?
+    let discard = alloc_reg(mut c)?
+    let object_atom = vm.atoms.intern("Object")
+    let set_proto_atom = vm.atoms.intern("setPrototypeOf")
+    let _ = emit(mut c, .GetGlobal { dst: obj_ctor, atom: object_atom })
+    let _ = emit(mut c, .Move { dst: arg_base, src: obj_r })
+    let _ = emit(mut c, .Move { dst: arg_base + 1, src: proto_r })
+    let cic = alloc_ic(mut c)
+    let _ = emit(mut c, .CallMethod { dst: discard, obj: obj_ctor, atom: set_proto_atom, arg_base, argc: 2, ic: cic })
+    patch_jump_here(mut c, skip2_j)
+    patch_jump_here(mut c, skip_j)
+    free_to(mut c, mark)
+}
+
+/// Checks if a function body references `arguments` (without descending into nested non-arrow functions).
+priv fn body_references_arguments(prog: vein_js_ast.Program, body: vein_js_ast.FuncBody) -> bool {
+    let sstack: Vec<vein_js_ast.StmtId> = Vec.new()
+    let estack: Vec<vein_js_ast.ExprId> = Vec.new()
+    match body {
+        .Expr(e) => estack.push(e)
+        .Block(bid) => {
+            let bs = prog.block(bid).stmts
+            for i in 0..bs.len() { sstack.push(bs[i]) }
+        }
+    }
+    while sstack.len() > 0 || estack.len() > 0 {
+        if sstack.len() > 0 {
+            let last = sstack.len() - 1
+            let sid = sstack[last]
+            sstack.truncate(last)
+            match prog.stmt(sid).kind {
+                .Block(bid) => {
+                    let bs = prog.block(bid).stmts
+                    for i in 0..bs.len() { sstack.push(bs[i]) }
+                }
+                .ExprStmt(e) => estack.push(e)
+                .VarDecl { kind: _, decls } => {
+                    for i in 0..decls.len() {
+                        if decls[i].init is .Some(e) { estack.push(e) }
+                    }
+                }
+                .If { cond, consequent, alternate } => {
+                    estack.push(cond)
+                    sstack.push(consequent)
+                    if alternate is .Some(a) { sstack.push(a) }
+                }
+                .Switch { discriminant, cases } => {
+                    estack.push(discriminant)
+                    for i in 0..cases.len() {
+                        if cases[i].cond is .Some(ce) { estack.push(ce) }
+                        let cs = cases[i].consequent
+                        for j in 0..cs.len() { sstack.push(cs[j]) }
+                    }
+                }
+                .For { init, cond, update, body: fb } => {
+                    if init is .Some(fi) {
+                        match fi {
+                            .Expr(e) => estack.push(e)
+                            .VarDecl { kind: _, decls } => {
+                                for i in 0..decls.len() {
+                                    if decls[i].init is .Some(e) { estack.push(e) }
+                                }
+                            }
+                        }
+                    }
+                    if cond is .Some(e) { estack.push(e) }
+                    if update is .Some(e) { estack.push(e) }
+                    sstack.push(fb)
+                }
+                .ForIn { left: _, right, body: fb } => { estack.push(right); sstack.push(fb) }
+                .ForOf { is_await: _, left: _, right, body: fb } => { estack.push(right); sstack.push(fb) }
+                .While { cond, body: fb } => { estack.push(cond); sstack.push(fb) }
+                .DoWhile { body: fb, cond } => { estack.push(cond); sstack.push(fb) }
+                .Return(arg) => if arg is .Some(e) { estack.push(e) }
+                .Throw(e) => estack.push(e)
+                .Try { block, handler, finalizer } => {
+                    let bs = prog.block(block).stmts
+                    for i in 0..bs.len() { sstack.push(bs[i]) }
+                    if handler is .Some(h) {
+                        let hs = prog.block(h.body).stmts
+                        for i in 0..hs.len() { sstack.push(hs[i]) }
+                    }
+                    if finalizer is .Some(fb) {
+                        let fs = prog.block(fb).stmts
+                        for i in 0..fs.len() { sstack.push(fs[i]) }
+                    }
+                }
+                .With { object, body: fb } => { estack.push(object); sstack.push(fb) }
+                .Labeled { label: _, body: fb } => sstack.push(fb)
+                _ => ()
+            }
+        } else {
+            let last = estack.len() - 1
+            let eid = estack[last]
+            estack.truncate(last)
+            match prog.expr(eid).kind {
+                .Ident(a) => if a == vein_core.ATOM_ARGUMENTS { return true }
+                .ArrowFn(fid) => {
+                    // Arrow functions inherit enclosing `arguments`!
+                    match prog.func(fid).body {
+                        .Expr(e) => estack.push(e)
+                        .Block(bid) => {
+                            let bs = prog.block(bid).stmts
+                            for i in 0..bs.len() { sstack.push(bs[i]) }
+                        }
+                    }
+                }
+                .ArrayLit(elems) => {
+                    for i in 0..elems.len() {
+                        match elems[i] { .Expr(e) | .Spread(e) => estack.push(e), .Hole => () }
+                    }
+                }
+                .ObjectLit(props) => {
+                    for i in 0..props.len() {
+                        match props[i] {
+                            .Prop { key: _, value, shorthand: _, span: _ } => estack.push(value)
+                            .Spread { arg, span: _ } => estack.push(arg)
+                            _ => ()
+                        }
+                    }
+                }
+                .Unary { op: _, arg } => estack.push(arg)
+                .Update { op: _, arg, prefix: _ } => estack.push(arg)
+                .Binary { op: _, left, right } => { estack.push(left); estack.push(right) }
+                .Logical { op: _, left, right } => { estack.push(left); estack.push(right) }
+                .Assign { op: _, target, value } => {
+                    if target is .Expr(te) { estack.push(te) }
+                    estack.push(value)
+                }
+                .Conditional { cond, consequent, alternate } => {
+                    estack.push(cond); estack.push(consequent); estack.push(alternate)
+                }
+                .Sequence(xs) => for i in 0..xs.len() { estack.push(xs[i]) }
+                .Member { object, property, optional: _ } => {
+                    estack.push(object)
+                    if property is .Computed(ke) { estack.push(ke) }
+                }
+                .Call { callee, args, optional: _ } => {
+                    estack.push(callee)
+                    for i in 0..args.len() {
+                        match args[i] { .Expr(e) | .Spread(e) => estack.push(e) }
+                    }
+                }
+                .New { callee, args } => {
+                    estack.push(callee)
+                    for i in 0..args.len() {
+                        match args[i] { .Expr(e) | .Spread(e) => estack.push(e) }
+                    }
+                }
+                .OptionalChain(e) => estack.push(e)
+                .TemplateLit { quasis: _, exprs } => for i in 0..exprs.len() { estack.push(exprs[i]) }
+                .TaggedTemplate { tag, quasis: _, exprs } => {
+                    estack.push(tag)
+                    for i in 0..exprs.len() { estack.push(exprs[i]) }
+                }
+                .Yield { arg, delegate: _ } => if arg is .Some(e) { estack.push(e) }
+                .Await(e) => estack.push(e)
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+/// Compiles a `vein_js_ast.FuncId` into a `FunctionProto` registered on `vm`.
+priv fn compile_function(
+    mut c: Compiler,
+    mut vm: Vm,
+    fid: vein_js_ast.FuncId,
+    fallback_name: Option<vein_core.AtomId>,
+) -> ProtoId fails { CompileError } {
+    compile_function_with_fields(mut c, mut vm, fid, fallback_name, Vec.new(), .None, false, false)?
+}
+
+/// Builds the async `next(v)` method proto for an async generator object holding `gen_atom` in its enclosing scope.
+priv fn compile_async_gen_next_method(
+    mut c: Compiler,
+    mut vm: Vm,
+    gen_atom: vein_core.AtomId,
+    is_strict: bool,
+) -> ProtoId fails { CompileError } {
+    let next_name = vein_core.ATOM_NEXT
+    c.fns.push(fn_compiler_new(next_name, 1, 1, false, false, is_strict, true, false, false))
+    let fi = c.fns.len() - 1
+    // Register 0 is `v` (input argument to `.next(v)`)
+    let arg_r = alloc_reg(mut c)?
+    let _ = emit(mut c, .Move { dst: arg_r, src: 0 })
+    let gen_r = alloc_reg(mut c)?
+    emit_get_var(mut c, mut vm, gen_atom, gen_r)?
+
+    let step_r = alloc_reg(mut c)?
+    let done_r = alloc_reg(mut c)?
+    let val_r = alloc_reg(mut c)?
+    let tag_r = alloc_reg(mut c)?
+    let zero_r = alloc_reg(mut c)?
+    let one_r = alloc_reg(mut c)?
+    let cmp_r = alloc_reg(mut c)?
+    let payload_r = alloc_reg(mut c)?
+    let res_obj = alloc_reg(mut c)?
+    let _ = emit(mut c, .LoadInt { dst: zero_r, val: 0 })
+    let _ = emit(mut c, .LoadInt { dst: one_r, val: 1 })
+
+    let loop_pc = cur_pc(c)
+    let call_ic = alloc_ic(mut c)
+    let _ = emit(mut c, .CallMethod { dst: step_r, obj: gen_r, atom: vein_core.ATOM_NEXT, arg_base: arg_r, argc: 1, ic: call_ic })
+    let dic = alloc_ic(mut c)
+    let _ = emit(mut c, .GetPropIC { dst: done_r, obj: step_r, atom: vein_core.ATOM_DONE, ic: dic })
+    let vic = alloc_ic(mut c)
+    let _ = emit(mut c, .GetPropIC { dst: val_r, obj: step_r, atom: vein_core.ATOM_VALUE, ic: vic })
+
+    let not_done_j = emit_jump(mut c, .JumpIfFalse { cond: done_r, target: 0 })
+    // Completed: return `{ value: val_r, done: true }`
+    let _ = emit(mut c, .NewObj { dst: res_obj })
+    let ic_v1 = alloc_ic(mut c)
+    let _ = emit(mut c, .SetPropIC { obj: res_obj, atom: vein_core.ATOM_VALUE, val: val_r, ic: ic_v1 })
+    let _ = emit(mut c, .LoadTrue { dst: cmp_r })
+    let ic_d1 = alloc_ic(mut c)
+    let _ = emit(mut c, .SetPropIC { obj: res_obj, atom: vein_core.ATOM_DONE, val: cmp_r, ic: ic_d1 })
+    let _ = emit(mut c, .Return { src: res_obj })
+
+    patch_jump_here(mut c, not_done_j)
+    // Check `val_r[0] === 0` (await) vs `1` (yield)
+    let _ = emit(mut c, .GetElem { dst: tag_r, obj: val_r, key: zero_r })
+    let _ = emit(mut c, .GetElem { dst: payload_r, obj: val_r, key: one_r })
+    let _ = emit(mut c, .StrictEq { dst: cmp_r, lhs: tag_r, rhs: zero_r })
+    let is_yield_j = emit_jump(mut c, .JumpIfFalse { cond: cmp_r, target: 0 })
+
+    // AWAIT step: `arg_r = await payload_r`, continue pumping!
+    let _ = emit(mut c, .Await { dst: arg_r, val: payload_r })
+    let _ = emit(mut c, .Jump { target: loop_pc })
+
+    // YIELD step: `resolved = await payload_r`, return `{ value: resolved, done: false }`
+    patch_jump_here(mut c, is_yield_j)
+    let _ = emit(mut c, .Await { dst: payload_r, val: payload_r })
+    let _ = emit(mut c, .NewObj { dst: res_obj })
+    let ic_v2 = alloc_ic(mut c)
+    let _ = emit(mut c, .SetPropIC { obj: res_obj, atom: vein_core.ATOM_VALUE, val: payload_r, ic: ic_v2 })
+    let _ = emit(mut c, .LoadFalse { dst: cmp_r })
+    let ic_d2 = alloc_ic(mut c)
+    let _ = emit(mut c, .SetPropIC { obj: res_obj, atom: vein_core.ATOM_DONE, val: cmp_r, ic: ic_d2 })
+    let _ = emit(mut c, .Return { src: res_obj })
+
+    let reg_count = c.fns[fi].max_reg
+    c.fns[fi].proto.reg_count = reg_count
+    let proto = std.mem.replace(mut c.fns[fi].proto, FunctionProto.new(vein_core.ATOM_EMPTY, 0, 0))
+    c.fns.truncate(fi)
+    vm.add_proto(move proto)
+}
+
+priv fn compile_function_with_fields(
+    mut c: Compiler,
+    mut vm: Vm,
+    fid: vein_js_ast.FuncId,
+    fallback_name: Option<vein_core.AtomId>,
+    instance_fields: Vec<(vein_js_ast.PropKey, Option<vein_js_ast.ExprId>)>,
+    super_ctor_atom: Option<vein_core.AtomId>,
+    is_class_ctor: bool,
+    require_new: bool,
+) -> ProtoId fails { CompileError } {
+    let fdata = c.prog.func(fid)
+    let fn_name: vein_core.AtomId = match fdata.name {
+        .Some(a) => a
+        .None => match fallback_name {
+            .Some(a) => a
+            .None => vein_core.ATOM_EMPTY
+        }
+    }
+    let param_ids = fdata.params.clone()
+    let body = fdata.body
+    let is_async = fdata.is_async
+    let is_gen = fdata.is_generator
+    let is_arrow = fdata.is_arrow
+    let has_simple_params = fdata.has_simple_params
+    let is_strict = fdata.is_strict || c.fns[c.fns.len() - 1].is_strict
+
+    // Count positional (non-rest) parameter slots (`0..pos_count`) AND ECMA-262 `fn.length` (strictly before first default/rest)!
+    let pos_count: u16 = 0
+    let fn_length: u16 = 0
+    let seen_default = false
+    for i in 0..param_ids.len() {
+        let pm = c.prog.param(param_ids[i])
+        if pm.is_rest {
+            seen_default = true
+        } else {
+            if !seen_default {
+                if c.prog.pat(pm.pat).kind is .Assign { .. } {
+                    seen_default = true
+                } else {
+                    fn_length += 1
+                }
+            }
+            pos_count += 1
+        }
+    }
+
+    // Async generator (`async function*`): lower into wrapper returning `{ next: async (v) => ... }`!
+    if is_async && is_gen {
+        c.fns.push(fn_compiler_new(fn_name, fn_length, 0, false, false, is_strict, false, false, false))
+        let wfi = c.fns.len() - 1
+        // Compile inner sync generator directly inside wrapper so upvalues chain automatically!
+        let inner_proto = compile_function_inner(
+            mut c, mut vm, fn_name, fn_length, pos_count, param_ids, body,
+            is_strict, false, true, false, true, has_simple_params,
+            Vec.new(), .None, false, false,
+        )?
+        let gen_atom = vm.atoms.intern("__vein_agen__")
+        let inner_fn_r = alloc_reg(mut c)?
+        let this_r = alloc_reg(mut c)?
+        let args_r = alloc_reg(mut c)?
+        let gen_r = declare_local(mut c, gen_atom, .Const, true)?
+        let _ = emit(mut c, .NewClosure { dst: inner_fn_r, proto: inner_proto })
+        let _ = emit(mut c, .LoadThis { dst: this_r })
+        let _ = emit(mut c, .LoadRest { dst: args_r, start_idx: 0 })
+        let _ = emit(mut c, .CallSpread { dst: gen_r, callee: inner_fn_r, this_reg: this_r, args_arr: args_r })
+
+        let next_proto = compile_async_gen_next_method(mut c, mut vm, gen_atom, is_strict)?
+        let obj_r = alloc_reg(mut c)?
+        let next_fn_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .NewObj { dst: obj_r })
+        let _ = emit(mut c, .NewClosure { dst: next_fn_r, proto: next_proto })
+        let ic = alloc_ic(mut c)
+        let _ = emit(mut c, .SetPropIC { obj: obj_r, atom: vein_core.ATOM_NEXT, val: next_fn_r, ic })
+        let _ = emit(mut c, .Return { src: obj_r })
+
+        let reg_count = c.fns[wfi].max_reg
+        c.fns[wfi].proto.reg_count = reg_count
+        let proto = std.mem.replace(mut c.fns[wfi].proto, FunctionProto.new(vein_core.ATOM_EMPTY, 0, 0))
+        c.fns.truncate(wfi)
+        return vm.add_proto(move proto)
+    }
+
+    compile_function_inner(
+        mut c, mut vm, fn_name, fn_length, pos_count, param_ids, body,
+        is_strict, is_async, is_gen, is_arrow, false, has_simple_params,
+        instance_fields, super_ctor_atom, is_class_ctor, require_new,
+    )?
+}
+
+priv fn compile_function_inner(
+    mut c: Compiler,
+    mut vm: Vm,
+    fn_name: vein_core.AtomId,
+    fn_length: u16,
+    pos_count: u16,
+    param_ids: Vec<vein_js_ast.ParamId>,
+    body: vein_js_ast.FuncBody,
+    is_strict: bool,
+    is_async: bool,
+    is_gen: bool,
+    is_arrow: bool,
+    in_async_gen: bool,
+    has_simple_params: bool,
+    instance_fields: Vec<(vein_js_ast.PropKey, Option<vein_js_ast.ExprId>)>,
+    super_ctor_atom: Option<vein_core.AtomId>,
+    is_class_ctor: bool,
+    require_new: bool,
+) -> ProtoId fails { CompileError } {
+    let is_derived = is_class_ctor && super_ctor_atom is .Some(_)
+    c.fns.push(fn_compiler_new(fn_name, fn_length, pos_count, false, false, is_strict, is_async, is_gen, is_arrow))
+    let fi = c.fns.len() - 1
+    c.fns[fi].super_ctor_atom = super_ctor_atom
+    c.fns[fi].is_derived_ctor = is_derived
+    c.fns[fi].in_async_gen = in_async_gen
+    if is_derived {
+        c.fns[fi].derived_fields = instance_fields.clone()
+    }
+
+    // Class constructors MUST be invoked with `new` (skipped for internal super-entry variant)!
+    if require_new {
+        let nt_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .LoadNewTarget { dst: nt_r })
+        let need_new_j = emit_jump(mut c, .JumpIfNullish { cond: nt_r, target: 0 })
+        let ok_j = emit_jump(mut c, .Jump { target: 0 })
+        patch_jump_here(mut c, need_new_j)
+        emit_throw_ctor_requires_new(mut c, mut vm)?
+        patch_jump_here(mut c, ok_j)
+        free_to(mut c, nt_r)
+    }
+
+    // Capture `this` into a hidden local for non-arrow functions so nested arrows can capture it via upvalues!
+    if !is_arrow {
+        let this_atom = vm.atoms.intern("__vein_this__")
+        if is_derived {
+            // Save incoming `raw_this` (already carrying `new.target.prototype`!) for `super(...)` forwarding,
+            // while keeping visible `this` in TDZ (`JS_EMPTY`) until `super()` executes!
+            let raw_atom = vm.atoms.intern("__vein_raw_this__")
+            let rr = declare_local(mut c, raw_atom, .Const, true)?
+            let _ = emit(mut c, .LoadThis { dst: rr })
+            c.fns[fi].raw_this_reg = .Some(rr)
+
+            let tr = declare_local(mut c, this_atom, .Let, false)?
+            let eidx = add_const(mut c, JS_EMPTY)
+            let _ = emit(mut c, .LoadConst { dst: tr, idx: eidx })
+            c.fns[fi].this_reg = .Some(tr)
+        } else {
+            let tr = declare_local(mut c, this_atom, .Const, true)?
+            let _ = emit(mut c, .LoadThis { dst: tr })
+            // Sloppy mode non-arrow function: null/undefined `this` defaults to `globalThis`!
+            if !is_strict {
+                let is_nullish_j = emit_jump(mut c, .JumpIfNullish { cond: tr, target: 0 })
+                let ok_this_j = emit_jump(mut c, .Jump { target: 0 })
+                patch_jump_here(mut c, is_nullish_j)
+                let _ = emit(mut c, .GetGlobal { dst: tr, atom: vein_core.ATOM_GLOBAL_THIS })
+                patch_jump_here(mut c, ok_this_j)
+            }
+            c.fns[fi].this_reg = .Some(tr)
+        }
+    }
+
+    // Cache `arguments` object once if referenced in non-arrow function (enables `arguments === arguments` + sloppy mapping!)
+    if !is_arrow && body_references_arguments(c.prog, body) {
+        let args_atom = vm.atoms.intern("__vein_args__")
+        let ar = declare_local(mut c, args_atom, .Const, true)?
+        let _ = emit(mut c, .LoadArgs { dst: ar })
+        c.fns[fi].args_reg = .Some(ar)
+        if !is_strict && has_simple_params && pos_count > 0 {
+            c.fns[fi].has_mapped_args = true
+        }
+    }
+
+    // Bind formal parameters left-to-right:
+    // - Simple ident params live directly in registers `0..pos_count`.
+    // - Complex/default params pre-declare with TDZ (`false`) so `function(a = b, b = 1)` throws ReferenceError,
+    //   and evaluate default expressions strictly left-to-right!
+    let slot: u16 = 0
+    for i in 0..param_ids.len() {
+        let pm = c.prog.param(param_ids[i])
+        if pm.is_rest {
+            predeclare_pat_locals(mut c, pm.pat, .Param, false)?
+            let rest_r = alloc_reg(mut c)?
+            let _ = emit(mut c, .LoadRest { dst: rest_r, start_idx: slot })
+            compile_pat_assign(mut c, mut vm, pm.pat, rest_r, true, .Param)?
+            free_to(mut c, rest_r)
+        } else {
+            match c.prog.pat(pm.pat).kind {
+                .Ident(atom) => {
+                    declare_local_at(mut c, atom, slot, .Param, true)
+                }
+                _ => {
+                    predeclare_pat_locals(mut c, pm.pat, .Param, false)?
+                    compile_pat_assign(mut c, mut vm, pm.pat, slot, true, .Param)?
+                }
+            }
+            slot += 1
+        }
+    }
+
+    // Inject class instance field initializers at start of constructor body (for base classes)
+    if instance_fields.len() > 0 && !is_derived {
+        emit_instance_fields(mut c, mut vm, instance_fields)?
+    }
+
+    // Compile function body
+    // When `!has_simple_params`, ECMA-262 gives the body a separate var/lexical environment
+    // so `var x = 2` in the body shadows `x` without polluting parameter default closures (`a = () => x`).
+    match body {
+        .Expr(expr_id) => {
+            let ret_r = alloc_reg(mut c)?
+            compile_expr(mut c, mut vm, expr_id, ret_r)?
+            let _ = emit(mut c, .Return { src: ret_r })
+            free_to(mut c, ret_r)
+        }
+        .Block(bid) => {
+            if !has_simple_params {
+                enter_scope(mut c)
+            }
+            let stmts = c.prog.block(bid).stmts.clone()
+            hoist_top_level(mut c, mut vm, stmts, false)?
+            for i in 0..stmts.len() {
+                compile_stmt(mut c, mut vm, stmts[i], false)?
+            }
+            if !has_simple_params {
+                exit_scope(mut c)
+            }
+            let ret_r = alloc_reg(mut c)?
+            if is_derived {
+                // Derived constructor implicitly returns initialized `this` (or throws ReferenceError if super() wasn't called!)
+                compile_this_expr(mut c, mut vm, ret_r)?
+            } else {
+                let _ = emit(mut c, .LoadUndef { dst: ret_r })
+            }
+            let _ = emit(mut c, .Return { src: ret_r })
+            free_to(mut c, ret_r)
+        }
+    }
+
+    let reg_count = c.fns[fi].max_reg
+    c.fns[fi].proto.reg_count = reg_count
+    let proto = std.mem.replace(mut c.fns[fi].proto, FunctionProto.new(vein_core.ATOM_EMPTY, 0, 0))
+    c.fns.truncate(fi)
+    vm.add_proto(move proto)
+}
+
+priv fn emit_instance_fields(
+    mut c: Compiler,
+    mut vm: Vm,
+    fields: Vec<(vein_js_ast.PropKey, Option<vein_js_ast.ExprId>)>,
+) fails { CompileError } {
+    let mark = reg_mark(c)
+    let this_r = alloc_reg(mut c)?
+    let val_r = alloc_reg(mut c)?
+    compile_this_expr(mut c, mut vm, this_r)?
+    for i in 0..fields.len() {
+        let pair = fields[i]
+        if pair.1 is .Some(init_e) {
+            compile_expr(mut c, mut vm, init_e, val_r)?
+        } else {
+            let _ = emit(mut c, .LoadUndef { dst: val_r })
+        }
+        if pair.0 is .Private(pa) {
+            // Private fields are non-enumerable & non-configurable so `Object.keys(inst)` excludes them!
+            let patom = private_prop_atom(mut vm, pa)
+            let kr = alloc_reg(mut c)?
+            let kidx = add_const(mut c, JsValue.from_str(vm.alloc_string_from_atom(patom)))
+            let _ = emit(mut c, .LoadConst { dst: kr, idx: kidx })
+            emit_define_prop_desc(mut c, mut vm, this_r, kr, val_r, true, false, false)?
+            free_to(mut c, kr)
+        } else if prop_key_static_atom(mut vm, pair.0) is .Some(atom) {
+            let ic = alloc_ic(mut c)
+            let _ = emit(mut c, .SetPropIC { obj: this_r, atom, val: val_r, ic })
+        } else if pair.0 is .Computed(ke) {
+            let kr = alloc_reg(mut c)?
+            compile_expr(mut c, mut vm, ke, kr)?
+            let _ = emit(mut c, .SetElem { obj: this_r, key: kr, val: val_r })
+            free_to(mut c, kr)
+        }
+    }
+    free_to(mut c, mark)
+}
+
+/// Compiles a `ClassDecl` or `ClassExpr` into `dst`.
+priv fn compile_class(mut c: Compiler, mut vm: Vm, cid: vein_js_ast.ClassId, dst: u16) fails { CompileError } {
+    compile_class_named(mut c, mut vm, cid, dst, .None)?
+}
+
+priv fn compile_class_named(
+    mut c: Compiler,
+    mut vm: Vm,
+    cid: vein_js_ast.ClassId,
+    dst: u16,
+    fallback_name: Option<vein_core.AtomId>,
+) fails { CompileError } {
+    let cls_name: Option<vein_core.AtomId> = match c.prog.class(cid).name {
+        .Some(a) => .Some(a)
+        .None => fallback_name
+    }
+    let super_class = c.prog.class(cid).super_class
+    let member_count = c.prog.class(cid).members.len()
+
+    enter_scope(mut c)
+    let mark = reg_mark(c)
+
+    // Evaluate optional `extends` clause into a local so derived constructors can capture it via upvalue!
+    let has_super = super_class is .Some(_)
+    let super_r = alloc_reg(mut c)?
+    let super_atom: Option<vein_core.AtomId> = if super_class is .Some(sc_expr) {
+        compile_expr(mut c, mut vm, sc_expr, super_r)?
+        let sa = vm.atoms.intern("__vein_super__")
+        declare_local_at(mut c, sa, super_r, .Const, true)
+        .Some(sa)
+    } else {
+        let _ = emit(mut c, .LoadUndef { dst: super_r })
+        .None
+    }
+
+    // Separate constructor, instance fields, static fields, static blocks, and methods
+    let ctor_fid: Option<vein_js_ast.FuncId> = .None
+    let inst_fields: Vec<(vein_js_ast.PropKey, Option<vein_js_ast.ExprId>)> = Vec.new()
+    for i in 0..member_count {
+        match c.prog.class(cid).members[i] {
+            .Method { key: _, kind, func, is_static, span: _ } => {
+                if !is_static && kind == .Constructor {
+                    ctor_fid = .Some(func)
+                }
+            }
+            .Field { key, value, is_static, span: _ } => {
+                if !is_static {
+                    inst_fields.push((key.clone(), value))
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Compile explicit or synthesized default constructor (plus internal super-entry variant without `new.target` guard!)
+    let ctor_r = alloc_reg(mut c)?
+    let super_entry_r = alloc_reg(mut c)?
+    let ctor_proto = if ctor_fid is .Some(fid) {
+        compile_function_with_fields(mut c, mut vm, fid, cls_name, inst_fields, super_atom, true, true)?
+    } else {
+        compile_default_constructor(mut c, mut vm, cls_name, inst_fields, super_atom, true)?
+    }
+    let super_entry_proto = if ctor_fid is .Some(fid) {
+        compile_function_with_fields(mut c, mut vm, fid, cls_name, inst_fields, super_atom, true, false)?
+    } else {
+        compile_default_constructor(mut c, mut vm, cls_name, inst_fields, super_atom, false)?
+    }
+    let _ = emit(mut c, .NewClosure { dst: ctor_r, proto: ctor_proto })
+    let _ = emit(mut c, .NewClass { dst, ctor: ctor_r, super_cls: super_r, has_super })
+    // Attach non-enumerable `__vein_is_cls__` holding super-entry closure so `super()` in subclasses preserves `new.target.prototype`!
+    let _ = emit(mut c, .NewClosure { dst: super_entry_r, proto: super_entry_proto })
+    let tag_kr = alloc_reg(mut c)?
+    let tag_idx = add_const(mut c, JsValue.from_str(vm.alloc_string("__vein_is_cls__")))
+    let _ = emit(mut c, .LoadConst { dst: tag_kr, idx: tag_idx })
+    emit_define_prop_desc(mut c, mut vm, dst, tag_kr, super_entry_r, false, false, false)?
+    free_to(mut c, tag_kr)
+
+    // Fetch `cls.prototype` for instance methods/accessors
+    let proto_r = alloc_reg(mut c)?
+    let pic = alloc_ic(mut c)
+    let _ = emit(mut c, .GetPropIC { dst: proto_r, obj: dst, atom: vein_core.ATOM_PROTOTYPE, ic: pic })
+
+    // Install methods, getters, setters, static fields, and static blocks
+    let fn_r = alloc_reg(mut c)?
+    for i in 0..member_count {
+        let is_method_tag: u8 = match c.prog.class(cid).members[i] {
+            .Method { .. } => 1
+            .Field { .. } => 2
+            .StaticBlock(_) => 3
+            .Empty(_) => 0
+        }
+        if is_method_tag == 1 {
+            let (mkey, mkind, mfunc, is_static) = match c.prog.class(cid).members[i] {
+                .Method { key, kind, func, is_static, span: _ } => (key.clone(), kind, func, is_static)
+                _ => (vein_js_ast.PropKey.Ident(vein_core.ATOM_EMPTY), vein_js_ast.MethodKind.Method, vein_js_ast.FuncId { raw: 0 }, false)
+            }
+            if !is_static && mkind == .Constructor {
+                continue
+            }
+            let target_r = if is_static { dst } else { proto_r }
+            let home_atom = vm.atoms.intern("__vein_home__")
+            enter_scope(mut c)
+            let home_local_r = declare_local(mut c, home_atom, .Const, true)?
+            let _ = emit(mut c, .Move { dst: home_local_r, src: target_r })
+            if prop_key_static_atom(mut vm, mkey) is .Some(atom) {
+                let mname = if mkind == .Get {
+                    accessor_fn_name(mut vm, "get ", atom)
+                } else if mkind == .Set {
+                    accessor_fn_name(mut vm, "set ", atom)
+                } else {
+                    atom
+                }
+                let mp = compile_function(mut c, mut vm, mfunc, .Some(mname))?
+                let _ = emit(mut c, .NewClosure { dst: fn_r, proto: mp })
+                if mkind == .Get {
+                    let _ = emit(mut c, .DefineAccessor { obj: target_r, atom, fn_reg: fn_r, is_setter: false })
+                } else if mkind == .Set {
+                    let _ = emit(mut c, .DefineAccessor { obj: target_r, atom, fn_reg: fn_r, is_setter: true })
+                } else {
+                    // ECMA-262: class methods are non-enumerable (`enumerable: false`, `writable: true`, `configurable: true`)!
+                    let kr = alloc_reg(mut c)?
+                    let kidx = add_const(mut c, JsValue.from_str(vm.alloc_string_from_atom(atom)))
+                    let _ = emit(mut c, .LoadConst { dst: kr, idx: kidx })
+                    emit_define_prop_desc(mut c, mut vm, target_r, kr, fn_r, true, false, true)?
+                    free_to(mut c, kr)
+                }
+            } else if mkey is .Computed(ke) {
+                let kr = alloc_reg(mut c)?
+                compile_expr(mut c, mut vm, ke, kr)?
+                let mp = compile_function(mut c, mut vm, mfunc, .None)?
+                let _ = emit(mut c, .NewClosure { dst: fn_r, proto: mp })
+                emit_define_prop_desc(mut c, mut vm, target_r, kr, fn_r, true, false, true)?
+                free_to(mut c, kr)
+            }
+            exit_scope(mut c)
+        } else if is_method_tag == 2 {
+            let (fkey, fval, is_static): (vein_js_ast.PropKey, Option<vein_js_ast.ExprId>, bool) = match c.prog.class(cid).members[i] {
+                .Field { key, value, is_static, span: _ } => (key.clone(), value, is_static)
+                _ => (vein_js_ast.PropKey.Ident(vein_core.ATOM_EMPTY), .None, false)
+            }
+            if is_static {
+                if fval is .Some(fe) {
+                    compile_expr(mut c, mut vm, fe, fn_r)?
+                } else {
+                    let _ = emit(mut c, .LoadUndef { dst: fn_r })
+                }
+                if fkey is .Private(pa) {
+                    let patom = private_prop_atom(mut vm, pa)
+                    let kr = alloc_reg(mut c)?
+                    let kidx = add_const(mut c, JsValue.from_str(vm.alloc_string_from_atom(patom)))
+                    let _ = emit(mut c, .LoadConst { dst: kr, idx: kidx })
+                    emit_define_prop_desc(mut c, mut vm, dst, kr, fn_r, true, false, false)?
+                    free_to(mut c, kr)
+                } else if prop_key_static_atom(mut vm, fkey) is .Some(atom) {
+                    let ic = alloc_ic(mut c)
+                    let _ = emit(mut c, .SetPropIC { obj: dst, atom, val: fn_r, ic })
+                } else if fkey is .Computed(ke) {
+                    let kr = alloc_reg(mut c)?
+                    compile_expr(mut c, mut vm, ke, kr)?
+                    let _ = emit(mut c, .SetElem { obj: dst, key: kr, val: fn_r })
+                    free_to(mut c, kr)
+                }
+            }
+        } else if is_method_tag == 3 {
+            let sbid = match c.prog.class(cid).members[i] {
+                .StaticBlock(b) => b
+                _ => vein_js_ast.BlockId { raw: 0 }
+            }
+            // Compile static block as an immediately-invoked function with `this = dst`!
+            let sb_proto = compile_static_block_fn(mut c, mut vm, sbid)?
+            let _ = emit(mut c, .NewClosure { dst: fn_r, proto: sb_proto })
+            let empty_arr = alloc_reg(mut c)?
+            let _ = emit(mut c, .NewArr { dst: empty_arr, start: empty_arr, count: 0 })
+            let discard = alloc_reg(mut c)?
+            let _ = emit(mut c, .CallSpread { dst: discard, callee: fn_r, this_reg: dst, args_arr: empty_arr })
+            free_to(mut c, empty_arr)
+        }
+    }
+
+    let _ = mark
+    exit_scope(mut c)
+}
+
+priv fn compile_default_constructor(
+    mut c: Compiler,
+    mut vm: Vm,
+    cls_name: Option<vein_core.AtomId>,
+    inst_fields: Vec<(vein_js_ast.PropKey, Option<vein_js_ast.ExprId>)>,
+    super_atom: Option<vein_core.AtomId>,
+    require_new: bool,
+) -> ProtoId fails { CompileError } {
+    let name = match cls_name { .Some(a) => a, .None => vein_core.ATOM_EMPTY }
+    c.fns.push(fn_compiler_new(name, 0, 0, false, false, true, false, false, false))
+    let fi = c.fns.len() - 1
+
+    if require_new {
+        let nt_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .LoadNewTarget { dst: nt_r })
+        let need_new_j = emit_jump(mut c, .JumpIfNullish { cond: nt_r, target: 0 })
+        let ok_j = emit_jump(mut c, .Jump { target: 0 })
+        patch_jump_here(mut c, need_new_j)
+        emit_throw_ctor_requires_new(mut c, mut vm)?
+        patch_jump_here(mut c, ok_j)
+        free_to(mut c, nt_r)
+    }
+
+    let this_atom = vm.atoms.intern("__vein_this__")
+    let tr = declare_local(mut c, this_atom, .Const, true)?
+    let _ = emit(mut c, .LoadThis { dst: tr })
+    c.fns[fi].this_reg = .Some(tr)
+    c.fns[fi].raw_this_reg = .Some(tr)
+
+    if super_atom is .Some(sa) {
+        let sc_r = alloc_reg(mut c)?
+        emit_get_var(mut c, mut vm, sa, sc_r)?
+        let args_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .LoadRest { dst: args_r, start_idx: 0 })
+        emit_super_construct(mut c, mut vm, sc_r, args_r, tr)?
+    }
+    if inst_fields.len() > 0 {
+        emit_instance_fields(mut c, mut vm, inst_fields)?
+    }
+    if super_atom is .Some(_) {
+        let _ = emit(mut c, .Return { src: tr })
+    } else {
+        let ret_r = alloc_reg(mut c)?
+        let _ = emit(mut c, .LoadUndef { dst: ret_r })
+        let _ = emit(mut c, .Return { src: ret_r })
+    }
+
+    let reg_count = c.fns[fi].max_reg
+    c.fns[fi].proto.reg_count = reg_count
+    let proto = std.mem.replace(mut c.fns[fi].proto, FunctionProto.new(vein_core.ATOM_EMPTY, 0, 0))
+    c.fns.truncate(fi)
+    vm.add_proto(move proto)
+}
+
+priv fn compile_static_block_fn(mut c: Compiler, mut vm: Vm, bid: vein_js_ast.BlockId) -> ProtoId fails { CompileError } {
+    let name = vm.atoms.intern("<static_block>")
+    c.fns.push(fn_compiler_new(name, 0, 0, false, false, true, false, false, false))
+    let fi = c.fns.len() - 1
+    let this_atom = vm.atoms.intern("__vein_this__")
+    let tr = declare_local(mut c, this_atom, .Const, true)?
+    let _ = emit(mut c, .LoadThis { dst: tr })
+    c.fns[fi].this_reg = .Some(tr)
+
+    let stmts = c.prog.block(bid).stmts.clone()
+    hoist_top_level(mut c, mut vm, stmts, false)?
+    for i in 0..stmts.len() {
+        compile_stmt(mut c, mut vm, stmts[i], false)?
+    }
+    let ret_r = alloc_reg(mut c)?
+    let _ = emit(mut c, .LoadUndef { dst: ret_r })
+    let _ = emit(mut c, .Return { src: ret_r })
+
+    let reg_count = c.fns[fi].max_reg
+    c.fns[fi].proto.reg_count = reg_count
+    let proto = std.mem.replace(mut c.fns[fi].proto, FunctionProto.new(vein_core.ATOM_EMPTY, 0, 0))
+    c.fns.truncate(fi)
+    vm.add_proto(move proto)
+}

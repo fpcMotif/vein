@@ -1,0 +1,695 @@
+/// Node.js Runtime orchestrator combining `vein_js_vm.Vm` with our libuv-order `EventLoop`,
+/// host-call trampoline pump, callback root table, and CJS/ESM source evaluation hooks.
+namespace vein_node_rt
+
+@derive(Copy, Eq, Show)
+pub enum HostCallOutcome {
+    Return(vein_js_vm.JsValue)
+    Throw(vein_js_vm.JsValue)
+    Unhandled(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RuntimeResult {
+    Ok(vein_js_vm.JsValue)
+    UncaughtError(vein_js_vm.JsValue)
+    Exited(i32)
+}
+
+/// Complete Node.js + WinterTC runtime state wrapping a pure `vein_js_vm.Vm`.
+pub struct NodeRuntime {
+    pub vm: vein_js_vm.Vm
+    pub event_loop: EventLoop
+    pub cwd: str
+    pub argv: Vec<str>
+    pub env_overrides: Map<str, Option<str>>
+    pub exit_code: i32
+    pub exited: bool
+    pub test262_mode: bool
+    pub captured_prints: Vec<str>
+    // Callback table storing JS function values referenced by `EventLoop` handles (1-indexed; 0 unused)
+    callbacks: Vec<vein_js_vm.JsValue>
+    free_callbacks: Vec<u32>
+}
+
+/// Constructs a new `NodeRuntime` with `vein_node_rt` host bindings installed on `globalThis.__vein_host`.
+pub fn NodeRuntime.new(cwd: str, move argv: Vec<str>) -> NodeRuntime {
+    let vm = vein_js_vm.Vm.new()
+    let cbs: Vec<vein_js_vm.JsValue> = Vec.new()
+    cbs.push(vein_js_vm.JS_UNDEFINED) // reserve handle 0
+    let rt = NodeRuntime {
+        vm: move vm
+        event_loop: EventLoop.new()
+        cwd: cwd.clone()
+        argv: move argv
+        env_overrides: Map.new()
+        exit_code: 0
+        exited: false
+        test262_mode: false
+        captured_prints: Vec.new()
+        callbacks: move cbs
+        free_callbacks: Vec.new()
+    }
+    install_node_host_bindings(mut rt.vm)
+    rt
+}
+
+/// Pins a JS callback value and returns a compact `u32` handle for `EventLoop`.
+pub fn NodeRuntime.register_callback(mut rt: NodeRuntime, fn_val: vein_js_vm.JsValue) -> u32 {
+    rt.vm.pin_root(fn_val)
+    if rt.free_callbacks.len() > 0 {
+        let idx = rt.free_callbacks[rt.free_callbacks.len() - 1]
+        rt.free_callbacks.truncate(rt.free_callbacks.len() - 1)
+        rt.callbacks[idx.to_u64()] = fn_val
+        return idx
+    }
+    let handle = rt.callbacks.len().to_u32()
+    rt.callbacks.push(fn_val)
+    handle
+}
+
+/// Reads a registered callback by handle (for repeating intervals).
+pub fn NodeRuntime.get_callback(rt: NodeRuntime, handle: u32) -> vein_js_vm.JsValue {
+    let idx = handle.to_u64()
+    if idx == 0 || idx >= rt.callbacks.len() {
+        return vein_js_vm.JS_UNDEFINED
+    }
+    rt.callbacks[idx]
+}
+
+/// Releases a one-shot callback slot back to the free-list.
+pub fn NodeRuntime.release_callback(mut rt: NodeRuntime, handle: u32) {
+    let idx = handle.to_u64()
+    if idx == 0 || idx >= rt.callbacks.len() {
+        return
+    }
+    rt.callbacks[idx] = vein_js_vm.JS_UNDEFINED
+    rt.free_callbacks.push(handle)
+}
+
+/// Pumps a `VmYield` trampoline using `net` until completion, uncaught error, or `process.exit`.
+pub fn NodeRuntime.pump_yield_with_net(
+    mut rt: NodeRuntime,
+    mut net: NodeNetTable,
+    move initial: vein_js_vm.VmYield,
+) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let cur = initial
+    loop () {
+        if rt.exited {
+            return .Exited(rt.exit_code)
+        }
+        match move cur {
+            .Done(v) => {
+                return .Ok(v)
+            }
+            .Throw(err) => {
+                return .UncaughtError(err)
+            }
+            .HostCall { host_fn_id, this_val, args } => {
+                let outcome = dispatch_node_host_call_with_net(mut rt, mut net, host_fn_id, this_val, args)
+                if rt.exited {
+                    return .Exited(rt.exit_code)
+                }
+                match outcome {
+                    .Return(val) => {
+                        cur = rt.vm.resume_host_return(val)
+                    }
+                    .Throw(err) => {
+                        cur = rt.vm.resume_host_throw(err)
+                    }
+                    .Unhandled(id) => {
+                        let err_obj = rt.vm.alloc_error("Error", "Unhandled host call id=$id")
+                        cur = rt.vm.resume_host_throw(vein_js_vm.JsValue.from_obj(err_obj))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pumps a `VmYield` trampoline with a fresh scoped `NodeNetTable`.
+pub fn NodeRuntime.pump_yield(mut rt: NodeRuntime, move initial: vein_js_vm.VmYield) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let net = NodeNetTable.new()
+    defer { net.close_all() }
+    rt.pump_yield_with_net(mut net, move initial)
+}
+
+/// Executes a compiled `FunctionProto` through the trampoline using `net`.
+pub fn NodeRuntime.run_proto_with_net(
+    mut rt: NodeRuntime,
+    mut net: NodeNetTable,
+    proto: vein_js_vm.ProtoId,
+) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let y = rt.vm.start_proto(proto)
+    rt.pump_yield_with_net(mut net, move y)
+}
+
+/// Executes a compiled `FunctionProto` through the trampoline and returns the top-level result.
+pub fn NodeRuntime.run_proto(mut rt: NodeRuntime, proto: vein_js_vm.ProtoId) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let net = NodeNetTable.new()
+    defer { net.close_all() }
+    rt.run_proto_with_net(mut net, proto)
+}
+
+/// Invokes a JS callback value with no arguments through the full host-call trampoline using `net`.
+pub fn NodeRuntime.invoke_callback_with_net(
+    mut rt: NodeRuntime,
+    mut net: NodeNetTable,
+    fn_val: vein_js_vm.JsValue,
+) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let empty_args: [vein_js_vm.JsValue; 0] = []
+    let y = rt.vm.call_js_function(fn_val, vein_js_vm.JS_UNDEFINED, empty_args)
+    rt.pump_yield_with_net(mut net, move y)
+}
+
+/// Drains the strict Node.js microtask checkpoint using `net`:
+///   1. Drain ALL `process.nextTick` callbacks completely (including nested ones)
+///   2. Drain the entire VM microtask queue (`Promise` reactions + `queueMicrotask`)
+///   3. Repeat if microtasks scheduled additional `process.nextTick` callbacks
+pub fn NodeRuntime.drain_microtask_checkpoint_with_net(
+    mut rt: NodeRuntime,
+    mut net: NodeNetTable,
+) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    loop () {
+        if rt.exited {
+            return .Exited(rt.exit_code)
+        }
+        let ran_any = false
+        while rt.event_loop.pop_microstep() is .Some(cb) {
+            ran_any = true
+            let fn_val = rt.get_callback(cb.cb_handle)
+            rt.release_callback(cb.cb_handle)
+            let res = rt.invoke_callback_with_net(mut net, fn_val)
+            if !(res is .Ok(_)) {
+                return res
+            }
+            if rt.exited {
+                return .Exited(rt.exit_code)
+            }
+        }
+        while !rt.vm.microtasks.is_empty() {
+            ran_any = true
+            let y = rt.vm.drain_microtasks()
+            let res = rt.pump_yield_with_net(mut net, move y)
+            if !(res is .Ok(_)) {
+                return res
+            }
+            if rt.exited {
+                return .Exited(rt.exit_code)
+            }
+        }
+        if !ran_any {
+            break
+        }
+    }
+    .Ok(vein_js_vm.JS_UNDEFINED)
+}
+
+/// Runs the full libuv-order Event Loop using `net` until no ref'd timers, immediates,
+/// microtasks, or active I/O handles remain (or `process.exit` / uncaught error occurs).
+pub fn NodeRuntime.run_event_loop_with_net(mut rt: NodeRuntime, mut net: NodeNetTable) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let after_io = false
+    loop () {
+        if rt.exited {
+            return .Exited(rt.exit_code)
+        }
+        let cp = rt.drain_microtask_checkpoint_with_net(mut net)
+        if !(cp is .Ok(_)) {
+            return cp
+        }
+        if !rt.event_loop.has_active_work() && rt.vm.microtasks.is_empty() {
+            return .Ok(vein_js_vm.JS_UNDEFINED)
+        }
+        if rt.event_loop.next_ready(after_io) is .Some(cb) {
+            let was_io = cb.kind == .IoPoll
+            after_io = was_io
+            let fn_val = rt.get_callback(cb.cb_handle)
+            if cb.kind == .Immediate || cb.kind == .Close || cb.kind == .NextTick || cb.kind == .Microtask || cb.kind == .IoPoll {
+                rt.release_callback(cb.cb_handle)
+            }
+            let res = rt.invoke_callback_with_net(mut net, fn_val)
+            if !(res is .Ok(_)) {
+                return res
+            }
+            continue
+        }
+        // I/O Poll / Timer sleep: sleep briefly up to next due timer (max 5ms when live sockets exist)
+        let due_opt = rt.event_loop.next_timer_due_ns()
+        if due_opt is .Some(due_ns) {
+            let now = std.sys.Clock.now()
+            if due_ns > now {
+                let wait_ns = due_ns - now
+                let cap_ns: u64 = 5_000_000
+                let capped = if wait_ns > cap_ns { cap_ns } else { wait_ns }
+                std.sys.Clock.sleep(std.time.nanos(capped))
+                after_io = true
+            }
+            continue
+        }
+        break
+    }
+    .Ok(vein_js_vm.JS_UNDEFINED)
+}
+
+/// Runs the event loop with a fresh scoped `NodeNetTable`.
+pub fn NodeRuntime.run_event_loop(mut rt: NodeRuntime) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let net = NodeNetTable.new()
+    defer { net.close_all() }
+    rt.run_event_loop_with_net(mut net)
+}
+
+/// Runs a top-level compiled `ProtoId` and drains the entire event loop under one persistent
+/// `NodeNetTable` (auto-closing all sockets on exit). Preserves the top-level completion value.
+pub fn NodeRuntime.exec_proto_and_loop(mut rt: NodeRuntime, proto: vein_js_vm.ProtoId) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let net = NodeNetTable.new()
+    defer { net.close_all() }
+    let top = rt.run_proto_with_net(mut net, proto)
+    if !(top is .Ok(_)) {
+        return top
+    }
+    let loop_res = rt.run_event_loop_with_net(mut net)
+    if !(loop_res is .Ok(_)) {
+        return loop_res
+    }
+    top
+}
+
+// ============================================================================
+// High-Level JS Bootstrap & CLI Entry Points (`vein run`, `vein --test262`)
+// ============================================================================
+
+/// Initializes ES2024 core + extended builtins and evaluates all 6 Node.js & WinterTC shims.
+pub fn NodeRuntime.init_node_env(mut rt: NodeRuntime) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    rt.vm.init_core_builtins()
+    vein_js_vm.init_ext_builtins(mut rt.vm)
+    let shims = bootstrap_shim_scripts()
+    let net = NodeNetTable.new()
+    defer { net.close_all() }
+    for i in 0..shims.len() {
+        let compiled = vein_js_vm.compile_script(mut rt.vm, shims[i], false)
+        match compiled {
+            .Ok(pid) => {
+                let r = rt.run_proto_with_net(mut net, pid)
+                if !(r is .Ok(_)) {
+                    return r
+                }
+            }
+            .Err(cerr) => {
+                let err = rt.vm.alloc_error("SyntaxError", cerr.message)
+                return .UncaughtError(vein_js_vm.JsValue.from_obj(err))
+            }
+        }
+    }
+    .Ok(vein_js_vm.JS_UNDEFINED)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvalOptions {
+    pub is_module: bool
+    pub strict: bool
+}
+
+pub struct Test262Options {
+    pub strict: bool
+    pub is_module: bool
+    pub is_raw: bool
+    pub is_async: bool
+    pub harness_dir: Option<str>
+    pub includes: Vec<str>
+}
+
+/// Compiles and evaluates JS source text inside `rt` using `net`.
+pub fn NodeRuntime.eval_source_with_net(
+    mut rt: NodeRuntime,
+    mut net: NodeNetTable,
+    src: str,
+    options: EvalOptions,
+) -> RuntimeResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let compiled = if options.is_module {
+        vein_js_vm.compile_module(mut rt.vm, src)
+    } else {
+        vein_js_vm.compile_script(mut rt.vm, src, options.strict)
+    }
+    match compiled {
+        .Ok(pid) => rt.run_proto_with_net(mut net, pid)
+        .Err(cerr) => {
+            let err = rt.vm.alloc_error("SyntaxError", cerr.message)
+            .UncaughtError(vein_js_vm.JsValue.from_obj(err))
+        }
+    }
+}
+
+priv fn write_stderr_line(msg: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(msg)
+    b.push_byte(10)
+    let _ = try { std.sys.Stdio.write_err_bytes(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn extract_js_error_parts(mut vm: vein_js_vm.Vm, err_val: vein_js_vm.JsValue) -> (str, str) {
+    if err_val.is_obj() {
+        let oid = err_val.as_obj()
+        let name_v = vm.get_prop(oid, vm.atoms.intern("name"))
+        let msg_v = vm.get_prop(oid, vm.atoms.intern("message"))
+        let name_s = if !name_v.is_undefined() { vm.to_utf8(name_v) } else { "Error" }
+        let msg_s = if !msg_v.is_undefined() { vm.to_utf8(msg_v) } else { vm.to_utf8(err_val) }
+        return (move name_s, move msg_s)
+    }
+    ("Error", vm.to_utf8(err_val))
+}
+
+priv fn current_process_cwd() -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => "/"
+    }
+}
+
+priv fn exit_code_to_u8(code: i32) -> u8 {
+    (code & 0xFF).to_u8()
+}
+
+/// CLI entry point for `vein run -e <code> [args...]`.
+pub fn run_js_eval(code: str, move args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let cwd = current_process_cwd()
+    let argv: Vec<str> = Vec.new()
+    argv.push("vein")
+    argv.push("-e")
+    for i in 0..args.len() {
+        argv.push(args[i].clone())
+    }
+    let rt = NodeRuntime.new(cwd, move argv)
+    match rt.init_node_env() {
+        .Ok(_) => ()
+        .UncaughtError(err) => {
+            let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+            write_stderr_line("$ename: $emsg")
+            return 1u8
+        }
+        .Exited(c) => return exit_code_to_u8(c)
+    }
+
+    let net = NodeNetTable.new()
+    defer { net.close_all() }
+
+    let res = rt.eval_source_with_net(mut net, code, EvalOptions { is_module: false, strict: false })
+    match res {
+        .Ok(_) => ()
+        .UncaughtError(err) => {
+            let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+            write_stderr_line("$ename: $emsg")
+            return 1u8
+        }
+        .Exited(c) => return exit_code_to_u8(c)
+    }
+
+    match rt.run_event_loop_with_net(mut net) {
+        .Ok(_) => {
+            if !rt.exited {
+                let _ = rt.eval_source_with_net(mut net, "process.emit('exit', process.exitCode | 0);", EvalOptions { is_module: false, strict: false })
+            }
+            exit_code_to_u8(rt.exit_code)
+        }
+        .UncaughtError(err) => {
+            let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+            write_stderr_line("$ename: $emsg")
+            1u8
+        }
+        .Exited(c) => exit_code_to_u8(c)
+    }
+}
+
+/// CLI entry point for `vein run <file.js|file.mjs> [args...]`.
+pub fn run_js_file(path: str, move args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let cwd = current_process_cwd()
+    let abs_parts: Vec<str> = Vec.new()
+    abs_parts.push(path.clone())
+    let abs_path = posix_resolve(abs_parts, cwd)
+
+    let argv: Vec<str> = Vec.new()
+    argv.push("vein")
+    argv.push(abs_path.clone())
+    for i in 0..args.len() {
+        argv.push(args[i].clone())
+    }
+
+    let rt = NodeRuntime.new(cwd, move argv)
+    match rt.init_node_env() {
+        .Ok(_) => ()
+        .UncaughtError(err) => {
+            let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+            write_stderr_line("$ename: $emsg")
+            return 1u8
+        }
+        .Exited(c) => return exit_code_to_u8(c)
+    }
+
+    let exists_ok = try {
+        let _ = std.sys.Fs.stat(abs_path)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let code = io_error_code(std.sys.IoError { kind, path: ep.clone() })
+            write_stderr_line("Error: $code: cannot open '$ep'")
+            return 1u8
+        }
+    }
+    let _ = exists_ok
+    let dir = posix_dirname(abs_path)
+    let ext = posix_extname(abs_path)
+    let is_esm = ext == ".mjs" || (ext != ".cjs" && detect_package_type(dir) == "module")
+
+    let net = NodeNetTable.new()
+    defer { net.close_all() }
+
+    let run_res = if is_esm {
+        let driver = std.bytes.Bytes.new()
+        driver.push_str("(function() { const __f = ")
+        driver.push_str(js_quote_str(abs_path))
+        driver.push_str("; return globalThis.__vein_load_esm__(__f); })()")
+        let driver_src = std.bytes.Bytes.into_str(move driver) ?? ""
+        rt.eval_source_with_net(mut net, driver_src, EvalOptions { is_module: false, strict: false })
+    } else {
+        // CommonJS module execution with `__filename`, `__dirname`, `module`, `exports`, `require`
+        let driver = std.bytes.Bytes.new()
+        driver.push_str("(function() { const __f = ")
+        driver.push_str(js_quote_str(abs_path))
+        driver.push_str("; globalThis.require(__f); })()")
+        let driver_src = std.bytes.Bytes.into_str(move driver) ?? ""
+        rt.eval_source_with_net(mut net, driver_src, EvalOptions { is_module: false, strict: false })
+    }
+
+    match run_res {
+        .Ok(_) => ()
+        .UncaughtError(err) => {
+            let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+            write_stderr_line("$ename: $emsg")
+            return 1u8
+        }
+        .Exited(c) => return exit_code_to_u8(c)
+    }
+
+    match rt.run_event_loop_with_net(mut net) {
+        .Ok(_) => {
+            if !rt.exited {
+                let exit_res = rt.eval_source_with_net(mut net, "process.emit('exit', process.exitCode | 0);", EvalOptions { is_module: false, strict: false })
+                if exit_res is .UncaughtError(err) {
+                    let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+                    write_stderr_line("$ename: $emsg")
+                    return 1u8
+                }
+            }
+            exit_code_to_u8(rt.exit_code)
+        }
+        .UncaughtError(err) => {
+            let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+            write_stderr_line("$ename: $emsg")
+            1u8
+        }
+        .Exited(c) => exit_code_to_u8(c)
+    }
+}
+
+priv fn js_quote_str(s: str) -> str from {} {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4)
+    out.push_byte(34)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 34 || c == 92 {
+            out.push_byte(92)
+            out.push_byte(c)
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34)
+    std.bytes.Bytes.into_str(move out) ?? "\"\""
+}
+
+/// CLI entry point for `vein --test262 <file> [--strict] [--module] [--raw] [--async] ...`.
+/// Emits exact `TEST262_PHASE:<parse|resolution|runtime>:<ErrorName>:<msg>` on stderr for `tools/test262_runner.py`.
+pub fn run_test262_case(file: str, options: Test262Options) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let cwd = current_process_cwd()
+    let rt = NodeRuntime.new(cwd, Vec.new())
+    rt.vm.init_core_builtins()
+    vein_js_vm.init_ext_builtins(mut rt.vm)
+    install_test262_host(mut rt)
+
+    let net = NodeNetTable.new()
+    defer { net.close_all() }
+
+    // 1. Evaluate Test262 harness files (unless `raw`)
+    if !options.is_raw {
+        let hdir = match options.harness_dir {
+            .Some(d) => d.clone()
+            .None => "/tmp/test262/harness"
+        }
+        let harness_files: Vec<str> = Vec.new()
+        harness_files.push("assert.js")
+        harness_files.push("sta.js")
+        if options.is_async {
+            harness_files.push("doneprintHandle.js")
+        }
+        for i in 0..options.includes.len() {
+            harness_files.push(options.includes[i].clone())
+        }
+        for i in 0..harness_files.len() {
+            let jp: Vec<str> = Vec.new()
+            jp.push(hdir.clone())
+            jp.push(harness_files[i].clone())
+            let hpath = posix_join(jp)
+            let hbytes = try {
+                std.sys.Fs.read(hpath)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    write_stderr_line("TEST262_PHASE:runtime:Error:missing harness file $hpath")
+                    return 1u8
+                }
+            }
+            let hsrc = buffer_to_str(hbytes.view_of(), .Utf8)
+            match rt.eval_source_with_net(mut net, hsrc, EvalOptions { is_module: false, strict: false }) {
+                .Ok(_) => ()
+                .UncaughtError(err) => {
+                    let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+                    write_stderr_line("TEST262_PHASE:runtime:$ename:harness error: $emsg")
+                    return 1u8
+                }
+                .Exited(c) => return exit_code_to_u8(c)
+            }
+        }
+    }
+
+    // 2. Read target test file
+    let tbytes = try {
+        std.sys.Fs.read(file)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr_line("TEST262_PHASE:runtime:Error:cannot read $file")
+            return 1u8
+        }
+    }
+    let test_src = buffer_to_str(tbytes.view_of(), .Utf8)
+
+    // 3. For module tests, validate static ESM resolution/linking first
+    if options.is_module {
+        let link_ok: bool = try {
+            let _ = load_esm_graph(file, cwd)?
+            true
+        } catch {
+            EsmLinkError.ParseFailed { message, .. } => {
+                write_stderr_line("TEST262_PHASE:parse:SyntaxError:$message")
+                return 1u8
+            }
+            EsmLinkError.ResolveFailed { specifier, .. } => {
+                write_stderr_line("TEST262_PHASE:resolution:SyntaxError:cannot resolve $specifier")
+                return 1u8
+            }
+            EsmLinkError.MissingExport { export_name, .. } => {
+                write_stderr_line("TEST262_PHASE:resolution:SyntaxError:missing export $export_name")
+                return 1u8
+            }
+            EsmLinkError.IoFailed { path: ep } => {
+                write_stderr_line("TEST262_PHASE:resolution:SyntaxError:cannot read $ep")
+                return 1u8
+            }
+        }
+        let _ = link_ok
+    }
+
+    // 4. Compile test source (separating parse-phase SyntaxError from runtime errors)
+    let compiled = if options.is_module {
+        vein_js_vm.compile_module(mut rt.vm, test_src)
+    } else {
+        vein_js_vm.compile_script(mut rt.vm, test_src, options.strict)
+    }
+    let proto = match compiled {
+        .Ok(p) => p
+        .Err(cerr) => {
+            write_stderr_line("TEST262_PHASE:parse:SyntaxError:${cerr.message}")
+            return 1u8
+        }
+    }
+
+    // 5. Execute test + drain microtasks/event loop
+    match rt.run_proto_with_net(mut net, proto) {
+        .Ok(_) => ()
+        .UncaughtError(err) => {
+            let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+            write_stderr_line("TEST262_PHASE:runtime:$ename:$emsg")
+            return 1u8
+        }
+        .Exited(c) => return exit_code_to_u8(c)
+    }
+
+    match rt.run_event_loop_with_net(mut net) {
+        .Ok(_) => ()
+        .UncaughtError(err) => {
+            let (ename, emsg) = extract_js_error_parts(mut rt.vm, err)
+            write_stderr_line("TEST262_PHASE:runtime:$ename:$emsg")
+            return 1u8
+        }
+        .Exited(c) => return exit_code_to_u8(c)
+    }
+
+    if options.is_async {
+        if check_test262_async_status(rt) != .Complete {
+            write_stderr_line("TEST262_PHASE:runtime:Test262Error:async test did not signal completion")
+            return 1u8
+        }
+    }
+    0u8
+}

@@ -1,0 +1,61 @@
+namespace vein
+
+test "cli help version and error exit codes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+            // --version
+            let rc_v = dispatch_cli_args(["--version"])
+            assert rc_v == 0u8
+            let out_v = std.sys.Stdio.Capture.stdout_text()?
+            assert out_v.contains("vein 0.1.0")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // --help
+            let rc_h = dispatch_cli_args(["--help"])
+            assert rc_h == 0u8
+            let out_h = std.sys.Stdio.Capture.stdout_text()?
+            assert out_h.contains("Usage:")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // invalid flag value -> exit code 2 + stderr message
+            let rc_bad = dispatch_cli_args(["--size", "not-a-size", "https://example.com"])
+            assert rc_bad == 2u8
+            let err_bad = std.sys.Stdio.Capture.stderr_text()?
+            assert err_bad.contains("vein:")
+        }
+    }
+}
+
+test "cli test-css-parse and vein run -e live" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/tmp")?
+            let data = std.bytes.of_str("[\"odd\", [2, 1], \"2n+3\", [2, 3]]")
+            std.sys.Fs.write_atomic("/tmp/An+B.json", data.view_of())?
+            let rc = dispatch_cli_args(["test-css-parse", "/tmp/An+B.json"])
+            assert rc == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"pass\":true")
+            assert !out.contains("\"pass\":false")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            let rc_js = dispatch_cli_args(["run", "-e", "console.log(20 + 22);"])
+            assert rc_js == 0u8
+            let out_js = std.sys.Stdio.Capture.stdout_text()?
+            assert out_js == "42\n"
+        }
+    }
+}
+
+test "repl evaluates real JS and handles .help .gc .stats .exit" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("var x = 21;\nx * 2\n.help\n.gc\n.stats\n.exit\n")
+        let rc = run_repl()
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("42\n")
+        assert out.contains("Vein REPL commands:")
+        assert out.contains("gc complete:")
+        assert out.contains("heap: live_objects=")
+    }
+}

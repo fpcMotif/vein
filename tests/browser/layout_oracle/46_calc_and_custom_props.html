@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>calc(), CSS custom properties var(), rem/em/vw/vh units</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        :root { font-size: 16px; --pad: 20px; --col: 150px; }
+        .c { width: 400px; }
+        .a { width: calc(50% - var(--pad)); height: 2rem; margin-left: var(--pad); }
+        .b { width: var(--col); height: 10vh; margin-left: 10vw; }
+        .c_fb { width: var(--unset-var, 125px); height: 25px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="c" data-t="c">
+          <div class="a" data-t="a"></div>
+          <div class="b" data-t="b"></div>
+          <div class="c_fb" data-t="c_fb"></div>
+        </div>
+        
+</body>
+</html>

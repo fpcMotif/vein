@@ -1,0 +1,22 @@
+# Blood build & local cache artifacts
+.blood/
+*.o
+*.a
+*.so
+*.dylib
+*.wasm
+*.profraw
+*.profdata
+/vein
+/target/
+/dist/
+/out/
+
+# Test & benchmark temporary outputs
+*.actual.png
+*.diff.png
+/tmp/
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/

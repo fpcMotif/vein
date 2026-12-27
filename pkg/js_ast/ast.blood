@@ -1,0 +1,687 @@
+/// Arena-allocated ECMA-262 (ES2024+) Abstract Syntax Tree with typed IDs.
+namespace vein_js_ast
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct ExprId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct StmtId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct PatId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct BlockId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct ParamId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct FuncId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct ClassId {
+    pub raw: u32
+}
+
+// ============================================================================
+// Operators
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UnaryOp {
+    Plus
+    Minus
+    BitNot
+    LogNot
+    Typeof
+    Void
+    Delete
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UpdateOp {
+    Inc
+    Dec
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Exp
+    Eq
+    NotEq
+    StrictEq
+    StrictNotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Shl
+    Shr
+    UShr
+    BitAnd
+    BitOr
+    BitXor
+    In
+    Instanceof
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LogicalOp {
+    And
+    Or
+    Nullish
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AssignOp {
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    ExpAssign
+    ShlAssign
+    ShrAssign
+    UShrAssign
+    BitAndAssign
+    BitOrAssign
+    BitXorAssign
+    AndAssign
+    OrAssign
+    NullishAssign
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VarKind {
+    Var
+    Let
+    Const
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MethodKind {
+    Constructor
+    Method
+    Get
+    Set
+}
+
+// ============================================================================
+// Expressions & Supporting Types
+// ============================================================================
+
+/// A template literal quasi chunk (both raw and optional cooked string).
+@derive(Eq, Show)
+pub struct TemplateElement {
+    pub raw: str
+    pub cooked: Option<str>
+    pub tail: bool
+    pub span: vein_core.Span
+}
+
+/// Property key in object literals, object patterns, and class bodies.
+@derive(Eq, Show)
+pub enum PropKey {
+    Ident(vein_core.AtomId)
+    Private(vein_core.AtomId)
+    Str(str)
+    Num(f64)
+    BigInt(str)
+    Computed(ExprId)
+}
+
+/// Element inside an array literal (`[a, , ...b]`).
+@derive(Copy, Eq, Show)
+pub enum ArrayElem {
+    Expr(ExprId)
+    Spread(ExprId)
+    Hole
+}
+
+/// Argument inside a function call or `new` expression.
+@derive(Copy, Eq, Show)
+pub enum CallArg {
+    Expr(ExprId)
+    Spread(ExprId)
+}
+
+/// Property inside an object literal.
+@derive(Eq, Show)
+pub enum ObjProp {
+    Prop {
+        key: PropKey
+        value: ExprId
+        shorthand: bool
+        span: vein_core.Span
+    }
+    Method {
+        key: PropKey
+        func: FuncId
+        span: vein_core.Span
+    }
+    Getter {
+        key: PropKey
+        func: FuncId
+        span: vein_core.Span
+    }
+    Setter {
+        key: PropKey
+        func: FuncId
+        span: vein_core.Span
+    }
+    Spread {
+        arg: ExprId
+        span: vein_core.Span
+    }
+}
+
+/// Property selector in a member expression (`a.b`, `a.#b`, `a[b]`).
+@derive(Copy, Eq, Show)
+pub enum MemberProp {
+    Ident(vein_core.AtomId)
+    Private(vein_core.AtomId)
+    Computed(ExprId)
+}
+
+/// Left-hand side of an assignment expression or `for..in`/`for..of` target.
+@derive(Copy, Eq, Show)
+pub enum AssignTarget {
+    Expr(ExprId)
+    Pat(PatId)
+}
+
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: vein_core.Span
+}
+
+pub enum ExprKind {
+    NullLit
+    BoolLit(bool)
+    IntLit(i64)
+    NumLit(f64)
+    BigIntLit(str)
+    StrLit(str)
+    /// String literal containing unpaired UTF-16 surrogates (`0xD800..0xDFFF`).
+    StrLitUtf16(Vec<u16>)
+    RegexLit {
+        pattern: str
+        flags: str
+    }
+    TemplateLit {
+        quasis: Vec<TemplateElement>
+        exprs: Vec<ExprId>
+    }
+    TaggedTemplate {
+        tag: ExprId
+        quasis: Vec<TemplateElement>
+        exprs: Vec<ExprId>
+    }
+    Ident(vein_core.AtomId)
+    PrivateIdent(vein_core.AtomId)
+    This
+    Super
+    ArrayLit(Vec<ArrayElem>)
+    ObjectLit(Vec<ObjProp>)
+    Unary {
+        op: UnaryOp
+        arg: ExprId
+    }
+    Update {
+        op: UpdateOp
+        arg: ExprId
+        prefix: bool
+    }
+    Binary {
+        op: BinaryOp
+        left: ExprId
+        right: ExprId
+    }
+    Logical {
+        op: LogicalOp
+        left: ExprId
+        right: ExprId
+    }
+    Assign {
+        op: AssignOp
+        target: AssignTarget
+        value: ExprId
+    }
+    Conditional {
+        cond: ExprId
+        consequent: ExprId
+        alternate: ExprId
+    }
+    Sequence(Vec<ExprId>)
+    Member {
+        object: ExprId
+        property: MemberProp
+        optional: bool
+    }
+    Call {
+        callee: ExprId
+        args: Vec<CallArg>
+        optional: bool
+    }
+    New {
+        callee: ExprId
+        args: Vec<CallArg>
+    }
+    NewTarget
+    ImportMeta
+    DynamicImport {
+        source: ExprId
+        options: Option<ExprId>
+    }
+    /// Marks the short-circuit boundary of an optional chain (`a?.b.c()`).
+    OptionalChain(ExprId)
+    ArrowFn(FuncId)
+    FnExpr(FuncId)
+    ClassExpr(ClassId)
+    Yield {
+        arg: Option<ExprId>
+        delegate: bool
+    }
+    Await(ExprId)
+}
+
+// ============================================================================
+// Patterns (Binding & Assignment Destructuring)
+// ============================================================================
+
+pub struct ObjPatProp {
+    pub key: PropKey
+    pub value: PatId
+    pub shorthand: bool
+    pub span: vein_core.Span
+}
+
+pub struct Pat {
+    pub kind: PatKind
+    pub span: vein_core.Span
+}
+
+pub enum PatKind {
+    Ident(vein_core.AtomId)
+    Array {
+        elems: Vec<Option<PatId>>
+        rest: Option<PatId>
+    }
+    Object {
+        props: Vec<ObjPatProp>
+        rest: Option<PatId>
+    }
+    Assign {
+        left: PatId
+        right: ExprId
+    }
+    /// Member expression target inside an assignment destructuring pattern (`[a.b] = [1]`).
+    ExprTarget(ExprId)
+}
+
+// ============================================================================
+// Functions, Classes, Blocks & Parameters
+// ============================================================================
+
+pub struct BlockData {
+    pub stmts: Vec<StmtId>
+    pub span: vein_core.Span
+}
+
+@derive(Copy, Eq, Show)
+pub struct Param {
+    pub pat: PatId
+    pub is_rest: bool
+    pub span: vein_core.Span
+}
+
+@derive(Copy, Eq, Show)
+pub enum FuncBody {
+    Block(BlockId)
+    Expr(ExprId)
+}
+
+pub struct FuncData {
+    pub name: Option<vein_core.AtomId>
+    pub params: Vec<ParamId>
+    pub body: FuncBody
+    pub is_async: bool
+    pub is_generator: bool
+    pub is_arrow: bool
+    pub is_strict: bool
+    pub has_simple_params: bool
+    pub span: vein_core.Span
+}
+
+pub enum ClassMember {
+    Method {
+        key: PropKey
+        kind: MethodKind
+        func: FuncId
+        is_static: bool
+        span: vein_core.Span
+    }
+    Field {
+        key: PropKey
+        value: Option<ExprId>
+        is_static: bool
+        span: vein_core.Span
+    }
+    StaticBlock(BlockId)
+    Empty(vein_core.Span)
+}
+
+pub struct ClassData {
+    pub name: Option<vein_core.AtomId>
+    pub super_class: Option<ExprId>
+    pub members: Vec<ClassMember>
+    pub span: vein_core.Span
+}
+
+// ============================================================================
+// Statements & ES Modules
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct VarDeclarator {
+    pub pat: PatId
+    pub init: Option<ExprId>
+    pub span: vein_core.Span
+}
+
+pub struct SwitchCase {
+    pub cond: Option<ExprId>
+    pub consequent: Vec<StmtId>
+    pub span: vein_core.Span
+}
+
+pub enum ForInit {
+    VarDecl {
+        kind: VarKind
+        decls: Vec<VarDeclarator>
+    }
+    Expr(ExprId)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ForHead {
+    VarDecl {
+        kind: VarKind
+        pat: PatId
+        init: Option<ExprId>
+    }
+    Target(AssignTarget)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CatchClause {
+    pub param: Option<PatId>
+    pub body: BlockId
+    pub span: vein_core.Span
+}
+
+@derive(Eq, Show)
+pub enum ModuleExportName {
+    Ident(vein_core.AtomId)
+    Str(str)
+}
+
+@derive(Eq, Show)
+pub enum ImportSpecifier {
+    Named {
+        imported: ModuleExportName
+        local: vein_core.AtomId
+        span: vein_core.Span
+    }
+    Default {
+        local: vein_core.AtomId
+        span: vein_core.Span
+    }
+    Namespace {
+        local: vein_core.AtomId
+        span: vein_core.Span
+    }
+}
+
+@derive(Eq, Show)
+pub struct ExportSpecifier {
+    pub local: ModuleExportName
+    pub exported: ModuleExportName
+    pub span: vein_core.Span
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportDefaultDecl {
+    FnDecl(FuncId)
+    ClassDecl(ClassId)
+    Expr(ExprId)
+}
+
+pub struct Stmt {
+    pub kind: StmtKind
+    pub span: vein_core.Span
+}
+
+pub enum StmtKind {
+    Block(BlockId)
+    Empty
+    ExprStmt(ExprId)
+    VarDecl {
+        kind: VarKind
+        decls: Vec<VarDeclarator>
+    }
+    FnDecl(FuncId)
+    ClassDecl(ClassId)
+    If {
+        cond: ExprId
+        consequent: StmtId
+        alternate: Option<StmtId>
+    }
+    Switch {
+        discriminant: ExprId
+        cases: Vec<SwitchCase>
+    }
+    For {
+        init: Option<ForInit>
+        cond: Option<ExprId>
+        update: Option<ExprId>
+        body: StmtId
+    }
+    ForIn {
+        left: ForHead
+        right: ExprId
+        body: StmtId
+    }
+    ForOf {
+        is_await: bool
+        left: ForHead
+        right: ExprId
+        body: StmtId
+    }
+    While {
+        cond: ExprId
+        body: StmtId
+    }
+    DoWhile {
+        body: StmtId
+        cond: ExprId
+    }
+    Return(Option<ExprId>)
+    Break(Option<vein_core.AtomId>)
+    Continue(Option<vein_core.AtomId>)
+    Throw(ExprId)
+    Try {
+        block: BlockId
+        handler: Option<CatchClause>
+        finalizer: Option<BlockId>
+    }
+    With {
+        object: ExprId
+        body: StmtId
+    }
+    Labeled {
+        label: vein_core.AtomId
+        body: StmtId
+    }
+    Debugger
+    ImportDecl {
+        specifiers: Vec<ImportSpecifier>
+        source: str
+    }
+    ExportNamed {
+        decl: Option<StmtId>
+        specifiers: Vec<ExportSpecifier>
+        source: Option<str>
+    }
+    ExportDefault(ExportDefaultDecl)
+    ExportAll {
+        exported: Option<ModuleExportName>
+        source: str
+    }
+}
+
+// ============================================================================
+// Program Root Arena
+// ============================================================================
+
+pub struct Program {
+    pub body: Vec<StmtId>
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    pub pats: Vec<Pat>
+    pub blocks: Vec<BlockData>
+    pub params: Vec<Param>
+    pub funcs: Vec<FuncData>
+    pub classes: Vec<ClassData>
+    pub is_module: bool
+    pub strict: bool
+    pub span: vein_core.Span
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ProgramMode {
+    ScriptSloppy
+    ScriptStrict
+    Module
+}
+
+pub fn Program.new(mode: ProgramMode) -> Program {
+    let is_module = mode == .Module
+    let strict = mode == .Module || mode == .ScriptStrict
+    Program {
+        body: Vec.new()
+        exprs: Vec.new()
+        stmts: Vec.new()
+        pats: Vec.new()
+        blocks: Vec.new()
+        params: Vec.new()
+        funcs: Vec.new()
+        classes: Vec.new()
+        is_module
+        strict
+        span: vein_core.Span.empty(0)
+    }
+}
+
+@inline
+pub fn Program.alloc_expr(mut p: Program, move kind: ExprKind, span: vein_core.Span) -> ExprId {
+    let id = ExprId { raw: p.exprs.len().to_u32() }
+    p.exprs.push(Expr { kind: move kind, span })
+    id
+}
+
+@inline
+pub fn Program.alloc_stmt(mut p: Program, move kind: StmtKind, span: vein_core.Span) -> StmtId {
+    let id = StmtId { raw: p.stmts.len().to_u32() }
+    p.stmts.push(Stmt { kind: move kind, span })
+    id
+}
+
+@inline
+pub fn Program.alloc_pat(mut p: Program, move kind: PatKind, span: vein_core.Span) -> PatId {
+    let id = PatId { raw: p.pats.len().to_u32() }
+    p.pats.push(Pat { kind: move kind, span })
+    id
+}
+
+@inline
+pub fn Program.alloc_block(mut p: Program, move stmts: Vec<StmtId>, span: vein_core.Span) -> BlockId {
+    let id = BlockId { raw: p.blocks.len().to_u32() }
+    p.blocks.push(BlockData { stmts: move stmts, span })
+    id
+}
+
+@inline
+pub fn Program.alloc_param(mut p: Program, pat: PatId, is_rest: bool, span: vein_core.Span) -> ParamId {
+    let id = ParamId { raw: p.params.len().to_u32() }
+    p.params.push(Param { pat, is_rest, span })
+    id
+}
+
+@inline
+pub fn Program.alloc_func(mut p: Program, move data: FuncData) -> FuncId {
+    let id = FuncId { raw: p.funcs.len().to_u32() }
+    p.funcs.push(move data)
+    id
+}
+
+@inline
+pub fn Program.alloc_class(mut p: Program, move data: ClassData) -> ClassId {
+    let id = ClassId { raw: p.classes.len().to_u32() }
+    p.classes.push(move data)
+    id
+}
+
+@inline
+pub fn Program.expr(p: Program, id: ExprId) -> view Expr from { p } {
+    p.exprs[id.raw.to_u64()]
+}
+
+@inline
+pub fn Program.stmt(p: Program, id: StmtId) -> view Stmt from { p } {
+    p.stmts[id.raw.to_u64()]
+}
+
+@inline
+pub fn Program.pat(p: Program, id: PatId) -> view Pat from { p } {
+    p.pats[id.raw.to_u64()]
+}
+
+@inline
+pub fn Program.block(p: Program, id: BlockId) -> view BlockData from { p } {
+    p.blocks[id.raw.to_u64()]
+}
+
+@inline
+pub fn Program.param(p: Program, id: ParamId) -> view Param from { p } {
+    p.params[id.raw.to_u64()]
+}
+
+@inline
+pub fn Program.func(p: Program, id: FuncId) -> view FuncData from { p } {
+    p.funcs[id.raw.to_u64()]
+}
+
+@inline
+pub fn Program.class(p: Program, id: ClassId) -> view ClassData from { p } {
+    p.classes[id.raw.to_u64()]
+}

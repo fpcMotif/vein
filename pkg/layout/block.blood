@@ -1,0 +1,1309 @@
+/// CSS 2.2 Block Formatting Context (BFC), Inline Formatting Context (IFC),
+/// Floats & `clear`, Vertical Margin Collapsing, Relative/Absolute/Fixed Positioning,
+/// and Intrinsic Min/Max-Content Sizing.
+namespace vein_layout
+
+// ============================================================================
+// Float Exclusion Context (per-BFC)
+// ============================================================================
+
+/// A placed float's margin box inside the current BFC.
+@derive(Copy, Eq, Show)
+pub struct FloatBox {
+    pub rect: vein_core.Rect
+    pub is_left: bool
+}
+
+/// Active floats inside a single Block Formatting Context.
+pub struct FloatContext {
+    pub floats: Vec<FloatBox>
+}
+
+pub fn FloatContext.new() -> FloatContext {
+    FloatContext { floats: [] }
+}
+
+/// Computes the available horizontal span `(left_x, right_x)` at vertical band `[y, y + h)`
+/// inside `[container_x, container_x + container_w]`.
+pub fn FloatContext.available_span(
+    fc: FloatContext,
+    y: f32,
+    h: f32,
+    container_x: f32,
+    container_w: f32,
+) -> (f32, f32) {
+    let left_x = container_x
+    let right_x = container_x + container_w
+    let band_bottom = y + f32_max(h, 0.001)
+    for i in 0..fc.floats.len() {
+        let f = fc.floats[i]
+        let f_top = f.rect.y
+        let f_bot = f.rect.bottom()
+        if f_bot > y + 0.001 && f_top < band_bottom - 0.001 {
+            if f.is_left {
+                if f.rect.right() > left_x {
+                    left_x = f.rect.right()
+                }
+            } else {
+                if f.rect.x < right_x {
+                    right_x = f.rect.x
+                }
+            }
+        }
+    }
+    (left_x, f32_max(left_x, right_x))
+}
+
+/// Returns the minimum `y >= current_y` that clears left, right, or both floats.
+pub fn FloatContext.clear_y(fc: FloatContext, current_y: f32, clear: vein_css.Clear) -> f32 {
+    if clear is .None {
+        return current_y
+    }
+    let out = current_y
+    for i in 0..fc.floats.len() {
+        let f = fc.floats[i]
+        let matches = match clear {
+            .Left => f.is_left
+            .Right => !f.is_left
+            .Both => true
+            .None => false
+        }
+        if matches && f.rect.bottom() > out {
+            out = f.rect.bottom()
+        }
+    }
+    out
+}
+
+/// Places a float of margin-box size `(w, h)` at the highest `y >= min_y` where it fits
+/// alongside existing floats, returning its placed margin-box `(x, y)` and recording it.
+pub fn FloatContext.place_float(
+    mut fc: FloatContext,
+    is_left: bool,
+    w: f32,
+    h: f32,
+    min_y: f32,
+    container_x: f32,
+    container_w: f32,
+) -> (f32, f32) {
+    let y = min_y
+    let placed_x = container_x
+    // Bounded iteration over float bottom edges to guarantee termination.
+    for _ in 0..(fc.floats.len() + 2) {
+        let span = fc.available_span(y, f32_max(h, 1.0), container_x, container_w)
+        let avail_w = span.1 - span.0
+        let has_blocking = span.0 > container_x + 0.001 || span.1 < container_x + container_w - 0.001
+        if avail_w + 0.001 >= w || !has_blocking {
+            placed_x = if is_left { span.0 } else { span.1 - w }
+            break
+        }
+        // Advance `y` to the smallest float bottom strictly greater than `y`.
+        let next_y: Option<f32> = .None
+        for i in 0..fc.floats.len() {
+            let bot = fc.floats[i].rect.bottom()
+            if bot > y + 0.001 {
+                if next_y is .Some(ny) {
+                    if bot < ny { next_y = .Some(bot) }
+                } else {
+                    next_y = .Some(bot)
+                }
+            }
+        }
+        if next_y is .Some(ny) {
+            y = ny
+        } else {
+            placed_x = if is_left { container_x } else { container_x + container_w - w }
+            break
+        }
+    }
+    fc.floats.push(FloatBox {
+        rect: vein_core.Rect.new(placed_x, y, w, h),
+        is_left: is_left,
+    })
+    (placed_x, y)
+}
+
+/// Returns the lowest bottom edge of all floats recorded in this BFC (or `min_y`).
+pub fn FloatContext.max_bottom(fc: FloatContext, min_y: f32) -> f32 {
+    let out = min_y
+    for i in 0..fc.floats.len() {
+        let bot = fc.floats[i].rect.bottom()
+        if bot > out {
+            out = bot
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Layout Context & Margin Collapsing State
+// ============================================================================
+
+/// Parameters passed down during top-down box layout.
+@derive(Eq, Show)
+pub struct LayoutCtx {
+    pub cb_w: f32
+    pub cb_h: f32
+    pub cb_h_definite: bool
+    pub origin_x: f32
+    pub origin_y: f32
+    pub pos_cb: vein_core.Rect
+    pub fixed_cb: vein_core.Rect
+    pub forced_content_w: Option<f32>
+    pub forced_content_h: Option<f32>
+    pub shrink_to_fit: bool
+    pub suppress_parent_margin_collapse: bool
+}
+
+/// CSS 2.2 §8.3.1 margin collapse accumulator (tracks max positive and min negative margins).
+@derive(Copy, Eq, Show)
+priv struct MarginCollapse {
+    pos: f32
+    neg: f32
+}
+
+priv fn mc_zero() -> MarginCollapse {
+    MarginCollapse { pos: 0.0, neg: 0.0 }
+}
+
+priv fn mc_from(v: f32) -> MarginCollapse {
+    if v >= 0.0 {
+        MarginCollapse { pos: v, neg: 0.0 }
+    } else {
+        MarginCollapse { pos: 0.0, neg: v }
+    }
+}
+
+priv fn mc_merge(a: MarginCollapse, b: MarginCollapse) -> MarginCollapse {
+    MarginCollapse {
+        pos: f32_max(a.pos, b.pos),
+        neg: f32_min(a.neg, b.neg),
+    }
+}
+
+priv fn mc_value(m: MarginCollapse) -> f32 {
+    m.pos + m.neg
+}
+
+/// Margin-collapsing outcome reported from a block child back to its parent BFC.
+@derive(Copy, Eq, Show)
+priv struct BlockOutcome {
+    top_margin: MarginCollapse
+    bottom_margin: MarginCollapse
+    self_collapsed: bool
+}
+
+/// An out-of-flow positioned box (`absolute` / `fixed`) deferred until its containing block is sized.
+@derive(Copy, Eq, Show)
+priv struct PendingAbsPos {
+    box_id: BoxId
+    static_x: f32
+    static_y: f32
+    is_fixed: bool
+}
+
+// ============================================================================
+// Intrinsic Min-Content / Max-Content Width Measurement
+// ============================================================================
+
+/// Measures `(min_content_outer_width, max_content_outer_width)` (border-box width) of `box_id`
+/// for shrink-to-fit (`inline-block`, `float`, `position: absolute`, `flex-basis: auto`, `grid`, `table`).
+pub fn measure_intrinsic_width(tree: LayoutTree, box_id: BoxId, cb_w: f32) -> (f32, f32) {
+    let idx = box_id.raw.to_u64()
+    let b = tree.boxes[idx]
+    let css = b.style.css
+    let pad = resolve_padding_edges(css.padding, cb_w)
+    let border = resolve_border_edges(css)
+    let chrome_w = pad.horizontal() + border.horizontal()
+
+    if b.kind is .TextRun {
+        let lh_ws = css.white_space
+        return measure_intrinsic_text(b.text, css.font_size, css.letter_spacing, lh_ws, tree.ahem)
+    }
+
+    // If width is explicitly specified, use that (clamped by min/max-width).
+    if resolve_len_checked(css.width, cb_w, true) is .Some(spec_w) {
+        let cw = clamp_content_width(specified_to_content_w(spec_w, css.box_sizing, pad, border), css, cb_w, pad, border)
+        let bw = cw + chrome_w
+        return (bw, bw)
+    }
+
+    let n_ch = b.children.len()
+    if n_ch == 0 {
+        let cw = clamp_content_width(0.0, css, cb_w, pad, border)
+        let bw = cw + chrome_w
+        return (bw, bw)
+    }
+
+    let min_c: f32 = 0.0
+    let max_c: f32 = 0.0
+
+    if b.kind is .Flex {
+        let is_row = css.flex_direction is .Row | .RowReverse
+        let col_gap = f32_max(0.0, css.column_gap.resolve_or(cb_w, 0.0))
+        let flow_count: u64 = 0
+        for ci in 0..n_ch {
+            let cid = b.children[ci]
+            let cb_box = tree.boxes[cid.raw.to_u64()]
+            if cb_box.is_out_of_flow() { continue }
+            let cm = resolve_margin_edges(cb_box.style.css.margin, cb_w)
+            let sub = measure_intrinsic_width(tree, cid, cb_w)
+            let item_min = sub.0 + cm.horizontal()
+            let item_max = sub.1 + cm.horizontal()
+            if is_row {
+                if css.flex_wrap is .NoWrap {
+                    min_c += item_min
+                } else {
+                    min_c = f32_max(min_c, item_min)
+                }
+                max_c += item_max
+                flow_count += 1
+            } else {
+                min_c = f32_max(min_c, item_min)
+                max_c = f32_max(max_c, item_max)
+            }
+        }
+        if is_row && flow_count > 1 {
+            let total_gap = col_gap * (flow_count - 1).to_f32()
+            if css.flex_wrap is .NoWrap { min_c += total_gap }
+            max_c += total_gap
+        }
+    } else if b.kind is .Inline || has_inline_level_children(tree, box_id) {
+        // Inline-level children sit on the same line for max-content, wrap for min-content.
+        let line_max: f32 = 0.0
+        for ci in 0..n_ch {
+            let cid = b.children[ci]
+            let cb_box = tree.boxes[cid.raw.to_u64()]
+            if cb_box.is_out_of_flow() { continue }
+            let cm = resolve_margin_edges(cb_box.style.css.margin, cb_w)
+            let sub = measure_intrinsic_width(tree, cid, cb_w)
+            min_c = f32_max(min_c, sub.0 + cm.horizontal())
+            line_max += sub.1 + cm.horizontal()
+        }
+        max_c = f32_max(max_c, line_max)
+    } else {
+        // Block container: take max of children's intrinsic widths.
+        for ci in 0..n_ch {
+            let cid = b.children[ci]
+            let cb_box = tree.boxes[cid.raw.to_u64()]
+            if cb_box.is_out_of_flow() { continue }
+            let cm = resolve_margin_edges(cb_box.style.css.margin, cb_w)
+            let sub = measure_intrinsic_width(tree, cid, cb_w)
+            min_c = f32_max(min_c, sub.0 + cm.horizontal())
+            max_c = f32_max(max_c, sub.1 + cm.horizontal())
+        }
+    }
+
+    let clamped_min = clamp_content_width(min_c, css, cb_w, pad, border) + chrome_w
+    let clamped_max = clamp_content_width(max_c, css, cb_w, pad, border) + chrome_w
+    (clamped_min, f32_max(clamped_min, clamped_max))
+}
+
+priv fn has_inline_level_children(tree: LayoutTree, box_id: BoxId) -> bool {
+    let idx = box_id.raw.to_u64()
+    for i in 0..tree.boxes[idx].children.len() {
+        let cid = tree.boxes[idx].children[i]
+        let ck = tree.boxes[cid.raw.to_u64()].kind
+        if ck is .TextRun | .Inline | .InlineBlock {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Top-Level Entry Point & Central Box Dispatcher
+// ============================================================================
+
+/// Runs full CSS layout on `tree` starting from `tree.root` (`Viewport`),
+/// populating viewport-absolute `content_rect`, `padding`, `border`, `margin`, and `text_lines`.
+pub fn layout_root(mut tree: LayoutTree) {
+    let vw = tree.viewport.w
+    let vh = tree.viewport.h
+    let vp_rect = vein_core.Rect.new(0.0, 0.0, vw, vh)
+    let root_id = tree.root
+    let r_idx = root_id.raw.to_u64()
+    tree.boxes[r_idx].content_rect = vp_rect
+    tree.boxes[r_idx].padding = vein_core.Edges.zero()
+    tree.boxes[r_idx].border = vein_core.Edges.zero()
+    tree.boxes[r_idx].margin = vein_core.Edges.zero()
+
+    let root_floats = FloatContext.new()
+    let deferred_abs: Vec<PendingAbsPos> = []
+    let cursor_y: f32 = 0.0
+    let pending_m = mc_zero()
+    let has_prev = false
+
+    let children = tree.boxes[r_idx].children.clone()
+    for i in 0..children.len() {
+        let cid = children[i]
+        let c_idx = cid.raw.to_u64()
+        if tree.boxes[c_idx].is_out_of_flow() {
+            deferred_abs.push(PendingAbsPos {
+                box_id: cid,
+                static_x: 0.0,
+                static_y: cursor_y,
+                is_fixed: tree.boxes[c_idx].style.css.position is .Fixed,
+            })
+            continue
+        }
+        let child_ctx = LayoutCtx {
+            cb_w: vw,
+            cb_h: vh,
+            cb_h_definite: true,
+            origin_x: 0.0,
+            origin_y: cursor_y,
+            pos_cb: vp_rect,
+            fixed_cb: vp_rect,
+            forced_content_w: .None,
+            forced_content_h: .None,
+            shrink_to_fit: false,
+            suppress_parent_margin_collapse: true,
+        }
+        let outcome = layout_box_dispatch(mut tree, cid, child_ctx, mut root_floats, mut deferred_abs)
+        if outcome.self_collapsed {
+            pending_m = mc_merge(pending_m, outcome.top_margin)
+        } else {
+            let eff_top = if has_prev {
+                mc_value(mc_merge(pending_m, outcome.top_margin))
+            } else {
+                mc_value(outcome.top_margin)
+            }
+            let dy = cursor_y + eff_top - tree.boxes[c_idx].border_box().y
+            shift_subtree(mut tree, cid, 0.0, dy)
+            cursor_y = tree.boxes[c_idx].border_box().bottom()
+            pending_m = outcome.bottom_margin
+            has_prev = true
+        }
+    }
+
+    // Resolve any deferred positioned boxes anchored to the initial containing block / viewport.
+    resolve_deferred_abs(mut tree, deferred_abs, vp_rect, vp_rect)
+
+    // Apply `position: relative` / `sticky` visual offsets in a post-pass without disturbing siblings.
+    apply_relative_offsets(mut tree, root_id)
+}
+
+priv fn apply_relative_offsets(mut tree: LayoutTree, box_id: BoxId) {
+    let idx = box_id.raw.to_u64()
+    let dx = tree.boxes[idx].rel_dx
+    let dy = tree.boxes[idx].rel_dy
+    if dx != 0.0 || dy != 0.0 {
+        shift_subtree(mut tree, box_id, dx, dy)
+        tree.boxes[idx].rel_dx = 0.0
+        tree.boxes[idx].rel_dy = 0.0
+    }
+    let children = tree.boxes[idx].children.clone()
+    for i in 0..children.len() {
+        apply_relative_offsets(mut tree, children[i])
+    }
+}
+
+/// Central dispatcher laying out any box kind (`Block`, `Flex`, `Grid`, `Table`, `InlineBlock`, etc.).
+priv fn layout_box_dispatch(
+    mut tree: LayoutTree,
+    box_id: BoxId,
+    ctx: LayoutCtx,
+    mut parent_floats: FloatContext,
+    mut parent_abs: Vec<PendingAbsPos>,
+) -> BlockOutcome {
+    let kind = tree.boxes[box_id.raw.to_u64()].kind
+    match kind {
+        .Flex => layout_flex_container(mut tree, box_id, ctx, mut parent_abs)
+        .Grid => layout_grid_container(mut tree, box_id, ctx, mut parent_abs)
+        .Table => layout_table_container(mut tree, box_id, ctx, mut parent_abs)
+        _ => layout_block_child(mut tree, box_id, ctx, mut parent_floats, mut parent_abs)
+    }
+}
+
+// ============================================================================
+// CSS 2.2 §10 Block Container Layout (with Margin Collapsing, Floats & IFC)
+// ============================================================================
+
+priv fn layout_block_child(
+    mut tree: LayoutTree,
+    box_id: BoxId,
+    ctx: LayoutCtx,
+    mut parent_floats: FloatContext,
+    mut parent_abs: Vec<PendingAbsPos>,
+) -> BlockOutcome {
+    let idx = box_id.raw.to_u64()
+    let css = tree.boxes[idx].style.css.clone()
+    let pad = resolve_padding_edges(css.padding, ctx.cb_w)
+    let border = resolve_border_edges(css)
+    let margin = resolve_margin_edges(css.margin, ctx.cb_w)
+
+    // 1. Resolve horizontal width & auto margins (CSS 2.2 §10.3.3).
+    let ml_auto = css.margin.left.is_auto()
+    let mr_auto = css.margin.right.is_auto()
+    let content_w: f32 = 0.0
+    if ctx.forced_content_w is .Some(fw) {
+        content_w = f32_max(0.0, fw)
+    } else if resolve_len_checked(css.width, ctx.cb_w, true) is .Some(spec_w) {
+        content_w = clamp_content_width(specified_to_content_w(spec_w, css.box_sizing, pad, border), css, ctx.cb_w, pad, border)
+        let rem = ctx.cb_w - (content_w + pad.horizontal() + border.horizontal() + margin.left + margin.right)
+        if !ctx.shrink_to_fit {
+            if ml_auto && mr_auto {
+                let half = f32_max(0.0, rem) * 0.5
+                margin.left = half
+                margin.right = half
+            } else if ml_auto {
+                margin.left = f32_max(0.0, rem)
+            } else if mr_auto {
+                margin.right = f32_max(0.0, rem)
+            }
+        }
+    } else if ctx.shrink_to_fit {
+        let intr = measure_intrinsic_width(tree, box_id, ctx.cb_w)
+        let avail_border = f32_max(0.0, ctx.cb_w - margin.horizontal())
+        let chosen_border = f32_min(f32_max(intr.0, avail_border), intr.1)
+        let raw_cw = f32_max(0.0, chosen_border - pad.horizontal() - border.horizontal())
+        content_w = clamp_content_width(raw_cw, css, ctx.cb_w, pad, border)
+    } else {
+        // Auto width fills remaining containing block width (clamped by min/max-width).
+        let raw_cw = f32_max(0.0, ctx.cb_w - margin.horizontal() - pad.horizontal() - border.horizontal())
+        content_w = clamp_content_width(raw_cw, css, ctx.cb_w, pad, border)
+        // If max-width shrank auto width and auto margins are set, center accordingly.
+        let rem = ctx.cb_w - (content_w + pad.horizontal() + border.horizontal() + margin.left + margin.right)
+        if rem > 0.001 {
+            if ml_auto && mr_auto {
+                margin.left = rem * 0.5
+                margin.right = rem * 0.5
+            } else if ml_auto {
+                margin.left = rem
+            }
+        }
+    }
+
+    // 2. Determine definite height if specified.
+    let definite_h: Option<f32> = if ctx.forced_content_h is .Some(fh) {
+        .Some(f32_max(0.0, fh))
+    } else if resolve_len_checked(css.height, ctx.cb_h, ctx.cb_h_definite) is .Some(spec_h) {
+        .Some(clamp_content_height(
+            specified_to_content_h(spec_h, css.box_sizing, pad, border),
+            css,
+            ctx.cb_h,
+            ctx.cb_h_definite,
+            pad,
+            border,
+        ))
+    } else {
+        .None
+    }
+
+    let border_x = ctx.origin_x + margin.left
+    let border_y = ctx.origin_y
+    let content_x = border_x + border.left + pad.left
+    let content_y = border_y + border.top + pad.top
+
+    tree.boxes[idx].padding = pad
+    tree.boxes[idx].border = border
+    tree.boxes[idx].margin = margin
+    tree.boxes[idx].content_rect = vein_core.Rect.new(content_x, content_y, content_w, definite_h ?? 0.0)
+    tree.boxes[idx].text_lines = []
+
+    let establishes_bfc = tree.boxes[idx].establishes_bfc()
+    let is_pos_cb = !(css.position is .Static) || tree.boxes[idx].kind is .Viewport
+    let my_pos_cb = if is_pos_cb {
+        vein_core.Rect.new(
+            border_x + border.left,
+            border_y + border.top,
+            content_w + pad.horizontal(),
+            (definite_h ?? 0.0) + pad.vertical(),
+        )
+    } else {
+        ctx.pos_cb
+    }
+
+    let local_floats = FloatContext.new()
+    let local_abs: Vec<PendingAbsPos> = []
+
+    // Decide whether this block can collapse margins with its first/last in-flow child.
+    let can_collapse_top = !establishes_bfc
+        && !ctx.suppress_parent_margin_collapse
+        && border.top == 0.0
+        && pad.top == 0.0
+    let can_collapse_bottom = !establishes_bfc
+        && !ctx.suppress_parent_margin_collapse
+        && border.bottom == 0.0
+        && pad.bottom == 0.0
+        && definite_h is .None
+
+    let top_mc = mc_from(margin.top)
+    let bot_mc = mc_from(margin.bottom)
+    let content_h: f32 = 0.0
+    let has_inflow_content = false
+
+    if has_inline_level_children(tree, box_id) {
+        // Inline Formatting Context (IFC) inside this block.
+        if establishes_bfc && is_pos_cb {
+            content_h = layout_inline_children(mut tree, box_id, content_x, content_y, content_w, definite_h ?? ctx.cb_h, definite_h is .Some(_), mut local_floats, my_pos_cb, ctx.fixed_cb, mut local_abs)
+        } else if establishes_bfc {
+            content_h = layout_inline_children(mut tree, box_id, content_x, content_y, content_w, definite_h ?? ctx.cb_h, definite_h is .Some(_), mut local_floats, my_pos_cb, ctx.fixed_cb, mut parent_abs)
+        } else if is_pos_cb {
+            content_h = layout_inline_children(mut tree, box_id, content_x, content_y, content_w, definite_h ?? ctx.cb_h, definite_h is .Some(_), mut parent_floats, my_pos_cb, ctx.fixed_cb, mut local_abs)
+        } else {
+            content_h = layout_inline_children(mut tree, box_id, content_x, content_y, content_w, definite_h ?? ctx.cb_h, definite_h is .Some(_), mut parent_floats, my_pos_cb, ctx.fixed_cb, mut parent_abs)
+        }
+        has_inflow_content = content_h > 0.0 || tree.boxes[idx].text_lines.len() > 0
+    } else {
+        // Block Formatting Context children loop.
+        let cursor_y = content_y
+        let pending_m = mc_zero()
+        let seen_non_empty = false
+        let children = tree.boxes[idx].children.clone()
+
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            let c_idx = cid.raw.to_u64()
+
+            // Out-of-flow absolute/fixed children are deferred to their containing block.
+            if tree.boxes[c_idx].is_out_of_flow() {
+                let static_y = if seen_non_empty { cursor_y + mc_value(pending_m) } else { cursor_y }
+                let rec = PendingAbsPos {
+                    box_id: cid,
+                    static_x: content_x,
+                    static_y: static_y,
+                    is_fixed: tree.boxes[c_idx].style.css.position is .Fixed,
+                }
+                if is_pos_cb && !rec.is_fixed {
+                    local_abs.push(rec)
+                } else {
+                    parent_abs.push(rec)
+                }
+                continue
+            }
+
+            // Floated children.
+            if tree.boxes[c_idx].is_float() {
+                let float_y = if seen_non_empty { cursor_y + mc_value(pending_m) } else { cursor_y }
+                let clear_mode = tree.boxes[c_idx].style.css.clear
+                let is_left = tree.boxes[c_idx].style.css.float_mode is .Left
+                if establishes_bfc && is_pos_cb {
+                    float_y = local_floats.clear_y(float_y, clear_mode)
+                    layout_float_child(mut tree, cid, content_x, float_y, content_w, definite_h ?? ctx.cb_h, definite_h is .Some(_), is_left, mut local_floats, my_pos_cb, ctx.fixed_cb, mut local_abs)
+                } else if establishes_bfc {
+                    float_y = local_floats.clear_y(float_y, clear_mode)
+                    layout_float_child(mut tree, cid, content_x, float_y, content_w, definite_h ?? ctx.cb_h, definite_h is .Some(_), is_left, mut local_floats, my_pos_cb, ctx.fixed_cb, mut parent_abs)
+                } else if is_pos_cb {
+                    float_y = parent_floats.clear_y(float_y, clear_mode)
+                    layout_float_child(mut tree, cid, content_x, float_y, content_w, definite_h ?? ctx.cb_h, definite_h is .Some(_), is_left, mut parent_floats, my_pos_cb, ctx.fixed_cb, mut local_abs)
+                } else {
+                    float_y = parent_floats.clear_y(float_y, clear_mode)
+                    layout_float_child(mut tree, cid, content_x, float_y, content_w, definite_h ?? ctx.cb_h, definite_h is .Some(_), is_left, mut parent_floats, my_pos_cb, ctx.fixed_cb, mut parent_abs)
+                }
+                continue
+            }
+
+            // Normal in-flow block-level child (Block, Flex, Grid, Table, AnonymousBlock).
+            let c_clear = tree.boxes[c_idx].style.css.clear
+            let clear_floor = if establishes_bfc {
+                local_floats.clear_y(cursor_y, c_clear)
+            } else {
+                parent_floats.clear_y(cursor_y, c_clear)
+            }
+
+            // If child establishes a BFC (e.g. overflow:hidden), shift/shrink it to avoid active floats!
+            let child_origin_x = content_x
+            let child_cb_w = content_w
+            let child_is_bfc = tree.boxes[c_idx].establishes_bfc()
+            if child_is_bfc {
+                let check_y = f32_max(cursor_y, clear_floor)
+                let span = if establishes_bfc {
+                    local_floats.available_span(check_y, 1.0, content_x, content_w)
+                } else {
+                    parent_floats.available_span(check_y, 1.0, content_x, content_w)
+                }
+                child_origin_x = span.0
+                child_cb_w = f32_max(0.0, span.1 - span.0)
+            }
+
+            let child_is_body = tree.boxes[idx].parent == .Some(tree.root)
+            let child_ctx = LayoutCtx {
+                cb_w: child_cb_w,
+                cb_h: definite_h ?? ctx.cb_h,
+                cb_h_definite: definite_h is .Some(_),
+                origin_x: child_origin_x,
+                origin_y: cursor_y,
+                pos_cb: my_pos_cb,
+                fixed_cb: ctx.fixed_cb,
+                forced_content_w: .None,
+                forced_content_h: .None,
+                shrink_to_fit: false,
+                suppress_parent_margin_collapse: child_is_body,
+            }
+            let outcome = if establishes_bfc && is_pos_cb {
+                layout_box_dispatch(mut tree, cid, child_ctx, mut local_floats, mut local_abs)
+            } else if establishes_bfc {
+                layout_box_dispatch(mut tree, cid, child_ctx, mut local_floats, mut parent_abs)
+            } else if is_pos_cb {
+                layout_box_dispatch(mut tree, cid, child_ctx, mut parent_floats, mut local_abs)
+            } else {
+                layout_box_dispatch(mut tree, cid, child_ctx, mut parent_floats, mut parent_abs)
+            }
+
+            if outcome.self_collapsed {
+                let empty_top = mc_from(tree.boxes[c_idx].margin.top)
+                let empty_y = if !seen_non_empty && can_collapse_top {
+                    cursor_y
+                } else {
+                    cursor_y + mc_value(mc_merge(pending_m, empty_top))
+                }
+                let cur_by = tree.boxes[c_idx].border_box().y
+                shift_subtree(mut tree, cid, 0.0, empty_y - cur_by)
+                if !seen_non_empty && can_collapse_top {
+                    top_mc = mc_merge(top_mc, outcome.top_margin)
+                } else {
+                    pending_m = mc_merge(pending_m, outcome.top_margin)
+                }
+            } else {
+                let placed_y = cursor_y
+                if !seen_non_empty {
+                    if can_collapse_top && c_clear is .None {
+                        // Collapse first child's top margin into parent's top margin.
+                        top_mc = mc_merge(top_mc, outcome.top_margin)
+                        placed_y = cursor_y
+                    } else {
+                        let m_y = cursor_y + mc_value(mc_merge(pending_m, outcome.top_margin))
+                        placed_y = if c_clear is .None { m_y } else { f32_max(m_y, clear_floor) }
+                    }
+                    seen_non_empty = true
+                } else {
+                    let collapsed = mc_value(mc_merge(pending_m, outcome.top_margin))
+                    let m_y = cursor_y + collapsed
+                    placed_y = if c_clear is .None { m_y } else { f32_max(m_y, clear_floor) }
+                }
+                let cur_by = tree.boxes[c_idx].border_box().y
+                shift_subtree(mut tree, cid, 0.0, placed_y - cur_by)
+                cursor_y = tree.boxes[c_idx].border_box().bottom()
+                pending_m = outcome.bottom_margin
+                has_inflow_content = true
+            }
+        }
+
+        if seen_non_empty {
+            if can_collapse_bottom {
+                bot_mc = mc_merge(bot_mc, pending_m)
+                content_h = cursor_y - content_y
+            } else {
+                content_h = (cursor_y - content_y) + mc_value(pending_m)
+            }
+        } else {
+            // Only self-collapsed or float/abs children.
+            if can_collapse_top {
+                top_mc = mc_merge(top_mc, pending_m)
+            }
+            if can_collapse_bottom {
+                bot_mc = mc_merge(bot_mc, pending_m)
+            }
+            content_h = 0.0
+        }
+    }
+
+    // BFC containers expand auto height to enclose their internal floats (CSS 2.2 §10.6.7).
+    if establishes_bfc && definite_h is .None {
+        let float_bot = local_floats.max_bottom(content_y)
+        let float_h = float_bot - content_y
+        if float_h > content_h {
+            content_h = float_h
+        }
+    }
+
+    let final_h = if definite_h is .Some(dh) {
+        dh
+    } else {
+        clamp_content_height(content_h, css, ctx.cb_h, ctx.cb_h_definite, pad, border)
+    }
+    tree.boxes[idx].content_rect.h = final_h
+
+    // Update positioned CB height now that `final_h` is known, and place any local absolute children!
+    if is_pos_cb && local_abs.len() > 0 {
+        let final_pos_cb = tree.boxes[idx].padding_box()
+        resolve_deferred_abs(mut tree, local_abs, final_pos_cb, ctx.fixed_cb)
+    } else if local_abs.len() > 0 {
+        for i in 0..local_abs.len() {
+            parent_abs.push(local_abs[i])
+        }
+    }
+
+    // Record `position: relative` / `sticky` visual offset for post-pass (does not disturb siblings).
+    if css.position is .Relative | .Sticky {
+        tree.boxes[idx].rel_dx = resolve_relative_dx(css, ctx.cb_w)
+        tree.boxes[idx].rel_dy = resolve_relative_dy(css, ctx.cb_h, ctx.cb_h_definite)
+    }
+
+    let self_collapsed = !establishes_bfc
+        && !ctx.suppress_parent_margin_collapse
+        && !has_inflow_content
+        && final_h == 0.0
+        && border.top == 0.0
+        && border.bottom == 0.0
+        && pad.top == 0.0
+        && pad.bottom == 0.0
+        && definite_h is .None
+
+    if self_collapsed {
+        let merged = mc_merge(top_mc, bot_mc)
+        BlockOutcome { top_margin: merged, bottom_margin: merged, self_collapsed: true }
+    } else {
+        BlockOutcome { top_margin: top_mc, bottom_margin: bot_mc, self_collapsed: false }
+    }
+}
+
+priv fn resolve_relative_dx(css: vein_css.ComputedStyle, cb_w: f32) -> f32 {
+    if resolve_len_checked(css.left, cb_w, true) is .Some(l) {
+        return l
+    }
+    if resolve_len_checked(css.right, cb_w, true) is .Some(r) {
+        return -r
+    }
+    0.0
+}
+
+priv fn resolve_relative_dy(css: vein_css.ComputedStyle, cb_h: f32, cb_h_definite: bool) -> f32 {
+    if resolve_len_checked(css.top, cb_h, cb_h_definite) is .Some(t) {
+        return t
+    }
+    if resolve_len_checked(css.bottom, cb_h, cb_h_definite) is .Some(b) {
+        return -b
+    }
+    0.0
+}
+
+/// Lays out and places one floated box inside `floats`.
+priv fn layout_float_child(
+    mut tree: LayoutTree,
+    cid: BoxId,
+    container_x: f32,
+    min_y: f32,
+    container_w: f32,
+    cb_h: f32,
+    cb_h_definite: bool,
+    is_left: bool,
+    mut floats: FloatContext,
+    pos_cb: vein_core.Rect,
+    fixed_cb: vein_core.Rect,
+    mut parent_abs: Vec<PendingAbsPos>,
+) {
+    let f_ctx = LayoutCtx {
+        cb_w: container_w,
+        cb_h: cb_h,
+        cb_h_definite: cb_h_definite,
+        origin_x: container_x,
+        origin_y: min_y,
+        pos_cb: pos_cb,
+        fixed_cb: fixed_cb,
+        forced_content_w: .None,
+        forced_content_h: .None,
+        shrink_to_fit: true,
+        suppress_parent_margin_collapse: true,
+    }
+    let dummy_floats = FloatContext.new()
+    let _ = layout_box_dispatch(mut tree, cid, f_ctx, mut dummy_floats, mut parent_abs)
+    let mbox = tree.boxes[cid.raw.to_u64()].margin_box()
+    let placed = floats.place_float(is_left, mbox.w, mbox.h, min_y, container_x, container_w)
+    shift_subtree(mut tree, cid, placed.0 - mbox.x, placed.1 - mbox.y)
+}
+
+// ============================================================================
+// Inline Formatting Context (IFC): Text Runs, Inline Spans & Inline-Blocks
+// ============================================================================
+
+priv enum InlineItem {
+    Word { text: str, width: f32, height: f32, font_size: f32, baseline: f32, owner: BoxId, node_id: Option<vein_dom.NodeId> }
+    Space { width: f32, height: f32, font_size: f32, baseline: f32, preserve: bool, owner: BoxId, node_id: Option<vein_dom.NodeId> }
+    HardBreak { height: f32 }
+    AtomicBox { box_id: BoxId, width: f32, height: f32, baseline: f32 }
+}
+
+priv fn collect_inline_items(
+    mut tree: LayoutTree,
+    parent_id: BoxId,
+    cb_w: f32,
+    cb_h: f32,
+    cb_h_definite: bool,
+    pos_cb: vein_core.Rect,
+    fixed_cb: vein_core.Rect,
+    mut parent_abs: Vec<PendingAbsPos>,
+    mut out: Vec<InlineItem>,
+    mut inline_owners: Vec<BoxId>,
+) {
+    let p_idx = parent_id.raw.to_u64()
+    let children = tree.boxes[p_idx].children.clone()
+    for ci in 0..children.len() {
+        let cid = children[ci]
+        let c_idx = cid.raw.to_u64()
+        let ck = tree.boxes[c_idx].kind
+        if tree.boxes[c_idx].is_out_of_flow() {
+            parent_abs.push(PendingAbsPos {
+                box_id: cid,
+                static_x: tree.boxes[p_idx].content_rect.x,
+                static_y: tree.boxes[p_idx].content_rect.y,
+                is_fixed: tree.boxes[c_idx].style.css.position is .Fixed,
+            })
+            continue
+        }
+        match ck {
+            .TextRun => {
+                let css = tree.boxes[c_idx].style.css.clone()
+                let text = tree.boxes[c_idx].text.clone()
+                let lh = resolved_line_height(css.line_height, css.font_size, tree.ahem)
+                let base = baseline_offset(css.font_size, lh, tree.ahem)
+                let norm = normalize_whitespace(text, css.white_space)
+                let preserve = css.white_space is .Pre | .PreWrap | .BreakSpaces
+                let nid = tree.boxes[c_idx].node_id
+                let bytes: [u8] = norm
+                let n = bytes.len()
+                let i: u64 = 0
+                while i < n {
+                    if bytes[i] == 10u8 {
+                        out.push(.HardBreak { height: lh })
+                        i += 1
+                    } else if bytes[i] == 32u8 {
+                        let start = i
+                        while i < n && bytes[i] == 32u8 { i += 1 }
+                        let sl: view str = norm[start..i]
+                        let sw = measure_text_width(sl, css.font_size, css.letter_spacing, tree.ahem)
+                        out.push(.Space { width: sw, height: lh, font_size: css.font_size, baseline: base, preserve: preserve, owner: cid, node_id: nid })
+                    } else {
+                        let start = i
+                        while i < n && bytes[i] != 32u8 && bytes[i] != 10u8 { i += 1 }
+                        let sl: view str = norm[start..i]
+                        let word = std.text.from_utf8_slice(sl) ?? ""
+                        let ww = measure_text_width(word, css.font_size, css.letter_spacing, tree.ahem)
+                        out.push(.Word { text: move word, width: ww, height: lh, font_size: css.font_size, baseline: base, owner: cid, node_id: nid })
+                    }
+                }
+            }
+            .Inline => {
+                inline_owners.push(cid)
+                collect_inline_items(mut tree, cid, cb_w, cb_h, cb_h_definite, pos_cb, fixed_cb, mut parent_abs, mut out, mut inline_owners)
+            }
+            .InlineBlock | .Flex | .Grid | .Table | .Block | .AnonymousBlock => {
+                // Lay out atomic inline-level box with shrink-to-fit.
+                let ib_ctx = LayoutCtx {
+                    cb_w: cb_w,
+                    cb_h: cb_h,
+                    cb_h_definite: cb_h_definite,
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    pos_cb: pos_cb,
+                    fixed_cb: fixed_cb,
+                    forced_content_w: .None,
+                    forced_content_h: .None,
+                    shrink_to_fit: true,
+                    suppress_parent_margin_collapse: true,
+                }
+                let dummy_floats = FloatContext.new()
+                let _ = layout_box_dispatch(mut tree, cid, ib_ctx, mut dummy_floats, mut parent_abs)
+                let mbox = tree.boxes[c_idx].margin_box()
+                let ib_base = mbox.h
+                if tree.boxes[c_idx].text_lines.len() > 0 {
+                    let last_line = tree.boxes[c_idx].text_lines[tree.boxes[c_idx].text_lines.len() - 1]
+                    ib_base = (last_line.rect.y - mbox.y) + last_line.baseline
+                }
+                out.push(.AtomicBox { box_id: cid, width: mbox.w, height: mbox.h, baseline: ib_base })
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn layout_inline_children(
+    mut tree: LayoutTree,
+    container_id: BoxId,
+    origin_x: f32,
+    origin_y: f32,
+    max_width: f32,
+    cb_h: f32,
+    cb_h_definite: bool,
+    mut floats: FloatContext,
+    pos_cb: vein_core.Rect,
+    fixed_cb: vein_core.Rect,
+    mut parent_abs: Vec<PendingAbsPos>,
+) -> f32 {
+    let c_idx = container_id.raw.to_u64()
+    let css = tree.boxes[c_idx].style.css.clone()
+    let default_lh = resolved_line_height(css.line_height, css.font_size, tree.ahem)
+    let allow_wrap = css.white_space is .Normal | .PreWrap | .PreLine | .BreakSpaces
+
+    let items: Vec<InlineItem> = []
+    let inline_owners: Vec<BoxId> = []
+    collect_inline_items(mut tree, container_id, max_width, cb_h, cb_h_definite, pos_cb, fixed_cb, mut parent_abs, mut items, mut inline_owners)
+
+    if items.len() == 0 {
+        return 0.0
+    }
+
+    let lines: Vec<LineFragment> = []
+    let y = origin_y
+
+    // Line accumulator state
+    let cur_frags: Vec<TextFragment> = []
+    let cur_atoms: Vec<(BoxId, f32)> = []
+    let cur_w: f32 = 0.0
+    let cur_h: f32 = 0.0
+    let cur_base: f32 = 0.0
+    let pending_sp_w: f32 = 0.0
+    let pending_sp_h: f32 = 0.0
+    let pending_sp_preserve = false
+    let line_has_content = false
+
+    let span = floats.available_span(y, default_lh, origin_x, max_width)
+    let line_x = span.0
+    let line_max_w = span.1 - span.0
+
+    for ii in 0..items.len() {
+        match items[ii] {
+            .HardBreak { height } => {
+                let lh = f32_max(cur_h, height)
+                let align_dx = compute_text_align_dx(css.text_align, line_max_w, cur_w)
+                finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x + align_dx, y, cur_w, lh, cur_base)
+                cur_frags = []
+                cur_atoms = []
+                cur_w = 0.0
+                cur_h = 0.0
+                cur_base = 0.0
+                pending_sp_w = 0.0
+                pending_sp_h = 0.0
+                pending_sp_preserve = false
+                line_has_content = false
+                y += lh
+                let ns = floats.available_span(y, default_lh, origin_x, max_width)
+                line_x = ns.0
+                line_max_w = ns.1 - ns.0
+            }
+            .Space { width, height, preserve, .. } => {
+                if line_has_content || preserve {
+                    pending_sp_w += width
+                    pending_sp_h = f32_max(pending_sp_h, height)
+                    pending_sp_preserve = preserve
+                }
+            }
+            .Word { text, width, height, font_size, baseline, owner, node_id } => {
+                if allow_wrap && line_has_content && line_max_w > 0.0 && cur_w + pending_sp_w + width > line_max_w + 0.001 {
+                    let lh = f32_max(cur_h, default_lh)
+                    let align_dx = compute_text_align_dx(css.text_align, line_max_w, cur_w)
+                    finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x + align_dx, y, cur_w, lh, cur_base)
+                    cur_frags = []
+                    cur_atoms = []
+                    cur_w = 0.0
+                    cur_h = 0.0
+                    cur_base = 0.0
+                    pending_sp_w = 0.0
+                    pending_sp_h = 0.0
+                    pending_sp_preserve = false
+                    line_has_content = false
+                    y += lh
+                    let ns = floats.available_span(y, default_lh, origin_x, max_width)
+                    line_x = ns.0
+                    line_max_w = ns.1 - ns.0
+                }
+                if pending_sp_w > 0.0 {
+                    // Merge space into previous text fragment if same owner, else advance cursor.
+                    if cur_frags.len() > 0 && cur_frags[cur_frags.len() - 1].node_id == node_id {
+                        let last = cur_frags.len() - 1
+                        cur_frags[last].text.push(" ")
+                        cur_frags[last].rect.w += pending_sp_w
+                    }
+                    cur_w += pending_sp_w
+                    cur_h = f32_max(cur_h, pending_sp_h)
+                    pending_sp_w = 0.0
+                    pending_sp_h = 0.0
+                }
+                let fx = line_x + cur_w
+                if cur_frags.len() > 0 && cur_frags[cur_frags.len() - 1].node_id == node_id && (cur_frags[cur_frags.len() - 1].rect.right() - fx) > -0.01 && (cur_frags[cur_frags.len() - 1].rect.right() - fx) < 0.01 {
+                    let last = cur_frags.len() - 1
+                    cur_frags[last].text.push(text)
+                    cur_frags[last].rect.w += width
+                } else {
+                    cur_frags.push(TextFragment {
+                        text: text.clone(),
+                        rect: vein_core.Rect.new(fx, y, width, height),
+                        font_size: font_size,
+                        baseline: baseline,
+                        node_id: node_id,
+                    })
+                }
+                // Update owner TextRun bounding box.
+                let o_idx = owner.raw.to_u64()
+                let wr = vein_core.Rect.new(fx, y, width, height)
+                if tree.boxes[o_idx].content_rect.w == 0.0 && tree.boxes[o_idx].content_rect.h == 0.0 {
+                    tree.boxes[o_idx].content_rect = wr
+                } else {
+                    tree.boxes[o_idx].content_rect = tree.boxes[o_idx].content_rect.union_rect(wr)
+                }
+                cur_w += width
+                cur_h = f32_max(cur_h, height)
+                cur_base = f32_max(cur_base, baseline)
+                line_has_content = true
+            }
+            .AtomicBox { box_id, width, height, baseline } => {
+                if allow_wrap && line_has_content && line_max_w > 0.0 && cur_w + pending_sp_w + width > line_max_w + 0.001 {
+                    let lh = f32_max(cur_h, default_lh)
+                    let align_dx = compute_text_align_dx(css.text_align, line_max_w, cur_w)
+                    finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x + align_dx, y, cur_w, lh, cur_base)
+                    cur_frags = []
+                    cur_atoms = []
+                    cur_w = 0.0
+                    cur_h = 0.0
+                    cur_base = 0.0
+                    pending_sp_w = 0.0
+                    pending_sp_h = 0.0
+                    pending_sp_preserve = false
+                    line_has_content = false
+                    y += lh
+                    let ns = floats.available_span(y, f32_max(default_lh, height), origin_x, max_width)
+                    line_x = ns.0
+                    line_max_w = ns.1 - ns.0
+                }
+                if pending_sp_w > 0.0 {
+                    cur_w += pending_sp_w
+                    pending_sp_w = 0.0
+                    pending_sp_h = 0.0
+                }
+                let mbox = tree.boxes[box_id.raw.to_u64()].margin_box()
+                shift_subtree(mut tree, box_id, (line_x + cur_w) - mbox.x, y - mbox.y)
+                cur_atoms.push((box_id, baseline))
+                cur_w += width
+                cur_h = f32_max(cur_h, height)
+                cur_base = f32_max(cur_base, baseline)
+                line_has_content = true
+            }
+        }
+    }
+
+    if line_has_content || (pending_sp_preserve && pending_sp_w > 0.0) {
+        if pending_sp_preserve {
+            cur_w += pending_sp_w
+            cur_h = f32_max(cur_h, pending_sp_h)
+        }
+        let lh = f32_max(cur_h, default_lh)
+        let align_dx = compute_text_align_dx(css.text_align, line_max_w, cur_w)
+        finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x + align_dx, y, cur_w, lh, cur_base)
+        y += lh
+    }
+
+    // Compute bounding boxes for inline wrapper spans (bottom-up so nested spans enclose children).
+    let oi = inline_owners.len()
+    while oi > 0 {
+        oi -= 1
+        let sid = inline_owners[oi]
+        let s_idx = sid.raw.to_u64()
+        let acc: Option<vein_core.Rect> = .None
+        for ci in 0..tree.boxes[s_idx].children.len() {
+            let ch = tree.boxes[s_idx].children[ci]
+            let r = tree.boxes[ch.raw.to_u64()].border_box()
+            if r.w > 0.0 || r.h > 0.0 {
+                if acc is .Some(a) {
+                    acc = .Some(a.union_rect(r))
+                } else {
+                    acc = .Some(r)
+                }
+            }
+        }
+        if acc is .Some(r) {
+            tree.boxes[s_idx].content_rect = r
+        }
+    }
+
+    tree.boxes[c_idx].text_lines = move lines
+    y - origin_y
+}
+
+priv fn compute_text_align_dx(align: vein_css.TextAlign, line_max_w: f32, cur_w: f32) -> f32 {
+    if line_max_w <= cur_w {
+        return 0.0
+    }
+    match align {
+        .Center => (line_max_w - cur_w) * 0.5
+        .Right | .End => line_max_w - cur_w
+        _ => 0.0
+    }
+}
+
+priv fn finish_inline_line(
+    mut tree: LayoutTree,
+    mut lines: Vec<LineFragment>,
+    move frags: Vec<TextFragment>,
+    move atoms: Vec<(BoxId, f32)>,
+    line_x: f32,
+    line_y: f32,
+    line_w: f32,
+    line_h: f32,
+    baseline: f32,
+) {
+    let shift_x = if frags.len() > 0 { line_x - frags[0].rect.x } else { 0.0 }
+    if shift_x != 0.0 {
+        for fi in 0..frags.len() {
+            frags[fi].rect.x += shift_x
+        }
+    }
+    for ai in 0..atoms.len() {
+        let aid = atoms[ai].0
+        let item_base = atoms[ai].1
+        let a_idx = aid.raw.to_u64()
+        let mbox = tree.boxes[a_idx].margin_box()
+        let va = tree.boxes[a_idx].style.css.vertical_align
+        let dy: f32 = match va {
+            .Top | .TextTop => 0.0
+            .Bottom | .TextBottom => f32_max(0.0, line_h - mbox.h)
+            .Middle => f32_max(0.0, (line_h - mbox.h) * 0.5)
+            .Px(px) => f32_max(0.0, baseline - item_base - px)
+            _ => f32_max(0.0, baseline - item_base)
+        }
+        if shift_x != 0.0 || dy != 0.0 {
+            shift_subtree(mut tree, aid, shift_x, dy)
+        }
+    }
+    lines.push(LineFragment {
+        rect: vein_core.Rect.new(line_x, line_y, line_w, line_h),
+        baseline: baseline,
+        fragments: move frags,
+    })
+}
+
+// ============================================================================
+// Out-of-Flow Positioning (`position: absolute` & `position: fixed`)
+// ============================================================================
+
+/// Resolves all deferred `absolute` and `fixed` boxes against their containing blocks
+/// following CSS 2.2 §10.3.7 (horizontal) and §10.6.4 (vertical).
+priv fn resolve_deferred_abs(
+    mut tree: LayoutTree,
+    deferred: Vec<PendingAbsPos>,
+    pos_cb: vein_core.Rect,
+    fixed_cb: vein_core.Rect,
+) {
+    for i in 0..deferred.len() {
+        let item = deferred[i]
+        let cb = if item.is_fixed { fixed_cb } else { pos_cb }
+        layout_abspos_box(mut tree, item.box_id, cb, fixed_cb, item.static_x, item.static_y)
+    }
+}
+
+priv fn layout_abspos_box(
+    mut tree: LayoutTree,
+    box_id: BoxId,
+    cb: vein_core.Rect,
+    fixed_cb: vein_core.Rect,
+    static_x: f32,
+    static_y: f32,
+) {
+    let idx = box_id.raw.to_u64()
+    let css = tree.boxes[idx].style.css.clone()
+    let pad = resolve_padding_edges(css.padding, cb.w)
+    let border = resolve_border_edges(css)
+    let margin = resolve_margin_edges(css.margin, cb.w)
+    let chrome_w = pad.horizontal() + border.horizontal()
+    let chrome_h = pad.vertical() + border.vertical()
+
+    let left_opt = resolve_len_checked(css.left, cb.w, true)
+    let right_opt = resolve_len_checked(css.right, cb.w, true)
+    let top_opt = resolve_len_checked(css.top, cb.h, true)
+    let bottom_opt = resolve_len_checked(css.bottom, cb.h, true)
+    let width_opt = resolve_len_checked(css.width, cb.w, true)
+    let height_opt = resolve_len_checked(css.height, cb.h, true)
+
+    let ml_auto = css.margin.left.is_auto()
+    let mr_auto = css.margin.right.is_auto()
+    let mt_auto = css.margin.top.is_auto()
+    let mb_auto = css.margin.bottom.is_auto()
+
+    // Horizontal equation (CSS 2.2 §10.3.7)
+    let forced_w: Option<f32> = .None
+    if width_opt is .Some(sw) {
+        forced_w = .Some(clamp_content_width(specified_to_content_w(sw, css.box_sizing, pad, border), css, cb.w, pad, border))
+    } else if left_opt is .Some(l) && right_opt is .Some(r) {
+        // Inset stretch!
+        let stretch_cw = f32_max(0.0, cb.w - l - r - margin.horizontal() - chrome_w)
+        forced_w = .Some(clamp_content_width(stretch_cw, css, cb.w, pad, border))
+    }
+
+    // Vertical equation (CSS 2.2 §10.6.4)
+    let forced_h: Option<f32> = .None
+    if height_opt is .Some(sh) {
+        forced_h = .Some(clamp_content_height(specified_to_content_h(sh, css.box_sizing, pad, border), css, cb.h, true, pad, border))
+    } else if top_opt is .Some(t) && bottom_opt is .Some(b) {
+        let stretch_ch = f32_max(0.0, cb.h - t - b - margin.vertical() - chrome_h)
+        forced_h = .Some(clamp_content_height(stretch_ch, css, cb.h, true, pad, border))
+    }
+
+    // Lay out contents to determine final content dimensions (shrink-to-fit if width auto).
+    let abs_ctx = LayoutCtx {
+        cb_w: cb.w,
+        cb_h: cb.h,
+        cb_h_definite: true,
+        origin_x: cb.x,
+        origin_y: cb.y,
+        pos_cb: cb,
+        fixed_cb: fixed_cb,
+        forced_content_w: forced_w,
+        forced_content_h: forced_h,
+        shrink_to_fit: forced_w is .None,
+        suppress_parent_margin_collapse: true,
+    }
+    let dummy_floats = FloatContext.new()
+    let nested_abs: Vec<PendingAbsPos> = []
+    let _ = layout_box_dispatch(mut tree, box_id, abs_ctx, mut dummy_floats, mut nested_abs)
+
+    let bw = tree.boxes[idx].border_box().w
+    let bh = tree.boxes[idx].border_box().h
+
+    // Resolve horizontal position + auto margins.
+    let target_border_x = static_x + margin.left
+    if left_opt is .Some(l) && right_opt is .Some(r) {
+        let rem = cb.w - l - r - bw
+        if ml_auto && mr_auto {
+            let half = rem * 0.5
+            margin.left = half
+            margin.right = half
+            target_border_x = cb.x + l + half
+        } else if ml_auto {
+            margin.left = rem - margin.right
+            target_border_x = cb.x + l + margin.left
+        } else if mr_auto {
+            margin.right = rem - margin.left
+            target_border_x = cb.x + l + margin.left
+        } else {
+            target_border_x = cb.x + l + margin.left
+        }
+    } else if left_opt is .Some(l) {
+        target_border_x = cb.x + l + margin.left
+    } else if right_opt is .Some(r) {
+        target_border_x = cb.right() - r - margin.right - bw
+    }
+
+    // Resolve vertical position + auto margins.
+    let target_border_y = static_y + margin.top
+    if top_opt is .Some(t) && bottom_opt is .Some(b) {
+        let rem = cb.h - t - b - bh
+        if mt_auto && mb_auto {
+            let half = rem * 0.5
+            margin.top = half
+            margin.bottom = half
+            target_border_y = cb.y + t + half
+        } else if mt_auto {
+            margin.top = rem - margin.bottom
+            target_border_y = cb.y + t + margin.top
+        } else if mb_auto {
+            margin.bottom = rem - margin.top
+            target_border_y = cb.y + t + margin.top
+        } else {
+            target_border_y = cb.y + t + margin.top
+        }
+    } else if top_opt is .Some(t) {
+        target_border_y = cb.y + t + margin.top
+    } else if bottom_opt is .Some(b) {
+        target_border_y = cb.bottom() - b - margin.bottom - bh
+    }
+
+    tree.boxes[idx].margin = margin
+    let cur_bb = tree.boxes[idx].border_box()
+    shift_subtree(mut tree, box_id, target_border_x - cur_bb.x, target_border_y - cur_bb.y)
+
+    if nested_abs.len() > 0 {
+        let my_cb = tree.boxes[idx].padding_box()
+        resolve_deferred_abs(mut tree, nested_abs, my_cb, fixed_cb)
+    }
+}

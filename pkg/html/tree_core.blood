@@ -1,0 +1,1466 @@
+/// Core WHATWG HTML5 Tree Builder state, stack of open elements, scope checks,
+/// active formatting elements (with Noah's Ark clause), foster parenting,
+/// and the bounded Adoption Agency Algorithm (outer <= 8, inner <= 3).
+namespace vein_html
+
+/// WHATWG §13.2.6.4.7 Adoption Agency Algorithm outer loop bound.
+pub const AAA_OUTER_MAX: u64 = 8
+
+/// WHATWG §13.2.6.4.7 Adoption Agency Algorithm inner loop bound.
+pub const AAA_INNER_MAX: u64 = 3
+
+/// WHATWG §13.2.4.3 Active Formatting Elements Noah's Ark limit.
+pub const NOAH_ARK_LIMIT: u64 = 3
+
+/// All 23 WHATWG HTML5 Tree Construction insertion modes (§13.2.4.1).
+@derive(Copy, Eq, Hash, Show)
+pub enum InsertionMode {
+    Initial,
+    BeforeHtml,
+    BeforeHead,
+    InHead,
+    InHeadNoscript,
+    AfterHead,
+    InBody,
+    Text,
+    InTable,
+    InTableText,
+    InCaption,
+    InColumnGroup,
+    InTableBody,
+    InRow,
+    InCell,
+    InSelect,
+    InSelectInTable,
+    InTemplate,
+    AfterBody,
+    InFrameset,
+    AfterFrameset,
+    AfterAfterBody,
+    AfterAfterFrameset,
+}
+
+/// Entry in the List of Active Formatting Elements (§13.2.4.3).
+priv enum ActiveFormattingEntry {
+    Marker,
+    Element {
+        node: vein_dom.NodeId,
+        tag_name: str,
+        attrs: Vec<TokenAttribute>,
+    },
+}
+
+/// Target location in the DOM for inserting a newly created or moved node (§13.2.6.1).
+@derive(Copy, Eq, Show)
+priv struct InsertionLocation {
+    parent: vein_dom.NodeId
+    before: Option<vein_dom.NodeId>
+}
+
+/// Scope barrier classification (§13.2.4.2).
+@derive(Copy, Eq)
+priv enum ScopeKind {
+    Base,
+    ListItem,
+    Button,
+    Table,
+    Select,
+}
+
+/// Complete WHATWG HTML5 Tree Builder state machine (§13.2.4).
+pub struct TreeBuilder {
+    pub dom: vein_dom.DomArena
+    pub tokenizer: Tokenizer
+    priv doc_root: vein_dom.NodeId
+    priv open_elements: Vec<vein_dom.NodeId>
+    priv active_formatting: Vec<ActiveFormattingEntry>
+    priv head_element: Option<vein_dom.NodeId>
+    priv form_element: Option<vein_dom.NodeId>
+    priv insertion_mode: InsertionMode
+    priv original_insertion_mode: InsertionMode
+    priv template_modes: Vec<InsertionMode>
+    priv frameset_ok: bool
+    priv scripting: bool
+    priv foster_parenting: bool
+    priv ignore_lf: bool
+    priv pending_table_chars: std.bytes.Bytes
+    priv pending_table_has_non_ws: bool
+    priv is_fragment: bool
+    priv context_element: Option<vein_dom.NodeId>
+    priv stop_parsing: bool
+    priv ack_self_closing: bool
+    priv force_html_rules_once: bool
+}
+
+/// Constructs a new `TreeBuilder` for parsing a full HTML document.
+pub fn TreeBuilder.new(html: str, script_enabled: bool) -> TreeBuilder {
+    let dom = vein_dom.DomArena.new()
+    let doc_root = dom.doc()
+    let opts = TokenizerOptions {
+        initial_state: .Data,
+        last_start_tag: .None,
+        cdata_allowed: false,
+        coalesce_characters: true,
+        emit_errors: false,
+    }
+    let tok = Tokenizer.with_options(html, opts)
+    TreeBuilder {
+        dom: move dom,
+        tokenizer: move tok,
+        doc_root: doc_root,
+        open_elements: Vec.with_capacity(32),
+        active_formatting: Vec.with_capacity(16),
+        head_element: .None,
+        form_element: .None,
+        insertion_mode: .Initial,
+        original_insertion_mode: .Initial,
+        template_modes: Vec.new(),
+        frameset_ok: true,
+        scripting: script_enabled,
+        foster_parenting: false,
+        ignore_lf: false,
+        pending_table_chars: std.bytes.Bytes.new(),
+        pending_table_has_non_ws: false,
+        is_fragment: false,
+        context_element: .None,
+        stop_parsing: false,
+        ack_self_closing: false,
+        force_html_rules_once: false,
+    }
+}
+
+/// Constructs a `TreeBuilder` configured per WHATWG §13.4 HTML Fragment Parsing Algorithm.
+priv fn tree_builder_for_fragment(
+    move dom: vein_dom.DomArena,
+    context_tag: str,
+    context_ns: vein_dom.Namespace,
+    html: str,
+    script_enabled: bool,
+) -> (TreeBuilder, vein_dom.NodeId, vein_dom.NodeId, vein_dom.NodeId) {
+    let norm_ctx = if context_ns == .Html {
+        vein_core.ascii_lower(context_tag)
+    } else {
+        clone_str_owned(context_tag)
+    }
+    let temp_doc = dom.create_document(dom.quirks_mode())
+    let ctx_el = dom.create_element_ns(norm_ctx, context_ns)
+    let root_html = dom.create_element("html")
+    let _ = dom.append_child(temp_doc, root_html)
+
+    let init_state: TokenizerState = if context_ns == .Html {
+        if norm_ctx == "title" || norm_ctx == "textarea" {
+            .Rcdata
+        } else if norm_ctx == "style"
+            || norm_ctx == "xmp"
+            || norm_ctx == "iframe"
+            || norm_ctx == "noembed"
+            || norm_ctx == "noframes"
+        {
+            .Rawtext
+        } else if norm_ctx == "script" {
+            .ScriptData
+        } else if norm_ctx == "noscript" {
+            if script_enabled { .Rawtext } else { .Data }
+        } else if norm_ctx == "plaintext" {
+            .Plaintext
+        } else {
+            .Data
+        }
+    } else {
+        .Data
+    }
+
+    let opts = TokenizerOptions {
+        initial_state: init_state,
+        last_start_tag: .None,
+        cdata_allowed: context_ns != .Html,
+        coalesce_characters: true,
+        emit_errors: false,
+    }
+    let tok = Tokenizer.with_options(html, opts)
+
+    let open_els: Vec<vein_dom.NodeId> = Vec.with_capacity(32)
+    open_els.push(root_html)
+
+    let tmpl_modes: Vec<InsertionMode> = Vec.new()
+    if context_ns == .Html && norm_ctx == "template" {
+        tmpl_modes.push(.InTemplate)
+    }
+
+    let form_ptr: Option<vein_dom.NodeId> = if context_ns == .Html && norm_ctx == "form" {
+        .Some(ctx_el)
+    } else {
+        .None
+    }
+
+    let tb = TreeBuilder {
+        dom: move dom,
+        tokenizer: move tok,
+        doc_root: temp_doc,
+        open_elements: move open_els,
+        active_formatting: Vec.with_capacity(16),
+        head_element: .None,
+        form_element: form_ptr,
+        insertion_mode: .Initial,
+        original_insertion_mode: .Initial,
+        template_modes: move tmpl_modes,
+        frameset_ok: true,
+        scripting: script_enabled,
+        foster_parenting: false,
+        ignore_lf: false,
+        pending_table_chars: std.bytes.Bytes.new(),
+        pending_table_has_non_ws: false,
+        is_fragment: true,
+        context_element: .Some(ctx_el),
+        stop_parsing: false,
+        ack_self_closing: false,
+        force_html_rules_once: false,
+    }
+    reset_insertion_mode(mut tb)
+    sync_tokenizer_cdata(mut tb)
+    (move tb, temp_doc, ctx_el, root_html)
+}
+
+// ============================================================================
+// String, Whitespace & Attribute Utilities
+// ============================================================================
+
+@inline(always)
+priv fn is_html_ws_byte(b: u8) -> bool {
+    b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D || b == 0x20
+}
+
+/// Returns `true` if every byte in `s` is WHATWG ASCII whitespace.
+priv fn is_all_html_ws(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if !is_html_ws_byte(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits `s` into `(leading_ascii_whitespace, remainder)`.
+priv fn split_leading_html_ws(s: str) -> (str, str) {
+    let bs: [u8] = s
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n && is_html_ws_byte(bs[i]) {
+        i += 1
+    }
+    if i == 0 {
+        return ("", clone_str_owned(s))
+    }
+    if i == n {
+        return (clone_str_owned(s), "")
+    }
+    let ws_view: view str = s[0..i]
+    let rest_view: view str = s[i..n]
+    (clone_str_owned(ws_view), clone_str_owned(rest_view))
+}
+
+/// Strips all U+0000 bytes from `s` and returns `(cleaned, has_non_ws)`.
+priv fn strip_nuls_and_check_non_ws(s: str) -> (str, bool) {
+    let bs: [u8] = s
+    let n = bs.len()
+    let has_nul = false
+    let has_non_ws = false
+    for i in 0..n {
+        let b = bs[i]
+        if b == 0 {
+            has_nul = true
+        } else if !is_html_ws_byte(b) {
+            has_non_ws = true
+        }
+    }
+    if !has_nul {
+        return (clone_str_owned(s), has_non_ws)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        if bs[i] != 0 {
+            out.push_byte(bs[i])
+        }
+    }
+    (bytes_to_owned_str(out), has_non_ws)
+}
+
+/// Replaces every U+0000 byte in `s` with UTF-8 U+FFFD and reports whether any non-whitespace
+/// character (other than NUL) was present in `s`.
+priv fn replace_nuls_for_foreign(s: str) -> (str, bool) {
+    let bs: [u8] = s
+    let n = bs.len()
+    let has_nul = false
+    let has_non_ws = false
+    for i in 0..n {
+        let b = bs[i]
+        if b == 0 {
+            has_nul = true
+        } else if !is_html_ws_byte(b) {
+            has_non_ws = true
+        }
+    }
+    if !has_nul {
+        return (clone_str_owned(s), has_non_ws)
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    for i in 0..n {
+        if bs[i] == 0 {
+            let _ = out.push_scalar(0xFFFD)
+        } else {
+            out.push_byte(bs[i])
+        }
+    }
+    (bytes_to_owned_str(out), has_non_ws)
+}
+
+priv fn clone_token_attrs(attrs: Vec<TokenAttribute>) -> Vec<TokenAttribute> {
+    let s = attrs.view_of()
+    let out: Vec<TokenAttribute> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push(TokenAttribute {
+            name: clone_str_owned(s[i].name),
+            value: clone_str_owned(s[i].value),
+        })
+    }
+    out
+}
+
+priv fn token_attrs_equal_noah(a: Vec<TokenAttribute>, b: Vec<TokenAttribute>) -> bool {
+    let sa = a.view_of()
+    let sb = b.view_of()
+    if sa.len() != sb.len() { return false }
+    for i in 0..sa.len() {
+        let found = for j in 0..sb.len() {
+            if sa[i].name == sb[j].name && sa[i].value == sb[j].value {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn token_has_attr(attrs: Vec<TokenAttribute>, name: str) -> bool {
+    let s = attrs.view_of()
+    for i in 0..s.len() {
+        if s[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn token_attr_value(attrs: Vec<TokenAttribute>, name: str) -> Option<str> {
+    let s = attrs.view_of()
+    for i in 0..s.len() {
+        if s[i].name == name {
+            return .Some(clone_str_owned(s[i].value))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Stack of Open Elements & Element Predicates
+// ============================================================================
+
+@inline
+priv fn current_node(tb: TreeBuilder) -> Option<vein_dom.NodeId> {
+    let n = tb.open_elements.len()
+    if n == 0 { .None } else { .Some(tb.open_elements[n - 1]) }
+}
+
+/// WHATWG §13.2.4.2: adjusted current node is the context element when parsing a fragment
+/// with only the synthetic root `<html>` on the stack; otherwise the current node.
+@inline
+priv fn adjusted_current_node(tb: TreeBuilder) -> Option<vein_dom.NodeId> {
+    if tb.is_fragment && tb.open_elements.len() == 1 {
+        if tb.context_element is .Some(ctx) {
+            return .Some(ctx)
+        }
+    }
+    current_node(tb)
+}
+
+/// Synchronizes tokenizer's `cdata_allowed` flag with the adjusted current node's namespace.
+priv fn sync_tokenizer_cdata(mut tb: TreeBuilder) {
+    let allow = match adjusted_current_node(tb) {
+        .Some(id) => match tb.dom.namespace(id) {
+            .Some(.Html) => false
+            .Some(_) => true
+            .None => false
+        }
+        .None => false
+    }
+    tb.tokenizer.set_cdata_allowed(allow)
+}
+
+priv fn node_ns(dom: vein_dom.DomArena, id: vein_dom.NodeId) -> vein_dom.Namespace {
+    dom.namespace(id) ?? .Html
+}
+
+priv fn is_node_html_tag(dom: vein_dom.DomArena, id: vein_dom.NodeId, tag: str) -> bool {
+    if dom.namespace(id) != .Some(.Html) { return false }
+    if dom.tag_name(id) is .Some(name) {
+        name == tag
+    } else {
+        false
+    }
+}
+
+priv fn is_node_ns_tag(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    ns: vein_dom.Namespace,
+    tag: str,
+) -> bool {
+    if dom.namespace(id) != .Some(ns) { return false }
+    if dom.tag_name(id) is .Some(name) {
+        name == tag
+    } else {
+        false
+    }
+}
+
+priv fn is_html_heading_tag(name: str) -> bool {
+    name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+}
+
+/// Returns `true` if `id` is in the WHATWG HTML5 "special" element category (§13.2.4.2).
+priv fn is_special_node(dom: vein_dom.DomArena, id: vein_dom.NodeId) -> bool {
+    let .Some(ns) = dom.namespace(id) else { return false }
+    let .Some(name) = dom.tag_name(id) else { return false }
+    match ns {
+        .Html => is_html_special_tag(name)
+        .MathMl => name == "mi" || name == "mo" || name == "mn" || name == "ms" || name == "mtext" || name == "annotation-xml"
+        .Svg => name == "foreignObject" || name == "desc" || name == "title"
+    }
+}
+
+priv fn is_html_special_tag(name: str) -> bool {
+    match name {
+        "address" | "applet" | "area" | "article" | "aside" | "base" | "basefont"
+        | "bgsound" | "blockquote" | "body" | "br" | "button" | "caption" | "center"
+        | "col" | "colgroup" | "dd" | "details" | "dir" | "div" | "dl" | "dt" | "embed"
+        | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "frame" | "frameset"
+        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "header" | "hgroup" | "hr"
+        | "html" | "iframe" | "img" | "input" | "keygen" | "li" | "link" | "listing"
+        | "main" | "marquee" | "menu" | "meta" | "nav" | "noembed" | "noframes"
+        | "noscript" | "object" | "ol" | "p" | "param" | "plaintext" | "pre" | "script"
+        | "search" | "section" | "select" | "source" | "style" | "summary" | "table"
+        | "tbody" | "td" | "template" | "textarea" | "tfoot" | "th" | "thead" | "title"
+        | "tr" | "track" | "ul" | "wbr" | "xmp" => true
+        _ => false
+    }
+}
+
+/// WHATWG §13.2.6.5: MathML text integration point (`mi`, `mo`, `mn`, `ms`, `mtext`).
+priv fn is_mathml_text_integration_point(dom: vein_dom.DomArena, id: vein_dom.NodeId) -> bool {
+    if dom.namespace(id) != .Some(.MathMl) { return false }
+    let .Some(name) = dom.tag_name(id) else { return false }
+    name == "mi" || name == "mo" || name == "mn" || name == "ms" || name == "mtext"
+}
+
+/// WHATWG §13.2.6.5: HTML integration point (`math annotation-xml` with HTML/XHTML encoding,
+/// or `svg foreignObject`/`desc`/`title`).
+priv fn is_html_integration_point(dom: vein_dom.DomArena, id: vein_dom.NodeId) -> bool {
+    let .Some(ns) = dom.namespace(id) else { return false }
+    let .Some(name) = dom.tag_name(id) else { return false }
+    match ns {
+        .Svg => name == "foreignObject" || name == "desc" || name == "title"
+        .MathMl => {
+            if name != "annotation-xml" { return false }
+            if dom.get_attr(id, "encoding") is .Some(enc) {
+                vein_core.ascii_eq_ignore_case(enc, "text/html")
+                    || vein_core.ascii_eq_ignore_case(enc, "application/xhtml+xml")
+            } else {
+                false
+            }
+        }
+        .Html => false
+    }
+}
+
+priv fn is_base_scope_barrier(dom: vein_dom.DomArena, id: vein_dom.NodeId) -> bool {
+    let .Some(ns) = dom.namespace(id) else { return false }
+    let .Some(name) = dom.tag_name(id) else { return false }
+    match ns {
+        .Html => match name {
+            "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "select" | "template" => true
+            _ => false
+        }
+        .MathMl => name == "mi" || name == "mo" || name == "mn" || name == "ms" || name == "mtext" || name == "annotation-xml"
+        .Svg => name == "foreignObject" || name == "desc" || name == "title"
+    }
+}
+
+priv fn is_scope_barrier(dom: vein_dom.DomArena, id: vein_dom.NodeId, kind: ScopeKind) -> bool {
+    match kind {
+        .Base => is_base_scope_barrier(dom, id)
+        .ListItem => {
+            if is_base_scope_barrier(dom, id) { return true }
+            is_node_html_tag(dom, id, "ol") || is_node_html_tag(dom, id, "ul")
+        }
+        .Button => {
+            if is_base_scope_barrier(dom, id) { return true }
+            is_node_html_tag(dom, id, "button")
+        }
+        .Table => {
+            is_node_html_tag(dom, id, "html")
+                || is_node_html_tag(dom, id, "table")
+                || is_node_html_tag(dom, id, "template")
+        }
+        .Select => {
+            !(is_node_html_tag(dom, id, "optgroup") || is_node_html_tag(dom, id, "option"))
+        }
+    }
+}
+
+priv fn has_in_specific_scope(tb: TreeBuilder, target_tag: str, kind: ScopeKind) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let id = tb.open_elements[i]
+        if is_node_html_tag(tb.dom, id, target_tag) {
+            return true
+        }
+        if is_scope_barrier(tb.dom, id, kind) {
+            return false
+        }
+    }
+    false
+}
+
+/// Checks if an HTML element `target_tag` is in the default element scope (§13.2.4.2).
+pub fn TreeBuilder.has_in_scope(tb: TreeBuilder, target_tag: str) -> bool {
+    has_in_specific_scope(tb, target_tag, .Base)
+}
+
+/// Checks if an HTML element `target_tag` is in list item scope (§13.2.4.2).
+pub fn TreeBuilder.has_in_list_item_scope(tb: TreeBuilder, target_tag: str) -> bool {
+    has_in_specific_scope(tb, target_tag, .ListItem)
+}
+
+/// Checks if an HTML element `target_tag` is in button scope (§13.2.4.2).
+pub fn TreeBuilder.has_in_button_scope(tb: TreeBuilder, target_tag: str) -> bool {
+    has_in_specific_scope(tb, target_tag, .Button)
+}
+
+/// Checks if an HTML element `target_tag` is in table scope (§13.2.4.2).
+pub fn TreeBuilder.has_in_table_scope(tb: TreeBuilder, target_tag: str) -> bool {
+    has_in_specific_scope(tb, target_tag, .Table)
+}
+
+/// Checks if an HTML element `target_tag` is in select scope (§13.2.4.2).
+pub fn TreeBuilder.has_in_select_scope(tb: TreeBuilder, target_tag: str) -> bool {
+    has_in_specific_scope(tb, target_tag, .Select)
+}
+
+/// Checks if a specific `NodeId` is in default scope (used by AAA step 6).
+priv fn has_node_in_scope(tb: TreeBuilder, target: vein_dom.NodeId) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let id = tb.open_elements[i]
+        if id == target { return true }
+        if is_base_scope_barrier(tb.dom, id) { return false }
+    }
+    false
+}
+
+/// Checks if any HTML heading (`h1`..`h6`) is in default scope.
+priv fn has_heading_in_scope(tb: TreeBuilder) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let id = tb.open_elements[i]
+        if tb.dom.namespace(id) == .Some(.Html) {
+            if tb.dom.tag_name(id) is .Some(name) {
+                if is_html_heading_tag(name) { return true }
+            }
+        }
+        if is_base_scope_barrier(tb.dom, id) { return false }
+    }
+    false
+}
+
+priv fn has_open_element_html(tb: TreeBuilder, tag: str) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        if is_node_html_tag(tb.dom, tb.open_elements[i], tag) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when parsing inside an HTML `<template>` element or `<template>` fragment context.
+priv fn in_template_context(tb: TreeBuilder) -> bool {
+    has_open_element_html(tb, "template") || !tb.template_modes.is_empty()
+}
+
+priv fn open_elements_index(tb: TreeBuilder, target: vein_dom.NodeId) -> Option<u64> {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        if tb.open_elements[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_open_element_at(mut tb: TreeBuilder, idx: u64) {
+    match try tb.open_elements.remove(idx) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    sync_tokenizer_cdata(mut tb)
+}
+
+priv fn insert_open_element_at(mut tb: TreeBuilder, idx: u64, id: vein_dom.NodeId) {
+    if idx <= tb.open_elements.len() {
+        match try tb.open_elements.insert(idx, id) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    } else {
+        tb.open_elements.push(id)
+    }
+    sync_tokenizer_cdata(mut tb)
+}
+
+priv fn replace_open_element_at(mut tb: TreeBuilder, idx: u64, id: vein_dom.NodeId) {
+    match try std.Vec.replace(mut tb.open_elements, idx, id) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn remove_afe_at(mut tb: TreeBuilder, idx: u64) {
+    match try tb.active_formatting.remove(idx) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn insert_afe_at(mut tb: TreeBuilder, idx: u64, move entry: ActiveFormattingEntry) {
+    if idx <= tb.active_formatting.len() {
+        match try tb.active_formatting.insert(idx, move entry) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    } else {
+        tb.active_formatting.push(move entry)
+    }
+}
+
+priv fn replace_afe_at(mut tb: TreeBuilder, idx: u64, move entry: ActiveFormattingEntry) {
+    match try std.Vec.replace(mut tb.active_formatting, idx, move entry) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn pop_template_mode(mut tb: TreeBuilder) {
+    match try tb.template_modes.pop() {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Synchronizes a `<select>` element's first `<selectedcontent>` descendant with
+/// the selected `<option>`'s children (WHATWG Customizable `<select>`).
+priv fn update_select_selectedcontent(mut dom: vein_dom.DomArena, select_id: vein_dom.NodeId) {
+    let sc_opt: Option<vein_dom.NodeId> = .None
+    let first_option: Option<vein_dom.NodeId> = .None
+    let explicit_option: Option<vein_dom.NodeId> = .None
+
+    let stack: Vec<vein_dom.NodeId> = Vec.new()
+    let ch = dom.last_child(select_id)
+    while ch is .Some(c) {
+        stack.push(c)
+        ch = dom.prev_sibling(c)
+    }
+    while stack.len() > 0 {
+        let cur = match try stack.pop() {
+            .Ok(id) => id
+            .Err(_) => break
+        }
+        if is_node_html_tag(dom, cur, "select") || is_node_html_tag(dom, cur, "template") {
+            continue
+        }
+        if sc_opt is .None && is_node_html_tag(dom, cur, "selectedcontent") {
+            sc_opt = .Some(cur)
+        }
+        if is_node_html_tag(dom, cur, "option") {
+            if first_option is .None {
+                first_option = .Some(cur)
+            }
+            if dom.has_attr(cur, "selected") {
+                explicit_option = .Some(cur)
+            }
+            continue
+        }
+        let sub = dom.last_child(cur)
+        while sub is .Some(s) {
+            stack.push(s)
+            sub = dom.prev_sibling(s)
+        }
+    }
+
+    let .Some(sc_id) = sc_opt else { return }
+    let chosen_opt: Option<vein_dom.NodeId> = match explicit_option {
+        .Some(id) => .Some(id)
+        .None => first_option
+    }
+    let .Some(opt_id) = chosen_opt else { return }
+
+    // Clear previous children of <selectedcontent>.
+    let existing = dom.first_child(sc_id)
+    while existing is .Some(e) {
+        let next = dom.next_sibling(e)
+        dom.free_subtree(e)
+        existing = next
+    }
+    // Deep-clone children of the selected <option> into <selectedcontent>.
+    let src = dom.first_child(opt_id)
+    while src is .Some(s) {
+        let next = dom.next_sibling(s)
+        let cloned = dom.clone_node(s, true)
+        let _ = dom.append_child(sc_id, cloned)
+        src = next
+    }
+}
+
+priv fn finalize_open_selects(mut tb: TreeBuilder) {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let el = tb.open_elements[i]
+        if is_node_html_tag(tb.dom, el, "select") {
+            update_select_selectedcontent(mut tb.dom, el)
+        }
+    }
+}
+
+priv fn pop_open_element(mut tb: TreeBuilder) -> Option<vein_dom.NodeId> {
+    if tb.open_elements.is_empty() { return .None }
+    let popped = match try tb.open_elements.pop() {
+        .Ok(id) => .Some(id)
+        .Err(_) => .None
+    }
+    if popped is .Some(pid) {
+        if is_node_html_tag(tb.dom, pid, "select") {
+            update_select_selectedcontent(mut tb.dom, pid)
+        }
+    }
+    sync_tokenizer_cdata(mut tb)
+    popped
+}
+
+priv fn push_open_element(mut tb: TreeBuilder, id: vein_dom.NodeId) {
+    tb.open_elements.push(id)
+    sync_tokenizer_cdata(mut tb)
+}
+
+priv fn pop_until_html(mut tb: TreeBuilder, tag: str) {
+    while tb.open_elements.len() > 0 {
+        let .Some(popped) = pop_open_element(mut tb) else { break }
+        if is_node_html_tag(tb.dom, popped, tag) {
+            break
+        }
+    }
+}
+
+priv fn pop_until_any_heading(mut tb: TreeBuilder) {
+    while tb.open_elements.len() > 0 {
+        let .Some(popped) = pop_open_element(mut tb) else { break }
+        if tb.dom.namespace(popped) == .Some(.Html) {
+            if tb.dom.tag_name(popped) is .Some(name) {
+                if is_html_heading_tag(name) { break }
+            }
+        }
+    }
+}
+
+priv fn pop_until_table_cell(mut tb: TreeBuilder) {
+    while tb.open_elements.len() > 0 {
+        let .Some(popped) = pop_open_element(mut tb) else { break }
+        if is_node_html_tag(tb.dom, popped, "td") || is_node_html_tag(tb.dom, popped, "th") {
+            break
+        }
+    }
+}
+
+priv fn is_implied_end_tag_name(name: str) -> bool {
+    match name {
+        "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc" => true
+        _ => false
+    }
+}
+
+priv fn is_thorough_implied_end_tag_name(name: str) -> bool {
+    if is_implied_end_tag_name(name) { return true }
+    match name {
+        "caption" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => true
+        _ => false
+    }
+}
+
+/// WHATWG §13.2.6.3: Generate implied end tags (excluding `exclude_tag` if non-empty).
+priv fn generate_implied_end_tags(mut tb: TreeBuilder, exclude_tag: str) {
+    while current_node(tb) is .Some(cur) {
+        if tb.dom.namespace(cur) != .Some(.Html) { break }
+        let .Some(name) = tb.dom.tag_name(cur) else { break }
+        if exclude_tag != "" && name == exclude_tag { break }
+        if !is_implied_end_tag_name(name) { break }
+        let _ = pop_open_element(mut tb)
+    }
+}
+
+/// WHATWG §13.2.6.3: Generate all implied end tags thoroughly.
+priv fn generate_implied_end_tags_thoroughly(mut tb: TreeBuilder) {
+    while current_node(tb) is .Some(cur) {
+        if tb.dom.namespace(cur) != .Some(.Html) { break }
+        let .Some(name) = tb.dom.tag_name(cur) else { break }
+        if !is_thorough_implied_end_tag_name(name) { break }
+        let _ = pop_open_element(mut tb)
+    }
+}
+
+/// WHATWG §13.2.6.4.7: Close a `p` element.
+priv fn close_p_element(mut tb: TreeBuilder) {
+    generate_implied_end_tags(mut tb, "p")
+    pop_until_html(mut tb, "p")
+}
+
+/// WHATWG §13.2.4.1: Reset the insertion mode appropriately.
+priv fn reset_insertion_mode(mut tb: TreeBuilder) {
+    let last = false
+    let n = tb.open_elements.len()
+    if n == 0 {
+        tb.insertion_mode = .InBody
+        return
+    }
+    let idx = n - 1
+    loop {
+        let node = tb.open_elements[idx]
+        if idx == 0 {
+            last = true
+            if tb.is_fragment {
+                if tb.context_element is .Some(ctx) {
+                    node = ctx
+                }
+            }
+        }
+        let ns = node_ns(tb.dom, node)
+        if ns == .Html {
+            let name = match tb.dom.tag_name(node) {
+                .Some(s) => clone_str_owned(s)
+                .None => ""
+            }
+            if (name == "td" || name == "th") && !last {
+                tb.insertion_mode = .InCell
+                return
+            }
+            if name == "tr" {
+                tb.insertion_mode = .InRow
+                return
+            }
+            if name == "tbody" || name == "thead" || name == "tfoot" {
+                tb.insertion_mode = .InTableBody
+                return
+            }
+            if name == "caption" {
+                tb.insertion_mode = .InCaption
+                return
+            }
+            if name == "colgroup" {
+                tb.insertion_mode = .InColumnGroup
+                return
+            }
+            if name == "table" {
+                tb.insertion_mode = .InTable
+                return
+            }
+            if name == "template" {
+                let tn = tb.template_modes.len()
+                if tn > 0 {
+                    tb.insertion_mode = tb.template_modes[tn - 1]
+                } else {
+                    tb.insertion_mode = .InTemplate
+                }
+                return
+            }
+            if name == "head" && !last {
+                tb.insertion_mode = .InHead
+                return
+            }
+            if name == "body" {
+                tb.insertion_mode = .InBody
+                return
+            }
+            if name == "frameset" {
+                tb.insertion_mode = .InFrameset
+                return
+            }
+            if name == "html" {
+                if tb.head_element is .None {
+                    tb.insertion_mode = .BeforeHead
+                } else {
+                    tb.insertion_mode = .AfterHead
+                }
+                return
+            }
+        }
+        if last {
+            tb.insertion_mode = .InBody
+            return
+        }
+        idx -= 1
+    }
+}
+
+// ============================================================================
+// Appropriate Place for Inserting a Node, Foster Parenting & DOM Insertion
+// ============================================================================
+
+priv fn is_foster_target_table_part(dom: vein_dom.DomArena, id: vein_dom.NodeId) -> bool {
+    is_node_html_tag(dom, id, "table")
+        || is_node_html_tag(dom, id, "tbody")
+        || is_node_html_tag(dom, id, "tfoot")
+        || is_node_html_tag(dom, id, "thead")
+        || is_node_html_tag(dom, id, "tr")
+}
+
+/// WHATWG §13.2.6.1: Appropriate place for inserting a node (including Foster Parenting
+/// and `<template>` content fragment redirection).
+priv fn appropriate_place_for_inserting(
+    tb: TreeBuilder,
+    override_target: Option<vein_dom.NodeId>,
+) -> InsertionLocation {
+    let target = match override_target {
+        .Some(id) => id
+        .None => match current_node(tb) {
+            .Some(id) => id
+            .None => tb.doc_root
+        }
+    }
+
+    let loc = if tb.foster_parenting && is_foster_target_table_part(tb.dom, target) {
+        // Find last <template> and last <table> on the stack of open elements.
+        let last_tmpl_idx: Option<u64> = .None
+        let last_table_idx: Option<u64> = .None
+        let i = tb.open_elements.len()
+        while i > 0 {
+            i -= 1
+            let el = tb.open_elements[i]
+            if last_tmpl_idx is .None && is_node_html_tag(tb.dom, el, "template") {
+                last_tmpl_idx = .Some(i)
+            }
+            if last_table_idx is .None && is_node_html_tag(tb.dom, el, "table") {
+                last_table_idx = .Some(i)
+            }
+            if last_tmpl_idx is .Some(_) && last_table_idx is .Some(_) {
+                break
+            }
+        }
+
+        let use_template = match last_tmpl_idx {
+            .Some(ti) => match last_table_idx {
+                .Some(tbi) => ti > tbi
+                .None => true
+            }
+            .None => false
+        }
+
+        if use_template {
+            let ti = last_tmpl_idx ?? 0
+            let tmpl = tb.open_elements[ti]
+            let frag = tb.dom.template_content(tmpl) ?? tmpl
+            InsertionLocation { parent: frag, before: .None }
+        } else if last_table_idx is .Some(tbi) {
+            let tbl = tb.open_elements[tbi]
+            if tb.dom.parent(tbl) is .Some(tbl_parent) {
+                InsertionLocation { parent: tbl_parent, before: .Some(tbl) }
+            } else if tbi > 0 {
+                let prev_el = tb.open_elements[tbi - 1]
+                InsertionLocation { parent: prev_el, before: .None }
+            } else {
+                InsertionLocation { parent: tb.open_elements[0], before: .None }
+            }
+        } else if tb.open_elements.len() > 0 {
+            InsertionLocation { parent: tb.open_elements[0], before: .None }
+        } else {
+            InsertionLocation { parent: tb.doc_root, before: .None }
+        }
+    } else {
+        InsertionLocation { parent: target, before: .None }
+    }
+
+    // If adjusted insertion location's parent is an HTML <template>, redirect to its template_content.
+    if is_node_html_tag(tb.dom, loc.parent, "template") {
+        if tb.dom.template_content(loc.parent) is .Some(frag) {
+            return InsertionLocation { parent: frag, before: .None }
+        }
+    }
+    loc
+}
+
+/// Inserts an existing node `node` at `loc` in `tb.dom`.
+priv fn insert_node_at(mut tb: TreeBuilder, node: vein_dom.NodeId, loc: InsertionLocation) {
+    let _ = tb.dom.insert_before(loc.parent, node, loc.before)
+}
+
+/// Creates a detached HTML element with `name` and `attrs`.
+priv fn create_html_element_for_token(
+    mut tb: TreeBuilder,
+    name: str,
+    attrs: Vec<TokenAttribute>,
+) -> vein_dom.NodeId {
+    let aslice = attrs.view_of()
+    if aslice.is_empty() {
+        return tb.dom.create_element(name)
+    }
+    let dom_attrs: Vec<vein_dom.Attr> = Vec.with_capacity(aslice.len())
+    for i in 0..aslice.len() {
+        let aname = vein_core.ascii_lower(aslice[i].name)
+        let atom = tb.dom.atoms.intern(aname)
+        dom_attrs.push(vein_dom.Attr.new(atom, aname, aslice[i].value))
+    }
+    let lower_tag = vein_core.ascii_lower(name)
+    tb.dom.create_element_with_attrs(lower_tag, .Html, move dom_attrs)
+}
+
+/// Inserts an HTML element at the appropriate insertion location and pushes it onto SOE.
+priv fn insert_html_element(
+    mut tb: TreeBuilder,
+    name: str,
+    attrs: Vec<TokenAttribute>,
+) -> vein_dom.NodeId {
+    let loc = appropriate_place_for_inserting(tb, .None)
+    let el = create_html_element_for_token(mut tb, name, attrs)
+    insert_node_at(mut tb, el, loc)
+    push_open_element(mut tb, el)
+    el
+}
+
+/// Inserts an attribute-less HTML element at the appropriate place and pushes it onto SOE.
+priv fn insert_html_element_no_attrs(mut tb: TreeBuilder, name: str) -> vein_dom.NodeId {
+    let loc = appropriate_place_for_inserting(tb, .None)
+    let el = tb.dom.create_element(name)
+    insert_node_at(mut tb, el, loc)
+    push_open_element(mut tb, el)
+    el
+}
+
+/// Inserts an HTML void element (inserted into DOM, NOT pushed onto SOE).
+priv fn insert_html_void_element(
+    mut tb: TreeBuilder,
+    name: str,
+    attrs: Vec<TokenAttribute>,
+) -> vein_dom.NodeId {
+    let loc = appropriate_place_for_inserting(tb, .None)
+    let el = create_html_element_for_token(mut tb, name, attrs)
+    insert_node_at(mut tb, el, loc)
+    el
+}
+
+/// Inserts a foreign (SVG/MathML) element with pre-adjusted `dom_attrs`.
+priv fn insert_foreign_element(
+    mut tb: TreeBuilder,
+    tag_name: str,
+    ns: vein_dom.Namespace,
+    move dom_attrs: Vec<vein_dom.Attr>,
+    only_add_to_stack: bool,
+) -> vein_dom.NodeId {
+    let loc = appropriate_place_for_inserting(tb, .None)
+    let el = tb.dom.create_element_with_attrs(tag_name, ns, move dom_attrs)
+    insert_node_at(mut tb, el, loc)
+    if !only_add_to_stack {
+        push_open_element(mut tb, el)
+    }
+    el
+}
+
+/// WHATWG §13.2.6.1: Insert a character run at the appropriate place, coalescing into an
+/// immediately preceding Text node if one exists, and never inserting into a Document node.
+priv fn insert_character_str(mut tb: TreeBuilder, data: str) {
+    if data == "" { return }
+    let loc = appropriate_place_for_inserting(tb, .None)
+    if tb.dom.is_document(loc.parent) {
+        return
+    }
+    let prev_opt: Option<vein_dom.NodeId> = match loc.before {
+        .Some(ref_id) => tb.dom.prev_sibling(ref_id)
+        .None => tb.dom.last_child(loc.parent)
+    }
+    if prev_opt is .Some(prev_id) {
+        if tb.dom.is_text(prev_id) {
+            tb.dom.append_text_data(prev_id, data)
+            return
+        }
+    }
+    let txt = tb.dom.create_text(data)
+    insert_node_at(mut tb, txt, loc)
+}
+
+/// WHATWG §13.2.6.1: Insert a comment node at the appropriate place (or explicit target).
+priv fn insert_comment(
+    mut tb: TreeBuilder,
+    data: str,
+    override_target: Option<vein_dom.NodeId>,
+) {
+    let loc = match override_target {
+        .Some(target) => InsertionLocation { parent: target, before: .None }
+        .None => appropriate_place_for_inserting(tb, .None)
+    }
+    let c = tb.dom.create_comment(data)
+    insert_node_at(mut tb, c, loc)
+}
+
+/// Inserts a ProcessingInstruction node at the appropriate place (or explicit target).
+priv fn insert_processing_instruction(
+    mut tb: TreeBuilder,
+    target: str,
+    data: str,
+    override_target: Option<vein_dom.NodeId>,
+) {
+    let loc = match override_target {
+        .Some(t) => InsertionLocation { parent: t, before: .None }
+        .None => appropriate_place_for_inserting(tb, .None)
+    }
+    let pi = tb.dom.create_processing_instruction(target, data)
+    insert_node_at(mut tb, pi, loc)
+}
+
+/// WHATWG §13.2.6.2: Generic RCDATA element parsing algorithm (`<title>`, `<textarea>`).
+priv fn parse_generic_rcdata(mut tb: TreeBuilder, name: str, attrs: Vec<TokenAttribute>) {
+    let _ = insert_html_element(mut tb, name, attrs)
+    tb.tokenizer.set_state(.Rcdata)
+    tb.original_insertion_mode = tb.insertion_mode
+    tb.insertion_mode = .Text
+}
+
+/// WHATWG §13.2.6.2: Generic raw text element parsing algorithm (`<style>`, `<xmp>`, etc.).
+priv fn parse_generic_rawtext(mut tb: TreeBuilder, name: str, attrs: Vec<TokenAttribute>) {
+    let _ = insert_html_element(mut tb, name, attrs)
+    tb.tokenizer.set_state(.Rawtext)
+    tb.original_insertion_mode = tb.insertion_mode
+    tb.insertion_mode = .Text
+}
+
+// ============================================================================
+// Active Formatting Elements & Noah's Ark Clause (§13.2.4.3)
+// ============================================================================
+
+priv fn push_active_formatting_marker(mut tb: TreeBuilder) {
+    tb.active_formatting.push(.Marker)
+}
+
+priv fn clear_active_formatting_to_marker(mut tb: TreeBuilder) {
+    while tb.active_formatting.len() > 0 {
+        let popped = match try tb.active_formatting.pop() {
+            .Ok(e) => move e
+            .Err(_) => break
+        }
+        if popped is .Marker {
+            break
+        }
+    }
+}
+
+/// Pushes an HTML formatting element onto the active formatting list while enforcing the
+/// WHATWG Noah's Ark limit (at most 3 matching elements after the last marker).
+priv fn push_active_formatting(
+    mut tb: TreeBuilder,
+    node: vein_dom.NodeId,
+    tag_name: str,
+    attrs: Vec<TokenAttribute>,
+) {
+    let match_count: u64 = 0
+    let earliest_match: Option<u64> = .None
+    let i = tb.active_formatting.len()
+    while i > 0 {
+        i -= 1
+        match tb.active_formatting[i] {
+            .Marker => break
+            .Element { tag_name: etag, attrs: eattrs, .. } => {
+                if etag == tag_name && token_attrs_equal_noah(eattrs, attrs) {
+                    match_count += 1
+                    earliest_match = .Some(i)
+                }
+            }
+        }
+    }
+    if match_count >= NOAH_ARK_LIMIT {
+        if earliest_match is .Some(rm_idx) {
+            remove_afe_at(mut tb, rm_idx)
+        }
+    }
+    tb.active_formatting.push(.Element {
+        node: node,
+        tag_name: clone_str_owned(tag_name),
+        attrs: clone_token_attrs(attrs),
+    })
+}
+
+priv fn find_active_formatting_tag_after_marker(tb: TreeBuilder, tag_name: str) -> Option<u64> {
+    let i = tb.active_formatting.len()
+    while i > 0 {
+        i -= 1
+        match tb.active_formatting[i] {
+            .Marker => return .None
+            .Element { tag_name: etag, .. } => {
+                if etag == tag_name {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_active_formatting_node(tb: TreeBuilder, target: vein_dom.NodeId) -> Option<u64> {
+    let i = tb.active_formatting.len()
+    while i > 0 {
+        i -= 1
+        if tb.active_formatting[i] is .Element { node, .. } {
+            if node == target {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn active_formatting_node_at(tb: TreeBuilder, idx: u64) -> Option<vein_dom.NodeId> {
+    if idx >= tb.active_formatting.len() { return .None }
+    if tb.active_formatting[idx] is .Element { node, .. } {
+        .Some(node)
+    } else {
+        .None
+    }
+}
+
+priv fn clone_active_formatting_entry_tag_attrs(
+    tb: TreeBuilder,
+    idx: u64,
+) -> (str, Vec<TokenAttribute>) {
+    if idx < tb.active_formatting.len() {
+        if tb.active_formatting[idx] is .Element { tag_name, attrs, .. } {
+            return (clone_str_owned(tag_name), clone_token_attrs(attrs))
+        }
+    }
+    ("", Vec.new())
+}
+
+/// WHATWG §13.2.4.3: Reconstruct the active formatting elements.
+priv fn reconstruct_active_formatting_elements(mut tb: TreeBuilder) {
+    let n = tb.active_formatting.len()
+    if n == 0 { return }
+    let idx = n - 1
+    match tb.active_formatting[idx] {
+        .Marker => return
+        .Element { node, .. } => {
+            if open_elements_index(tb, node) is .Some(_) {
+                return
+            }
+        }
+    }
+
+    // Rewind until hitting a marker, an element on the stack, or index 0.
+    while idx > 0 {
+        let prev = idx - 1
+        let stop = match tb.active_formatting[prev] {
+            .Marker => true
+            .Element { node, .. } => open_elements_index(tb, node) is .Some(_)
+        }
+        if stop { break }
+        idx = prev
+    }
+
+    // Recreate elements moving forward from `idx` to end of list.
+    while idx < tb.active_formatting.len() {
+        let (tag, attrs) = clone_active_formatting_entry_tag_attrs(tb, idx)
+        let new_node = insert_html_element(mut tb, tag, attrs)
+        let new_entry = ActiveFormattingEntry.Element {
+            node: new_node,
+            tag_name: move tag,
+            attrs: move attrs,
+        }
+        replace_afe_at(mut tb, idx, move new_entry)
+        idx += 1
+    }
+}
+
+// ============================================================================
+// Bounded Adoption Agency Algorithm (§13.2.6.4.7, outer <= 8, inner <= 3)
+// ============================================================================
+
+/// WHATWG §13.2.6.4.7 "Any other end tag" in `InBody`.
+priv fn any_other_end_tag(mut tb: TreeBuilder, tag_name: str) {
+    let i = tb.open_elements.len()
+    while i > 0 {
+        i -= 1
+        let node = tb.open_elements[i]
+        if is_node_html_tag(tb.dom, node, tag_name) {
+            generate_implied_end_tags(mut tb, tag_name)
+            while tb.open_elements.len() > i {
+                let _ = pop_open_element(mut tb)
+            }
+            return
+        }
+        if is_special_node(tb.dom, node) {
+            return
+        }
+    }
+}
+
+/// WHATWG §13.2.6.4.7 Adoption Agency Algorithm with strict termination bounds
+/// (`AAA_OUTER_MAX = 8`, `AAA_INNER_MAX = 3`).
+priv fn run_adoption_agency(mut tb: TreeBuilder, subject: str) {
+    // Step 1-2: Fast path if current node matches `subject` and is not in active formatting.
+    if current_node(tb) is .Some(cur) {
+        if is_node_html_tag(tb.dom, cur, subject) && find_active_formatting_node(tb, cur) is .None {
+            let _ = pop_open_element(mut tb)
+            return
+        }
+    }
+
+    let outer_loop: u64 = 0
+    while outer_loop < AAA_OUTER_MAX {
+        outer_loop += 1
+
+        // Step 6: Find formatting element in AFE after last marker.
+        let .Some(fmt_afe_idx) = find_active_formatting_tag_after_marker(tb, subject) else {
+            any_other_end_tag(mut tb, subject)
+            return
+        }
+        let .Some(fmt_node) = active_formatting_node_at(tb, fmt_afe_idx) else {
+            return
+        }
+
+        // Step 7: Check if formatting element is on the stack of open elements.
+        let .Some(fmt_soe_idx) = open_elements_index(tb, fmt_node) else {
+            remove_afe_at(mut tb, fmt_afe_idx)
+            return
+        }
+
+        // Step 8: Check if formatting element is in scope.
+        if !has_node_in_scope(tb, fmt_node) {
+            return
+        }
+
+        // Step 10: Find furthest block (lowest special element above fmt_node on SOE).
+        let fb_opt: Option<u64> = .None
+        let k = fmt_soe_idx + 1
+        while k < tb.open_elements.len() {
+            if is_special_node(tb.dom, tb.open_elements[k]) {
+                fb_opt = .Some(k)
+                break
+            }
+            k += 1
+        }
+
+        // Step 11: No furthest block — pop through formatting element and remove from AFE.
+        let .Some(fb_soe_idx) = fb_opt else {
+            while tb.open_elements.len() > fmt_soe_idx {
+                let _ = pop_open_element(mut tb)
+            }
+            remove_afe_at(mut tb, fmt_afe_idx)
+            return
+        }
+
+        let fb_node = tb.open_elements[fb_soe_idx]
+        if fmt_soe_idx == 0 {
+            return
+        }
+        let common_ancestor = tb.open_elements[fmt_soe_idx - 1]
+
+        // Step 13: Bookmark points to the slot immediately after `fmt_node` in AFE.
+        let bookmark: u64 = fmt_afe_idx + 1
+        let node_soe_idx = fb_soe_idx
+        let last_node = fb_node
+        let inner_loop: u64 = 0
+
+        loop {
+            inner_loop += 1
+            if node_soe_idx == 0 { break }
+            node_soe_idx -= 1
+            let node = tb.open_elements[node_soe_idx]
+            if node == fmt_node { break }
+
+            let node_afe_opt = find_active_formatting_node(tb, node)
+            if inner_loop > AAA_INNER_MAX {
+                if node_afe_opt is .Some(na_idx) {
+                    remove_afe_at(mut tb, na_idx)
+                    if na_idx < bookmark { bookmark -= 1 }
+                    node_afe_opt = .None
+                }
+            }
+
+            let .Some(na_idx) = node_afe_opt else {
+                remove_open_element_at(mut tb, node_soe_idx)
+                fb_soe_idx -= 1
+                continue
+            }
+
+            let (ntag, nattrs) = clone_active_formatting_entry_tag_attrs(tb, na_idx)
+            let new_elem = create_html_element_for_token(mut tb, ntag, nattrs)
+            let repl_entry = ActiveFormattingEntry.Element {
+                node: new_elem,
+                tag_name: move ntag,
+                attrs: move nattrs,
+            }
+            replace_afe_at(mut tb, na_idx, move repl_entry)
+            replace_open_element_at(mut tb, node_soe_idx, new_elem)
+            node = new_elem
+
+            if last_node == fb_node {
+                bookmark = na_idx + 1
+            }
+            let _ = tb.dom.detach(last_node)
+            let _ = tb.dom.append_child(node, last_node)
+            last_node = node
+        }
+
+        // Step 14: Insert `last_node` at appropriate place with override target `common_ancestor`.
+        let insert_loc = appropriate_place_for_inserting(tb, .Some(common_ancestor))
+        insert_node_at(mut tb, last_node, insert_loc)
+
+        // Step 15: Create a new element for `fmt_node`'s token.
+        let cur_fmt_afe_idx = find_active_formatting_node(tb, fmt_node) ?? fmt_afe_idx
+        let (ftag, fattrs) = clone_active_formatting_entry_tag_attrs(tb, cur_fmt_afe_idx)
+        let new_fmt = create_html_element_for_token(mut tb, ftag, fattrs)
+
+        // Step 16-17: Move all children of `furthest_block` into `new_fmt`, then append `new_fmt` to `furthest_block`.
+        tb.dom.reparent_children(fb_node, new_fmt)
+        let _ = tb.dom.append_child(fb_node, new_fmt)
+
+        // Step 18: Remove `fmt_node` from AFE and insert `new_fmt` at `bookmark`.
+        if find_active_formatting_node(tb, fmt_node) is .Some(rm_fi) {
+            remove_afe_at(mut tb, rm_fi)
+            if rm_fi < bookmark { bookmark -= 1 }
+        }
+        let new_fmt_entry = ActiveFormattingEntry.Element {
+            node: new_fmt,
+            tag_name: move ftag,
+            attrs: move fattrs,
+        }
+        insert_afe_at(mut tb, bookmark, move new_fmt_entry)
+
+        // Step 19: Remove `fmt_node` from SOE and insert `new_fmt` immediately after `furthest_block`.
+        if open_elements_index(tb, fmt_node) is .Some(rm_si) {
+            remove_open_element_at(mut tb, rm_si)
+            if rm_si < fb_soe_idx { fb_soe_idx -= 1 }
+        }
+        insert_open_element_at(mut tb, fb_soe_idx + 1, new_fmt)
+    }
+}

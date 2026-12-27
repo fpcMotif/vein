@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>DOM Events Capture / Target / Bubble</title>
+
+</head>
+<body>
+<div id="outer"><div id="inner"><button id="btn">Click</button></div></div>
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+const outer = document.getElementById("outer");
+const inner = document.getElementById("inner");
+const btn = document.getElementById("btn");
+const seq = [];
+
+window.addEventListener("ping", (e) => seq.push("win-cap:" + e.eventPhase), true);
+document.addEventListener("ping", (e) => seq.push("doc-cap:" + e.eventPhase), true);
+outer.addEventListener("ping", (e) => seq.push("outer-cap:" + e.eventPhase), true);
+inner.addEventListener("ping", (e) => seq.push("inner-cap:" + e.eventPhase), true);
+btn.addEventListener("ping", (e) => seq.push("btn-1:" + e.eventPhase + ":" + (e.target === btn) + ":" + (e.currentTarget === btn)), false);
+btn.addEventListener("ping", (e) => seq.push("btn-2:" + e.eventPhase), true);
+inner.addEventListener("ping", (e) => seq.push("inner-bub:" + e.eventPhase), false);
+outer.addEventListener("ping", (e) => seq.push("outer-bub:" + e.eventPhase), false);
+document.addEventListener("ping", (e) => seq.push("doc-bub:" + e.eventPhase), false);
+window.addEventListener("ping", (e) => seq.push("win-bub:" + e.eventPhase), false);
+
+btn.dispatchEvent(new Event("ping", { bubbles: true }));
+assertEq(
+  "full phase order",
+  seq.join(","),
+  "win-cap:1,doc-cap:1,outer-cap:1,inner-cap:1,btn-2:2,btn-1:2:true:true,inner-bub:3,outer-bub:3,doc-bub:3,win-bub:3"
+);
+
+const nbSeq = [];
+outer.addEventListener("nobub", () => nbSeq.push("outer-bub"), false);
+outer.addEventListener("nobub", () => nbSeq.push("outer-cap"), true);
+btn.addEventListener("nobub", () => nbSeq.push("btn"), false);
+btn.dispatchEvent(new Event("nobub", { bubbles: false }));
+assertEq("non-bubbling order", nbSeq.join(","), "outer-cap,btn");
+console.log("DONE");
+
+</script>
+</body>
+</html>

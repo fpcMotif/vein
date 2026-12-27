@@ -1,0 +1,81 @@
+/// Statistical `-O3` layout benchmarks (`blood bench pkg/layout --samples 3`).
+namespace vein_layout
+
+priv fn make_block_tree(count: u64) -> LayoutTree {
+    let tree = LayoutTree.new(vein_core.Size.new(1200.0, 800.0), true)
+    let body = tree.alloc_box(.None, .Block, LayoutStyle.block(), "")
+    tree.add_child(tree.root, body)
+    for i in 0..count {
+        let s = LayoutStyle.block()
+        s.css.height = .Px(20.0)
+        s.css.margin.top = .Px(4.0)
+        s.css.margin.bottom = .Px(8.0)
+        s.css.padding.left = .Px(6.0)
+        s.css.padding.right = .Px(6.0)
+        if i % 5 == 0 {
+            s.css.width = .Px(600.0)
+            s.css.margin.left = .Auto
+            s.css.margin.right = .Auto
+        }
+        let item = tree.alloc_box(.None, .Block, move s, "")
+        tree.add_child(body, item)
+    }
+    tree
+}
+
+priv fn make_flex_grid_tree() -> LayoutTree {
+    let tree = LayoutTree.new(vein_core.Size.new(1200.0, 800.0), true)
+    let app_s = LayoutStyle.block()
+    app_s.css.display = .Flex
+    app_s.css.flex_direction = .Column
+    app_s.css.width = .Px(1200.0)
+    app_s.css.height = .Px(800.0)
+    let app = tree.alloc_box(.None, .Flex, move app_s, "")
+    tree.add_child(tree.root, app)
+
+    for row in 0..10 {
+        let gs = LayoutStyle.block()
+        gs.css.display = .Grid
+        gs.css.flex_grow = 1.0
+        gs.css.flex_basis = .Px(0.0)
+        gs.css.column_gap = .Px(8.0)
+        gs.css.row_gap = .Px(8.0)
+        gs.css.grid_template_columns = [.Px(160.0), .Fr(1.0), .Fr(2.0), .Fr(1.0)]
+        let g = tree.alloc_box(.None, .Grid, move gs, "")
+        tree.add_child(app, g)
+        for col in 0..8 {
+            let cs = LayoutStyle.block()
+            cs.css.height = .Px(24.0 + (row % 3).to_f32() * 4.0)
+            cs.css.padding = vein_css.EdgeLengths.all(.Px(4.0))
+            if col == 0 {
+                cs.css.grid_column_start = .Line(1)
+                cs.css.grid_column_end = .Span(2)
+            }
+            let cell = tree.alloc_box(.None, .Block, move cs, "")
+            tree.add_child(g, cell)
+        }
+    }
+    tree
+}
+
+/// Benchmarks BFC layout + margin collapsing across 1,000 block elements.
+pub fn bench_layout_1000_blocks(mut b: std.perf.Bencher) -> u64 {
+    let tree = make_block_tree(1000)
+    let checksum: u64 = 0
+    while b.step() {
+        layout_root(mut tree)
+        checksum += tree.boxes[tree.boxes.len() - 1].content_rect.y.to_u64()
+    }
+    checksum
+}
+
+/// Benchmarks nested Flexbox + CSS Grid (10 flex rows x 4-col grids = 80 grid cells).
+pub fn bench_layout_flex_grid(mut b: std.perf.Bencher) -> u64 {
+    let tree = make_flex_grid_tree()
+    let checksum: u64 = 0
+    while b.step() {
+        layout_root(mut tree)
+        checksum += tree.boxes[tree.boxes.len() - 1].content_rect.x.to_u64()
+    }
+    checksum
+}

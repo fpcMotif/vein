@@ -1,0 +1,1075 @@
+/// End-to-End Pure-Blood Browser Page Engine (`BrowserPage`) and Top-Level CLI Runners.
+///
+/// Orchestrates the complete pipeline:
+///   Network (`file://`/`data:`/`http://`) -> HTML5 (`vein_html`) -> Arena DOM (`vein_dom`)
+///   -> CSS Cascade (`vein_css`) -> Layout (`vein_layout`) -> Paint & SIMD Rasterizer (`vein_render`)
+///   <-> Live JavaScript & Event Loop (`vein_js_vm` + `BrowserDomBridge`).
+namespace vein_browser
+
+priv struct ScriptEntry {
+    node_id: vein_dom.NodeId
+    code: str
+    is_defer: bool
+    is_module: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct DetachedNode {
+    parent: vein_dom.NodeId
+    child: vein_dom.NodeId
+}
+
+pub struct BrowserPage {
+    pub url: str
+    pub config: BrowserConfig
+    pub dom: vein_dom.DomArena
+    pub styles: vein_css.StyleTree
+    pub layout: vein_layout.LayoutTree
+    pub vm: vein_js_vm.Vm
+    pub bridge: BrowserDomBridge
+    pub extra_css: Vec<str>
+    pub dirty_style: bool
+    pub dirty_layout: bool
+    pub vm_ready: bool
+    pub last_js_error: Option<str>
+}
+
+priv fn own_page_str(s: str) -> str from {} {
+    let b: [u8] = s
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+priv fn page_media_env(cfg: BrowserConfig) -> vein_css.MediaQueryEnv {
+    vein_css.MediaQueryEnv {
+        width: cfg.width.to_f32()
+        height: cfg.height.to_f32()
+        dark_mode: cfg.dark_mode
+        print: false
+        device_pixel_ratio: cfg.scale
+    }
+}
+
+priv fn page_bg_color(cfg: BrowserConfig) -> vein_core.Color {
+    if cfg.dark_mode {
+        vein_core.Color.rgb(18u8, 18u8, 22u8)
+    } else {
+        vein_core.Color.white()
+    }
+}
+
+priv fn write_page_out(s: str) needs { std.sys.Stdio } {
+    let _ok: bool = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_page_err(s: str) needs { std.sys.Stdio } {
+    let _ok: bool = try {
+        std.sys.Stdio.write_err_bytes(s)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn resolve_subresource_url(base_url: str, href: str) -> str from {} {
+    let parsed: Option<vein_core.Url> = try vein_core.Url.parse(base_url)
+    if parsed is .Some(bu) {
+        let resolved: Option<vein_core.Url> = try bu.resolve_relative(href)
+        if resolved is .Some(ru) {
+            return own_page_str(ru.to_str())
+        }
+    }
+    // Relative path next to a bare local file path
+    let hb: [u8] = href
+    if hb.len() > 0u64 && hb[0] == 47u8 {
+        return own_page_str(href)
+    }
+    let bb: [u8] = base_url
+    let last_slash: Option<u64> = .None
+    for i in 0u64..bb.len() {
+        if bb[i] == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(pos) {
+        let dir = std.text.from_utf8_slice(bb[0u64..pos + 1u64]) ?? ""
+        return "$dir$href"
+    }
+    own_page_str(href)
+}
+
+priv fn collect_stylesheet_hrefs(dom: vein_dom.DomArena) -> Vec<str> {
+    let links = dom.get_elements_by_tag_name("link")
+    let out: Vec<str> = []
+    for i in 0u64..links.len() {
+        let id = links[i]
+        let rel = dom.get_attr(id, "rel") ?? ""
+        if vein_core.ascii_eq_ignore_case(rel, "stylesheet") {
+            let href = dom.get_attr(id, "href") ?? ""
+            if href != "" {
+                out.push(own_page_str(href))
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_inline_scripts(dom: vein_dom.DomArena) -> Vec<ScriptEntry> {
+    let scripts = dom.get_elements_by_tag_name("script")
+    let out: Vec<ScriptEntry> = []
+    for i in 0u64..scripts.len() {
+        let id = scripts[i]
+        if dom.has_attr(id, "src") {
+            continue
+        }
+        let stype = dom.get_attr(id, "type") ?? ""
+        let is_mod = vein_core.ascii_eq_ignore_case(stype, "module")
+        if stype != "" && !is_mod
+            && !vein_core.ascii_eq_ignore_case(stype, "text/javascript")
+            && !vein_core.ascii_eq_ignore_case(stype, "application/javascript")
+        {
+            continue
+        }
+        let code = dom.text_content(id)
+        if code != "" {
+            out.push(ScriptEntry {
+                node_id: id
+                code
+                is_defer: dom.has_attr(id, "defer") || is_mod
+                is_module: is_mod
+            })
+        }
+    }
+    out
+}
+
+/// Ensures style and layout trees reflect all recent DOM/style mutations.
+pub fn BrowserPage.flush_layout(mut page: BrowserPage) {
+    if !page.dirty_style && !page.dirty_layout && !page.dom.is_dirty(page.dom.doc(), vein_dom.DIRTY_ALL) {
+        return
+    }
+    let media = page_media_env(page.config)
+    let state = vein_css.ElementState.empty()
+    let styles = vein_css.compute_styles_for_document(page.dom, page.extra_css.view_of(), media, state)
+    let vp = vein_core.Size.new(page.config.width.to_f32(), page.config.height.to_f32())
+    let layout = vein_layout.build_layout_tree(page.dom, styles, vp, page.config.ahem)
+    page.styles = move styles
+    page.layout = move layout
+    page.dom.clear_dirty()
+    page.dirty_style = false
+    page.dirty_layout = false
+}
+
+priv fn build_rect_js_obj(
+    mut vm: vein_js_vm.Vm,
+    border_box: vein_core.Rect,
+    padding_box: vein_core.Rect,
+) -> vein_js_vm.JsValue {
+    let obj = vm.alloc_object()
+    let k_x = vm.atoms.intern("x")
+    let k_y = vm.atoms.intern("y")
+    let k_w = vm.atoms.intern("width")
+    let k_h = vm.atoms.intern("height")
+    let k_t = vm.atoms.intern("top")
+    let k_r = vm.atoms.intern("right")
+    let k_b = vm.atoms.intern("bottom")
+    let k_l = vm.atoms.intern("left")
+    let k_cw = vm.atoms.intern("clientWidth")
+    let k_ch = vm.atoms.intern("clientHeight")
+
+    let _ = vm.set_prop(obj, k_x, vein_js_vm.JsValue.from_f64(border_box.x.to_f64()))
+    let _ = vm.set_prop(obj, k_y, vein_js_vm.JsValue.from_f64(border_box.y.to_f64()))
+    let _ = vm.set_prop(obj, k_w, vein_js_vm.JsValue.from_f64(border_box.w.to_f64()))
+    let _ = vm.set_prop(obj, k_h, vein_js_vm.JsValue.from_f64(border_box.h.to_f64()))
+    let _ = vm.set_prop(obj, k_t, vein_js_vm.JsValue.from_f64(border_box.y.to_f64()))
+    let _ = vm.set_prop(obj, k_r, vein_js_vm.JsValue.from_f64((border_box.x + border_box.w).to_f64()))
+    let _ = vm.set_prop(obj, k_b, vein_js_vm.JsValue.from_f64((border_box.y + border_box.h).to_f64()))
+    let _ = vm.set_prop(obj, k_l, vein_js_vm.JsValue.from_f64(border_box.x.to_f64()))
+    let _ = vm.set_prop(obj, k_cw, vein_js_vm.JsValue.from_f64(padding_box.w.to_f64()))
+    let _ = vm.set_prop(obj, k_ch, vein_js_vm.JsValue.from_f64(padding_box.h.to_f64()))
+    vein_js_vm.JsValue.from_obj(obj)
+}
+
+priv fn dispatch_page_host_call(
+    mut page: BrowserPage,
+    host_fn_id: u32,
+    args: [vein_js_vm.JsValue],
+) -> vein_js_vm.JsValue {
+    // 1. Layout-dependent geometry call -> flush dirty style & layout first!
+    if host_fn_id == HOST_DOM_BOUNDING_RECT {
+        page.flush_layout()
+        let id_opt = page.bridge.unwrap_val(arg_at(args, 0u64))
+        if id_opt is .Some(nid) {
+            if page.layout.box_for_node(nid) is .Some(bid) {
+                let bview = page.layout.box_view(bid)
+                return build_rect_js_obj(mut page.vm, bview.border_box(), bview.padding_box())
+            }
+        }
+        return build_rect_js_obj(mut page.vm, vein_core.Rect.zero(), vein_core.Rect.zero())
+    }
+
+    // 2. Computed style reads flush style if DOM/inline styles changed
+    if host_fn_id == HOST_DOM_COMPUTED_STYLE || host_fn_id == HOST_DOM_COMPUTED_PROP {
+        page.flush_layout()
+    }
+
+    // 3. Core DOM / History / Storage / Cookie / Console / Timer / rAF ops
+    let core_res = page.bridge.dispatch_core_dom_call(mut page.vm, mut page.dom, host_fn_id, args)
+    if core_res is .Some(val) {
+        if page.dom.is_dirty(page.dom.doc(), vein_dom.DIRTY_ALL) {
+            page.dirty_style = true
+            page.dirty_layout = true
+        }
+        return val
+    }
+
+    // 4. CSS Selector / Style / ClassList ops
+    let css_res = dispatch_css_dom_call(mut page.bridge, mut page.vm, mut page.dom, page.styles, host_fn_id, args)
+    if css_res is .Some(val) {
+        if page.dom.is_dirty(page.dom.doc(), vein_dom.DIRTY_ALL) {
+            page.dirty_style = true
+            page.dirty_layout = true
+        }
+        return val
+    }
+
+    vein_js_vm.JsValue.undefined()
+}
+
+priv fn pump_page_yield(mut page: BrowserPage, move initial: vein_js_vm.VmYield) -> Result<vein_js_vm.JsValue, str> {
+    let cur = move initial
+    let guard: u32 = 0u32
+    while guard < 50000000u32 {
+        guard += 1u32
+        match move cur {
+            .Done(v) => return .Ok(v)
+            .Throw(err) => return .Err(page.vm.to_utf8(err))
+            .HostCall { host_fn_id, args, .. } => {
+                let res = dispatch_page_host_call(mut page, host_fn_id, args.view_of())
+                cur = page.vm.resume_host_return(res)
+            }
+        }
+    }
+    .Err("browser host call guard exceeded")
+}
+
+priv fn drain_page_microtasks(mut page: BrowserPage) {
+    let guard: u32 = 0u32
+    while guard < 10000u32 {
+        guard += 1u32
+        let next_y = page.vm.step_microtask()
+        if next_y is .Some(y) {
+            if pump_page_yield(mut page, move y) is .Err(e) {
+                page.last_js_error = .Some("microtask: $e")
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn drain_page_event_loop(mut page: BrowserPage) {
+    drain_page_microtasks(mut page)
+    // Run pending setTimeout callbacks (ascending delay_ms) and requestAnimationFrame callbacks
+    let round: u32 = 0u32
+    while round < 64u32 {
+        round += 1u32
+        let did_work = false
+
+        // 1. Fire ready timers in ascending delay_ms order (FIFO tie-break)
+        let fired_any_timer = true
+        while fired_any_timer {
+            fired_any_timer = false
+            let best_idx: Option<u64> = .None
+            let best_delay: u64 = std.u64.MAX
+            for ti in 0u64..page.bridge.timers.len() {
+                let entry = page.bridge.timers[ti]
+                if !entry.canceled && !entry.fired && entry.delay_ms < best_delay {
+                    best_delay = entry.delay_ms
+                    best_idx = .Some(ti)
+                }
+            }
+            if best_idx is .Some(bi) {
+                let entry = page.bridge.timers[bi]
+                page.bridge.timers[bi].fired = true
+                did_work = true
+                fired_any_timer = true
+                let y = page.vm.call_js_function(entry.callback, vein_js_vm.JsValue.undefined(), [])
+                let _ = pump_page_yield(mut page, move y)
+                drain_page_microtasks(mut page)
+            }
+        }
+
+        // 2. Fire queued requestAnimationFrame callbacks
+        let r_count = page.bridge.raf_queue.len()
+        if r_count > 0u64 {
+            let batch: Vec<RafEntry> = Vec.with_capacity(r_count)
+            for ri in 0u64..r_count {
+                batch.push(page.bridge.raf_queue[ri])
+            }
+            page.bridge.raf_queue = []
+            let ts = page.bridge.perf_tick_ms
+            page.bridge.perf_tick_ms += 16.0
+            for ri in 0u64..batch.len() {
+                let r = batch[ri]
+                if !r.canceled {
+                    did_work = true
+                    let arg_ts = vein_js_vm.JsValue.from_f64(ts)
+                    let y = page.vm.call_js_function(r.callback, vein_js_vm.JsValue.undefined(), [arg_ts])
+                    let _ = pump_page_yield(mut page, move y)
+                    drain_page_microtasks(mut page)
+                }
+            }
+        }
+
+        if !did_work {
+            break
+        }
+    }
+}
+
+/// Temporarily detaches every DOM sibling that follows `script_node` (and its ancestors up to `doc`)
+/// so classic parser-blocking `<script>` tags see the exact incremental HTML5 parse state.
+priv fn detach_after_script(mut dom: vein_dom.DomArena, script_node: vein_dom.NodeId) -> Vec<DetachedNode> {
+    let saved: Vec<DetachedNode> = []
+    let cur = script_node
+    while dom.parent(cur) is .Some(parent) {
+        if dom.is_document(parent) {
+            break
+        }
+        let sib_opt = dom.next_sibling(cur)
+        while sib_opt is .Some(sib) {
+            let next_opt = dom.next_sibling(sib)
+            dom.detach(sib)
+            saved.push(DetachedNode { parent, child: sib })
+            sib_opt = next_opt
+        }
+        cur = parent
+    }
+    saved
+}
+
+/// Reattaches siblings previously detached by `detach_after_script` in their original order.
+priv fn restore_after_script(mut dom: vein_dom.DomArena, saved: Vec<DetachedNode>) {
+    for i in 0u64..saved.len() {
+        let entry = saved[i]
+        let _ = dom.append_child(entry.parent, entry.child)
+    }
+}
+
+/// Exposes connected elements with `id` attributes as non-shadowing named properties on `window`
+/// (HTML Living Standard §7.3.3 named access on the Window object).
+priv fn sync_named_id_globals(mut page: BrowserPage) {
+    let all = page.dom.get_elements_by_tag_name("*")
+    for i in 0u64..all.len() {
+        let nid = all[i]
+        if page.dom.get_id(nid) is .Some(id_str) {
+            let id_owned = own_page_str(id_str)
+            if id_owned != "" {
+                let existing = page.vm.get_global(id_owned)
+                if existing.is_undefined() {
+                    let obj = page.bridge.wrap_node_in(mut page.vm, page.dom, nid)
+                    page.vm.set_global(id_owned, vein_js_vm.JsValue.from_obj(obj))
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_vm_bootstrapped(mut page: BrowserPage) {
+    if page.vm_ready {
+        return
+    }
+    page.vm.init_core_builtins()
+    page.bridge.register_host_fns(mut page.vm)
+    let shim = browser_js_bootstrap_shim()
+    match vein_js_vm.compile_script(mut page.vm, shim, false) {
+        .Ok(pid) => {
+            let y = page.vm.start_proto(pid)
+            if pump_page_yield(mut page, move y) is .Err(e) {
+                page.last_js_error = .Some("bootstrap: $e")
+            }
+            drain_page_microtasks(mut page)
+        }
+        .Err(ce) => {
+            page.last_js_error = .Some("bootstrap syntax: ${ce.message} (${ce.line}:${ce.col})")
+        }
+    }
+    page.vm_ready = true
+}
+
+priv fn run_script_src(mut page: BrowserPage, code: str, is_module: bool) -> Result<vein_js_vm.JsValue, str> {
+    ensure_vm_bootstrapped(mut page)
+    let compiled = if is_module {
+        vein_js_vm.compile_module(mut page.vm, code)
+    } else {
+        vein_js_vm.compile_script(mut page.vm, code, false)
+    }
+    match compiled {
+        .Ok(pid) => {
+            let y = page.vm.start_proto(pid)
+            let res = pump_page_yield(mut page, move y)
+            drain_page_microtasks(mut page)
+            res
+        }
+        .Err(ce) => .Err("SyntaxError: ${ce.message} (${ce.line}:${ce.col})")
+    }
+}
+
+priv fn collect_lexical_pat_names(
+    prog: vein_js_ast.Program,
+    atoms: vein_core.AtomTable,
+    pid: vein_js_ast.PatId,
+    is_const: bool,
+    mut out_names: Vec<str>,
+    mut out_const: Vec<bool>,
+) {
+    match prog.pat(pid).kind {
+        .Ident(atom) => {
+            out_names.push(own_page_str(atoms.get(atom)))
+            out_const.push(is_const)
+        }
+        .Array { elems, rest } => {
+            for i in 0u64..elems.len() {
+                if elems[i] is .Some(sub) {
+                    collect_lexical_pat_names(prog, atoms, sub, is_const, mut out_names, mut out_const)
+                }
+            }
+            if rest is .Some(rpid) {
+                collect_lexical_pat_names(prog, atoms, rpid, is_const, mut out_names, mut out_const)
+            }
+        }
+        .Object { props, rest } => {
+            for i in 0u64..props.len() {
+                collect_lexical_pat_names(prog, atoms, props[i].value, is_const, mut out_names, mut out_const)
+            }
+            if rest is .Some(rpid) {
+                collect_lexical_pat_names(prog, atoms, rpid, is_const, mut out_names, mut out_const)
+            }
+        }
+        .Assign { left, .. } => {
+            collect_lexical_pat_names(prog, atoms, left, is_const, mut out_names, mut out_const)
+        }
+        .ExprTarget(_) => {}
+    }
+}
+
+/// Bridges top-level `let`/`const`/`class` declarations from a classic `<script>` onto `globalThis`
+/// via live getter/setter accessors so subsequent `<script>` tags and `eval` share the exact global
+/// lexical environment (matching ECMA-262 GlobalDeclarationInstantiation).
+priv fn bridge_top_level_lexicals(code: str) -> str from {} {
+    let atoms = vein_core.AtomTable.new()
+    let parsed = vein_js_ast.parse_script(code, mut atoms)
+    let .Ok(prog) = parsed else {
+        return own_page_str(code)
+    }
+    let names: Vec<str> = []
+    let consts: Vec<bool> = []
+    for i in 0u64..prog.body.len() {
+        let sid = prog.body[i]
+        match prog.stmt(sid).kind {
+            .VarDecl { kind, decls } => {
+                if kind == .Let || kind == .Const {
+                    let is_c = kind == .Const
+                    for j in 0u64..decls.len() {
+                        collect_lexical_pat_names(prog, atoms, decls[j].pat, is_c, mut names, mut consts)
+                    }
+                }
+            }
+            .ClassDecl(cid) => {
+                if prog.class(cid).name is .Some(atom) {
+                    names.push(own_page_str(atoms.get(atom)))
+                    consts.push(false)
+                }
+            }
+            _ => {}
+        }
+    }
+    if names.len() == 0u64 {
+        return own_page_str(code)
+    }
+    let out = std.bytes.Bytes.with_capacity(code.len() + names.len() * 32u64)
+    out.push_str(code)
+    out.push_str("\n;")
+    for i in 0u64..names.len() {
+        let .Some(n) = names.get_view(i) else { continue }
+        let _ = consts[i]
+        out.push_str("globalThis[\"")
+        out.push_str(n)
+        out.push_str("\"]=")
+        out.push_str(n)
+        out.push_str(";")
+    }
+    std.bytes.Bytes.into_str(move out) ?? own_page_str(code)
+}
+
+priv fn run_page_scripts(mut page: BrowserPage, scripts: Vec<ScriptEntry>) {
+    ensure_vm_bootstrapped(mut page)
+    // 1. Classic blocking scripts in document order with exact parser-blocking DOM visibility
+    for i in 0u64..scripts.len() {
+        let .Some(s) = scripts.get_view(i) else { continue }
+        if !s.is_defer {
+            let detached = detach_after_script(mut page.dom, s.node_id)
+            sync_named_id_globals(mut page)
+            let src = if s.is_module { own_page_str(s.code) } else { bridge_top_level_lexicals(s.code) }
+            if run_script_src(mut page, src, s.is_module) is .Err(e) {
+                page.last_js_error = .Some(e)
+            }
+            restore_after_script(mut page.dom, detached)
+        }
+    }
+    sync_named_id_globals(mut page)
+    // 2. Deferred & module scripts before DOMContentLoaded
+    for i in 0u64..scripts.len() {
+        let .Some(s) = scripts.get_view(i) else { continue }
+        if s.is_defer {
+            let src = if s.is_module { own_page_str(s.code) } else { bridge_top_level_lexicals(s.code) }
+            if run_script_src(mut page, src, s.is_module) is .Err(e) {
+                page.last_js_error = .Some(e)
+            }
+        }
+    }
+    // 3. DOMContentLoaded (readyState = "interactive")
+    page.bridge.ready_state = "interactive"
+    if run_script_src(mut page, "document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));", false) is .Err(e) {
+        page.last_js_error = .Some(e)
+    }
+    // 4. load (readyState = "complete")
+    page.bridge.ready_state = "complete"
+    if run_script_src(mut page, "window.dispatchEvent(new Event('load', { bubbles: false }));", false) is .Err(e) {
+        page.last_js_error = .Some(e)
+    }
+    // 5. Drain microtasks, timers, MutationObservers, and requestAnimationFrame
+    drain_page_event_loop(mut page)
+    page.flush_layout()
+}
+
+/// Builds a `BrowserPage` directly from an in-memory HTML string (runs inline scripts unless `config.no_js`).
+pub fn BrowserPage.from_html(url: str, html: str, config: BrowserConfig) -> BrowserPage {
+    let dom = vein_html.parse_document(html, !config.no_js)
+    let media = page_media_env(config)
+    let state = vein_css.ElementState.empty()
+    let styles = vein_css.compute_styles_for_document(dom, [], media, state)
+    let vp = vein_core.Size.new(config.width.to_f32(), config.height.to_f32())
+    let layout = vein_layout.build_layout_tree(dom, styles, vp, config.ahem)
+    let bridge = BrowserDomBridge.new(url, config.width, config.height)
+    let page = BrowserPage {
+        url: own_page_str(url)
+        config: config.clone()
+        dom
+        styles
+        layout
+        vm: vein_js_vm.Vm.new()
+        bridge
+        extra_css: []
+        dirty_style: false
+        dirty_layout: false
+        vm_ready: false
+        last_js_error: .None
+    }
+    if !page.config.no_js {
+        let scripts = collect_inline_scripts(page.dom)
+        run_page_scripts(mut page, scripts)
+    }
+    page
+}
+
+/// Loads a page from URL (`file://`, `data:`, `http://`, or bare local path), including external
+/// `<link rel="stylesheet">` stylesheets and `<script src="...">` scripts.
+pub fn BrowserPage.load(
+    url: str,
+    config: BrowserConfig,
+    mut cookies: CookieJar,
+) -> BrowserPage needs { std.sys.Fs, std.sys.Net, std.sys.Dns } fails { FetchError } {
+    let resp = fetch_resource(url, "GET", [], [], mut cookies)?
+    let final_url = own_page_str(resp.final_url)
+    let html = resp.body_str()
+    let dom = vein_html.parse_document(html, !config.no_js)
+
+    // Load external stylesheets
+    let hrefs = collect_stylesheet_hrefs(dom)
+    let extra_css: Vec<str> = []
+    for i in 0u64..hrefs.len() {
+        let sub_url = resolve_subresource_url(final_url, hrefs[i])
+        let css_resp: Option<FetchResponse> = try fetch_resource(sub_url, "GET", [], [], mut cookies)
+        if css_resp is .Some(cr) {
+            extra_css.push(cr.body_str())
+        }
+    }
+
+    // Collect inline and external scripts in document order
+    let scripts: Vec<ScriptEntry> = []
+    if !config.no_js {
+        let script_els = dom.get_elements_by_tag_name("script")
+        for si in 0u64..script_els.len() {
+            let sid = script_els[si]
+            let stype = dom.get_attr(sid, "type") ?? ""
+            let is_mod = vein_core.ascii_eq_ignore_case(stype, "module")
+            if stype != "" && !is_mod
+                && !vein_core.ascii_eq_ignore_case(stype, "text/javascript")
+                && !vein_core.ascii_eq_ignore_case(stype, "application/javascript")
+            {
+                continue
+            }
+            let is_defer = dom.has_attr(sid, "defer") || is_mod
+            let src_attr = dom.get_attr(sid, "src")
+            if src_attr is .Some(src_href) {
+                let s_url = resolve_subresource_url(final_url, src_href)
+                let s_resp: Option<FetchResponse> = try fetch_resource(s_url, "GET", [], [], mut cookies)
+                if s_resp is .Some(sr) {
+                    scripts.push(ScriptEntry { node_id: sid, code: sr.body_str(), is_defer, is_module: is_mod })
+                }
+            } else {
+                let code = dom.text_content(sid)
+                if code != "" {
+                    scripts.push(ScriptEntry { node_id: sid, code, is_defer, is_module: is_mod })
+                }
+            }
+        }
+    }
+
+    let media = page_media_env(config)
+    let styles = vein_css.compute_styles_for_document(dom, extra_css.view_of(), media, vein_css.ElementState.empty())
+    let vp = vein_core.Size.new(config.width.to_f32(), config.height.to_f32())
+    let layout = vein_layout.build_layout_tree(dom, styles, vp, config.ahem)
+    let bridge = BrowserDomBridge.new(final_url, config.width, config.height)
+    let page = BrowserPage {
+        url: final_url
+        config: config.clone()
+        dom
+        styles
+        layout
+        vm: vein_js_vm.Vm.new()
+        bridge
+        extra_css
+        dirty_style: false
+        dirty_layout: false
+        vm_ready: false
+        last_js_error: .None
+    }
+    if !page.config.no_js {
+        run_page_scripts(mut page, scripts)
+    }
+    page
+}
+
+/// Evaluates arbitrary JavaScript inside the page's live DOM + Window environment.
+pub fn BrowserPage.eval_js(mut page: BrowserPage, code: str) -> Result<str, str> {
+    let res = run_script_src(mut page, code, false)
+    drain_page_event_loop(mut page)
+    page.flush_layout()
+    match res {
+        .Ok(v) => .Ok(page.vm.to_utf8(v))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Serializes the current DOM as HTML or WPT/html5lib `#document` format.
+pub fn BrowserPage.dump_dom(page: BrowserPage, html5lib: bool) -> str {
+    if html5lib {
+        vein_dom.serialize_html5lib(page.dom, page.dom.doc())
+    } else {
+        vein_dom.serialize_outer_html(page.dom, page.dom.doc())
+    }
+}
+
+/// Returns Ladybird-style deterministic layout + stacking-context dump.
+pub fn BrowserPage.dump_layout(mut page: BrowserPage) -> str {
+    page.flush_layout()
+    vein_layout.dump_layout_tree(page.layout, page.dom)
+}
+
+/// Returns Chrome-oracle compatible bounding rect JSON (`{"elements":[...]}`).
+pub fn BrowserPage.dump_rects_json(mut page: BrowserPage) -> str {
+    page.flush_layout()
+    vein_layout.dump_rects_json(page.layout, page.dom)
+}
+
+/// Returns deterministic display list text dump.
+pub fn BrowserPage.dump_display_list(mut page: BrowserPage) -> str {
+    page.flush_layout()
+    let dl = vein_render.build_display_list(page.dom, page.layout, page.config.ahem)
+    vein_render.dump_display_list(dl)
+}
+
+/// Renders the current page into an RGBA8 `Framebuffer`.
+pub fn BrowserPage.render_framebuffer(mut page: BrowserPage) -> vein_render.Framebuffer {
+    page.flush_layout()
+    let bg = page_bg_color(page.config)
+    vein_render.paint_layout(page.dom, page.layout, page.config.width, page.config.height, bg, page.config.ahem)
+}
+
+/// Renders the current page into a lossless RGBA8 PNG byte vector.
+pub fn BrowserPage.render_png(mut page: BrowserPage) -> Vec<u8> {
+    page.flush_layout()
+    let bg = page_bg_color(page.config)
+    vein_render.paint_layout_to_png(page.dom, page.layout, page.config.width, page.config.height, bg, page.config.ahem)
+}
+
+/// Renders the current page into a binary P6 PPM byte vector.
+pub fn BrowserPage.render_ppm(mut page: BrowserPage) -> Vec<u8> {
+    let fb = page.render_framebuffer()
+    vein_render.encode_ppm(fb)
+}
+
+/// Hit-tests `(x, y)` in CSS pixels against the painted display list.
+pub fn BrowserPage.hit_test(mut page: BrowserPage, x: f32, y: f32) -> Option<vein_dom.NodeId> {
+    page.flush_layout()
+    let dl = vein_render.build_display_list(page.dom, page.layout, page.config.ahem)
+    if vein_render.hit_test(dl, x, y) is .Some(raw_id) {
+        .Some(vein_dom.NodeId.new(raw_id))
+    } else {
+        .None
+    }
+}
+
+/// Returns all captured `console.log` lines joined by `\n`.
+pub fn BrowserPage.console_output(page: BrowserPage) -> str from {} {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..page.bridge.console_logs.len() {
+        let .Some(ln) = page.bridge.console_logs.get_view(i) else { continue }
+        out.push_str(ln)
+        out.push_byte(10u8)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// ============================================================================
+// Top-Level CLI Runners (called directly by `app/wire.blood`)
+// ============================================================================
+
+priv fn load_page_for_cli(
+    url: str,
+    cfg: BrowserConfig,
+) -> Result<BrowserPage, str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns } {
+    let cookies = CookieJar.new()
+    if cfg.profile_dir is .Some(dir) {
+        let _ok: bool = try {
+            cookies.load_from_profile(dir)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    let page = try {
+        BrowserPage.load(url, cfg, mut cookies)?
+    } catch {
+        e => return .Err("failed to load '$url': $e")
+    }
+    if cfg.profile_dir is .Some(dir) {
+        let _ok: bool = try {
+            cookies.save_to_profile(dir)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    .Ok(move page)
+}
+
+/// `vein shot URL [OUT.png|OUT.ppm]`
+pub fn run_shot(
+    url: str,
+    out_path: str,
+    config: BrowserConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let page = match load_page_for_cli(url, config) {
+        .Ok(p) => p
+        .Err(msg) => {
+            write_page_err("vein shot: $msg\n")
+            return 1u8
+        }
+    }
+    let low_out = vein_core.ascii_lower(out_path)
+    let bytes = if low_out.ends_with(".ppm") {
+        page.render_ppm()
+    } else {
+        page.render_png()
+    }
+    let wrote = try {
+        std.sys.Fs.write(out_path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        write_page_err("vein shot: failed writing '$out_path'\n")
+        return 1u8
+    }
+    if !config.quiet {
+        write_page_out("wrote $out_path (${config.width}x${config.height})\n")
+    }
+    0u8
+}
+
+/// `vein html|dump-dom URL [--html5lib]`
+pub fn run_html(
+    url: str,
+    html5lib: bool,
+    config: BrowserConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let page = match load_page_for_cli(url, config) {
+        .Ok(p) => p
+        .Err(msg) => {
+            write_page_err("vein html: $msg\n")
+            return 1u8
+        }
+    }
+    let out = page.dump_dom(html5lib)
+    write_page_out(out)
+    let ob: [u8] = out
+    if ob.len() == 0u64 || ob[ob.len() - 1u64] != 10u8 {
+        write_page_out("\n")
+    }
+    0u8
+}
+
+/// `vein dump-layout URL [--size WxH] [--ahem]`
+pub fn run_dump_layout(
+    url: str,
+    config: BrowserConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let page = match load_page_for_cli(url, config) {
+        .Ok(p) => p
+        .Err(msg) => {
+            write_page_err("vein dump-layout: $msg\n")
+            return 1u8
+        }
+    }
+    let out = page.dump_layout()
+    write_page_out(out)
+    let ob: [u8] = out
+    if ob.len() == 0u64 || ob[ob.len() - 1u64] != 10u8 {
+        write_page_out("\n")
+    }
+    0u8
+}
+
+/// `vein dump-rects URL [--size WxH] [--ahem]`
+pub fn run_dump_rects(
+    url: str,
+    config: BrowserConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let page = match load_page_for_cli(url, config) {
+        .Ok(p) => p
+        .Err(msg) => {
+            write_page_err("vein dump-rects: $msg\n")
+            return 1u8
+        }
+    }
+    let out = page.dump_rects_json()
+    write_page_out(out)
+    write_page_out("\n")
+    0u8
+}
+
+/// `vein dump-display-list URL [--size WxH] [--ahem]`
+pub fn run_dump_display_list(
+    url: str,
+    config: BrowserConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let page = match load_page_for_cli(url, config) {
+        .Ok(p) => p
+        .Err(msg) => {
+            write_page_err("vein dump-display-list: $msg\n")
+            return 1u8
+        }
+    }
+    let out = page.dump_display_list()
+    write_page_out(out)
+    0u8
+}
+
+/// `vein eval URL CODE [--wait MS]`
+pub fn run_eval(
+    url: str,
+    code: str,
+    config: BrowserConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let page = match load_page_for_cli(url, config) {
+        .Ok(p) => p
+        .Err(msg) => {
+            write_page_err("vein eval: $msg\n")
+            return 1u8
+        }
+    }
+    let trimmed = code.trim()
+    let eval_out: Option<str> = .None
+    if trimmed.len() > 0u64 && trimmed != "''" && trimmed != "\"\"" {
+        match page.eval_js(trimmed) {
+            .Ok(v) => eval_out = .Some(v)
+            .Err(err) => {
+                write_page_out(page.console_output())
+                write_page_err("Uncaught $err\n")
+                return 1u8
+            }
+        }
+    }
+    let logs = page.console_output()
+    if logs != "" {
+        write_page_out(logs)
+    }
+    if eval_out is .Some(val) {
+        if val != "undefined" && val != "" {
+            write_page_out(val)
+            write_page_out("\n")
+        }
+    }
+    0u8
+}
+
+priv fn interactive_help_text() -> str {
+    "Vein Interactive Browser / DevTools Commands:\n  :go URL       Navigate to URL\n  :back         History back\n  :fwd          History forward\n  :html         Dump current DOM HTML\n  :layout       Dump layout tree\n  :shot FILE    Save PNG/PPM screenshot\n  :js CODE      Evaluate JavaScript in page\n  :help         Show commands\n  :quit         Exit\n"
+}
+
+/// `vein [URL]` — Interactive CLI browser & DevTools console session.
+pub fn run_open_interactive(
+    url: str,
+    config: BrowserConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let page = match load_page_for_cli(url, config) {
+        .Ok(p) => p
+        .Err(msg) => {
+            write_page_err("vein open: $msg\n")
+            return 1u8
+        }
+    }
+    let hist = SessionHistory.new(page.url)
+    write_page_out("vein browser: loaded ${page.url} (${config.width}x${config.height}) — type :help or :quit\n")
+    let logs = page.console_output()
+    if logs != "" {
+        write_page_out(logs)
+    }
+
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let running = true
+    while running {
+        write_page_out("vein-browser> ")
+        let buf = pending.view_of()
+        let nl = std.bytes.find_byte(buf, 0u64, buf.len(), 10u8)
+        if nl < buf.len() {
+            let line = std.text.from_utf8_lossy(buf[0u64..nl])
+            let rest_len = buf.len() - (nl + 1u64)
+            let next_p = std.bytes.Bytes.with_capacity(rest_len)
+            if rest_len > 0u64 {
+                next_p.push_bytes(buf[(nl + 1u64)..buf.len()])
+            }
+            pending = move next_p
+            running = handle_interactive_cmd(mut page, mut hist, config, line)
+            continue
+        }
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            if pending.len() > 0u64 {
+                let tail = std.text.from_utf8_lossy(pending.view_of())
+                let _ = handle_interactive_cmd(mut page, mut hist, config, tail)
+            }
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+    }
+    0u8
+}
+
+priv fn handle_interactive_cmd(
+    mut page: BrowserPage,
+    mut hist: SessionHistory,
+    cfg: BrowserConfig,
+    raw_line: str,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let line = raw_line.trim()
+    if line.len() == 0u64 {
+        return true
+    }
+    if line == ":quit" || line == ":q" || line == ":exit" {
+        return false
+    }
+    if line == ":help" {
+        write_page_out(interactive_help_text())
+        return true
+    }
+    if line == ":html" {
+        write_page_out(page.dump_dom(false))
+        write_page_out("\n")
+        return true
+    }
+    if line == ":layout" {
+        write_page_out(page.dump_layout())
+        return true
+    }
+    if line == ":back" {
+        if hist.back() {
+            let target = own_page_str(hist.current_url())
+            match load_page_for_cli(target, cfg) {
+                .Ok(p) => {
+                    page = move p
+                    write_page_out("loaded ${page.url}\n")
+                }
+                .Err(msg) => write_page_err("$msg\n")
+            }
+        } else {
+            write_page_out("at start of history\n")
+        }
+        return true
+    }
+    if line == ":fwd" {
+        if hist.forward() {
+            let target = own_page_str(hist.current_url())
+            match load_page_for_cli(target, cfg) {
+                .Ok(p) => {
+                    page = move p
+                    write_page_out("loaded ${page.url}\n")
+                }
+                .Err(msg) => write_page_err("$msg\n")
+            }
+        } else {
+            write_page_out("at end of history\n")
+        }
+        return true
+    }
+    if line.starts_with(":go ") {
+        let lb: [u8] = line
+        let target = std.text.from_utf8_slice(lb[4u64..lb.len()]) ?? ""
+        match load_page_for_cli(target, cfg) {
+            .Ok(p) => {
+                hist.navigate(p.url, "")
+                page = move p
+                write_page_out("loaded ${page.url}\n")
+            }
+            .Err(msg) => write_page_err("$msg\n")
+        }
+        return true
+    }
+    if line.starts_with(":shot ") {
+        let lb: [u8] = line
+        let out_p = std.text.from_utf8_slice(lb[6u64..lb.len()]) ?? "shot.png"
+        let png = page.render_png()
+        let ok = try {
+            std.sys.Fs.write(out_p, png)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok { write_page_out("saved $out_p\n") } else { write_page_err("failed writing $out_p\n") }
+        return true
+    }
+    let js_code = if line.starts_with(":js ") {
+        let lb: [u8] = line
+        std.text.from_utf8_slice(lb[4u64..lb.len()]) ?? ""
+    } else {
+        own_page_str(line)
+    }
+    let prev_logs = page.bridge.console_logs.len()
+    match page.eval_js(js_code) {
+        .Ok(val) => {
+            for li in prev_logs..page.bridge.console_logs.len() {
+                if page.bridge.console_logs.get_view(li) is .Some(msg) {
+                    write_page_out(msg)
+                    write_page_out("\n")
+                }
+            }
+            write_page_out(val)
+            write_page_out("\n")
+        }
+        .Err(err) => write_page_err("Uncaught $err\n")
+    }
+    true
+}

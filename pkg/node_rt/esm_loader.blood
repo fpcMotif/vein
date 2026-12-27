@@ -1,0 +1,1057 @@
+/// ECMAScript Module (ESM) graph loader, static import/export extractor, cycle-safe DFS
+/// evaluation order planner, `import.meta` descriptor, and export resolution validator.
+namespace vein_node_rt
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EsmModId {
+    pub raw: u32
+}
+
+@derive(Eq, Show)
+pub enum EsmImportKind {
+    Named { imported: str }
+    Default
+    Namespace
+}
+
+@derive(Eq, Show)
+pub struct EsmImportBinding {
+    pub specifier: str
+    pub local_name: str
+    pub kind: EsmImportKind
+}
+
+@derive(Eq, Show)
+pub enum EsmExportKind {
+    Local { local_name: str }
+    ReExport { specifier: str, imported: str }
+    ReExportAll { specifier: str }
+    ReExportAllAs { specifier: str }
+}
+
+@derive(Eq, Show)
+pub struct EsmExportBinding {
+    pub exported_name: str
+    pub kind: EsmExportKind
+}
+
+@derive(Eq, Show)
+pub struct ImportMetaInfo {
+    pub url: str
+    pub filename: str
+    pub dirname: str
+}
+
+pub struct EsmStaticInfo {
+    pub imports: Vec<EsmImportBinding>
+    pub exports: Vec<EsmExportBinding>
+    pub requested_modules: Vec<str>
+    pub has_default_export: bool
+}
+
+pub struct EsmModuleRecord {
+    pub id: EsmModId
+    pub kind: ModuleKind
+    pub resolved_path: str
+    pub meta: ImportMetaInfo
+    pub source: str
+    pub static_info: EsmStaticInfo
+    pub dep_ids: Vec<EsmModId>
+}
+
+pub struct EsmGraph {
+    pub entry: EsmModId
+    pub modules: Vec<EsmModuleRecord>
+    /// Deterministic cycle-safe post-order evaluation sequence (dependencies before dependents).
+    pub eval_order: Vec<EsmModId>
+    pub path_to_id: Map<str, u32>
+}
+
+@derive(Eq, Show)
+pub enum EsmLinkError {
+    ResolveFailed { specifier: str, from: str }
+    IoFailed { path: str }
+    ParseFailed { path: str, message: str }
+    MissingExport { module_path: str, export_name: str, importer: str }
+}
+
+priv fn owned_str_copy(s: str) -> str from {} {
+    let b: [u8] = s
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+priv fn export_name_to_str(name: vein_js_ast.ModuleExportName, atoms: vein_core.AtomTable) -> str from {} {
+    match name {
+        .Ident(atom) => owned_str_copy(atoms.get(atom))
+        .Str(s) => owned_str_copy(s)
+    }
+}
+
+priv fn atom_to_owned(atom: vein_core.AtomId, atoms: vein_core.AtomTable) -> str from {} {
+    owned_str_copy(atoms.get(atom))
+}
+
+priv fn collect_pat_idents(
+    prog: vein_js_ast.Program,
+    pat_id: vein_js_ast.PatId,
+    atoms: vein_core.AtomTable,
+    mut out: Vec<str>,
+) {
+    let pat = prog.pat(pat_id)
+    match pat.kind {
+        .Ident(atom) => out.push(atom_to_owned(atom, atoms))
+        .Assign { left, .. } => collect_pat_idents(prog, left, atoms, mut out)
+        .Array { elems, rest } => {
+            for i in 0..elems.len() {
+                if elems[i] is .Some(el) {
+                    collect_pat_idents(prog, el, atoms, mut out)
+                }
+            }
+            if rest is .Some(r) {
+                collect_pat_idents(prog, r, atoms, mut out)
+            }
+        }
+        .Object { props, rest } => {
+            for i in 0..props.len() {
+                collect_pat_idents(prog, props[i].value, atoms, mut out)
+            }
+            if rest is .Some(r) {
+                collect_pat_idents(prog, r, atoms, mut out)
+            }
+        }
+        .ExprTarget(_) => ()
+    }
+}
+
+priv fn push_unique_str(mut list: Vec<str>, val: str) {
+    for i in 0..list.len() {
+        if list[i] == val {
+            return
+        }
+    }
+    list.push(owned_str_copy(val))
+}
+
+/// Extracts all static ES module imports, exports, and requested module specifiers from a parsed `Program`.
+pub fn extract_module_bindings(prog: vein_js_ast.Program, atoms: vein_core.AtomTable) -> EsmStaticInfo {
+    let imports: Vec<EsmImportBinding> = Vec.new()
+    let exports: Vec<EsmExportBinding> = Vec.new()
+    let requested: Vec<str> = Vec.new()
+    let has_default = false
+
+    for i in 0..prog.body.len() {
+        let stmt = prog.stmt(prog.body[i])
+        match stmt.kind {
+            .ImportDecl { specifiers, source } => {
+                push_unique_str(mut requested, source)
+                for j in 0..specifiers.len() {
+                    let sp = specifiers[j]
+                    match sp {
+                        .Named { imported, local, .. } => {
+                            imports.push(EsmImportBinding {
+                                specifier: source.clone()
+                                local_name: atom_to_owned(local, atoms)
+                                kind: .Named { imported: export_name_to_str(imported, atoms) }
+                            })
+                        }
+                        .Default { local, .. } => {
+                            imports.push(EsmImportBinding {
+                                specifier: source.clone()
+                                local_name: atom_to_owned(local, atoms)
+                                kind: .Default
+                            })
+                        }
+                        .Namespace { local, .. } => {
+                            imports.push(EsmImportBinding {
+                                specifier: source.clone()
+                                local_name: atom_to_owned(local, atoms)
+                                kind: .Namespace
+                            })
+                        }
+                    }
+                }
+            }
+            .ExportNamed { decl, specifiers, source } => {
+                if source is .Some(src_spec) {
+                    push_unique_str(mut requested, src_spec)
+                    for j in 0..specifiers.len() {
+                        let sp = specifiers[j]
+                        let exp_name = export_name_to_str(sp.exported, atoms)
+                        if exp_name == "default" { has_default = true }
+                        exports.push(EsmExportBinding {
+                            exported_name: move exp_name
+                            kind: .ReExport {
+                                specifier: src_spec.clone()
+                                imported: export_name_to_str(sp.local, atoms)
+                            }
+                        })
+                    }
+                } else {
+                    if decl is .Some(decl_stmt_id) {
+                        let decl_stmt = prog.stmt(decl_stmt_id)
+                        match decl_stmt.kind {
+                            .VarDecl { decls, .. } => {
+                                let names: Vec<str> = Vec.new()
+                                for k in 0..decls.len() {
+                                    collect_pat_idents(prog, decls[k].pat, atoms, mut names)
+                                }
+                                for k in 0..names.len() {
+                                    let n = names[k]
+                                    exports.push(EsmExportBinding {
+                                        exported_name: n.clone()
+                                        kind: .Local { local_name: n.clone() }
+                                    })
+                                }
+                            }
+                            .FnDecl(fid) => {
+                                let fdata = prog.func(fid)
+                                if fdata.name is .Some(fn_atom) {
+                                    let n = atom_to_owned(fn_atom, atoms)
+                                    exports.push(EsmExportBinding {
+                                        exported_name: n.clone()
+                                        kind: .Local { local_name: move n }
+                                    })
+                                }
+                            }
+                            .ClassDecl(cid) => {
+                                let cdata = prog.class(cid)
+                                if cdata.name is .Some(cls_atom) {
+                                    let n = atom_to_owned(cls_atom, atoms)
+                                    exports.push(EsmExportBinding {
+                                        exported_name: n.clone()
+                                        kind: .Local { local_name: move n }
+                                    })
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    for j in 0..specifiers.len() {
+                        let sp = specifiers[j]
+                        let exp_name = export_name_to_str(sp.exported, atoms)
+                        if exp_name == "default" { has_default = true }
+                        exports.push(EsmExportBinding {
+                            exported_name: move exp_name
+                            kind: .Local { local_name: export_name_to_str(sp.local, atoms) }
+                        })
+                    }
+                }
+            }
+            .ExportDefault(_) => {
+                has_default = true
+                exports.push(EsmExportBinding {
+                    exported_name: "default"
+                    kind: .Local { local_name: "*default*" }
+                })
+            }
+            .ExportAll { exported, source } => {
+                push_unique_str(mut requested, source)
+                match exported {
+                    .Some(exp_name) => {
+                        let n = export_name_to_str(exp_name, atoms)
+                        exports.push(EsmExportBinding {
+                            exported_name: move n
+                            kind: .ReExportAllAs { specifier: source.clone() }
+                        })
+                    }
+                    .None => {
+                        exports.push(EsmExportBinding {
+                            exported_name: "*"
+                            kind: .ReExportAll { specifier: source.clone() }
+                        })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    EsmStaticInfo {
+        imports: move imports
+        exports: move exports
+        requested_modules: move requested
+        has_default_export: has_default
+    }
+}
+
+priv fn make_empty_static_info() -> EsmStaticInfo {
+    EsmStaticInfo {
+        imports: Vec.new()
+        exports: Vec.new()
+        requested_modules: Vec.new()
+        has_default_export: true
+    }
+}
+
+priv fn build_import_meta(resolved: str, kind: ModuleKind, cwd: str) -> ImportMetaInfo {
+    if kind == .Builtin {
+        let url_b = std.bytes.Bytes.new()
+        url_b.push_str("node:")
+        url_b.push_str(resolved)
+        let u = std.bytes.Bytes.into_str(move url_b) ?? "node:"
+        return ImportMetaInfo { url: move u, filename: "", dirname: "" }
+    }
+    let dir = posix_dirname(resolved)
+    let url = path_to_file_url(resolved, cwd)
+    ImportMetaInfo { url: move url, filename: resolved.clone(), dirname: move dir }
+}
+
+priv fn load_module_dfs(
+    spec_or_path: str,
+    from_dir: str,
+    cwd: str,
+    is_entry: bool,
+    mut modules: Vec<EsmModuleRecord>,
+    mut path_to_id: Map<str, u32>,
+    mut visited: Set<u32>,
+    mut eval_order: Vec<EsmModId>,
+) -> EsmModId needs { std.sys.Fs } fails { EsmLinkError } {
+    let resolved_mod = if is_entry {
+        let parts: Vec<str> = Vec.new()
+        parts.push(spec_or_path.clone())
+        let abs = posix_resolve(parts, cwd)
+        let kind = if posix_extname(abs) == ".json" { ModuleKind.Json } else { ModuleKind.Esm }
+        ResolvedModule { kind: kind, resolved: move abs }
+    } else {
+        try {
+            resolve_module(spec_or_path, from_dir, true)?
+        } catch {
+            ResolveError.NotFound(_) | ResolveError.InvalidSpecifier(_) => {
+                fail .ResolveFailed { specifier: spec_or_path.clone(), from: from_dir.clone() }
+            }
+        }
+    }
+
+    let key = if resolved_mod.kind == .Builtin {
+        let kb = std.bytes.Bytes.new()
+        kb.push_str("node:")
+        kb.push_str(resolved_mod.resolved)
+        std.bytes.Bytes.into_str(move kb) ?? resolved_mod.resolved.clone()
+    } else {
+        resolved_mod.resolved.clone()
+    }
+
+    let existing_opt: Option<u32> = try path_to_id.get(key)
+    if existing_opt is .Some(eid) {
+        return EsmModId { raw: eid }
+    }
+
+    let mod_id_u32 = modules.len().to_u32()
+    let mod_id = EsmModId { raw: mod_id_u32 }
+    path_to_id.insert(key.clone(), mod_id_u32)
+
+    let meta = build_import_meta(resolved_mod.resolved, resolved_mod.kind, cwd)
+
+    // Builtins, CJS, and JSON modules are leaf nodes (they expose a default namespace/export)
+    if resolved_mod.kind == .Builtin || resolved_mod.kind == .Json || resolved_mod.kind == .CommonJs {
+        let src_text = if resolved_mod.kind == .Builtin {
+            ""
+        } else {
+            try {
+                let raw = std.sys.Fs.read(resolved_mod.resolved)?
+                buffer_to_str(raw.view_of(), .Utf8)
+            } catch {
+                std.sys.IoError { .. } => fail .IoFailed { path: resolved_mod.resolved.clone() }
+            }
+        }
+        modules.push(EsmModuleRecord {
+            id: mod_id
+            kind: resolved_mod.kind
+            resolved_path: resolved_mod.resolved.clone()
+            meta: move meta
+            source: move src_text
+            static_info: make_empty_static_info()
+            dep_ids: Vec.new()
+        })
+        visited.insert(mod_id_u32)
+        eval_order.push(mod_id)
+        return mod_id
+    }
+
+    // Parse ES Module source text
+    let src_text = try {
+        let raw = std.sys.Fs.read(resolved_mod.resolved)?
+        buffer_to_str(raw.view_of(), .Utf8)
+    } catch {
+        std.sys.IoError { .. } => fail .IoFailed { path: resolved_mod.resolved.clone() }
+    }
+
+    let atoms = vein_core.AtomTable.new()
+    let prog = match vein_js_ast.parse_module(src_text, mut atoms) {
+        .Ok(p) => p
+        .Err(perr) => fail .ParseFailed { path: resolved_mod.resolved.clone(), message: perr.message }
+    }
+    let static_info = extract_module_bindings(prog, atoms)
+
+    // Copy requested module specifiers before storing record (handles circular imports cleanly)
+    let reqs: Vec<str> = Vec.with_capacity(static_info.requested_modules.len())
+    for i in 0..static_info.requested_modules.len() {
+        reqs.push(static_info.requested_modules[i].clone())
+    }
+    let mod_dir = posix_dirname(resolved_mod.resolved)
+
+    modules.push(EsmModuleRecord {
+        id: mod_id
+        kind: .Esm
+        resolved_path: resolved_mod.resolved.clone()
+        meta: move meta
+        source: move src_text
+        static_info: move static_info
+        dep_ids: Vec.new()
+    })
+
+    // Recursively load dependencies (DFS)
+    let deps: Vec<EsmModId> = Vec.with_capacity(reqs.len())
+    for i in 0..reqs.len() {
+        let dep_id = load_module_dfs(
+            reqs[i],
+            mod_dir,
+            cwd,
+            false,
+            mut modules,
+            mut path_to_id,
+            mut visited,
+            mut eval_order,
+        )?
+        deps.push(dep_id)
+    }
+    modules[mod_id_u32.to_u64()].dep_ids = move deps
+
+    if !visited.contains(mod_id_u32) {
+        visited.insert(mod_id_u32)
+        eval_order.push(mod_id)
+    }
+    mod_id
+}
+
+/// Checks whether module `mod_id` in `graph` provides the requested static export `export_name`
+/// (following `export { ... } from` and `export * from` chains with cycle protection).
+pub fn esm_module_has_export(
+    graph: EsmGraph,
+    mod_id: EsmModId,
+    export_name: str,
+) -> bool {
+    let seen: Set<u32> = Set.new()
+    esm_has_export_dfs(graph, mod_id, export_name, mut seen)
+}
+
+priv fn esm_has_export_dfs(
+    graph: EsmGraph,
+    mod_id: EsmModId,
+    export_name: str,
+    mut seen: Set<u32>,
+) -> bool {
+    if seen.contains(mod_id.raw) {
+        return false
+    }
+    seen.insert(mod_id.raw)
+    let rec = graph.modules[mod_id.raw.to_u64()]
+    // Builtins, CJS, and JSON modules have dynamic/default exports validated at runtime
+    if rec.kind != .Esm {
+        return true
+    }
+    for i in 0..rec.static_info.exports.len() {
+        let ex = rec.static_info.exports[i]
+        match ex.kind {
+            .Local { .. } | .ReExport { .. } | .ReExportAllAs { .. } => {
+                if ex.exported_name == export_name {
+                    return true
+                }
+            }
+            .ReExportAll { specifier } => {
+                if export_name == "default" {
+                    continue
+                }
+                // Find dependency matching `specifier`
+                for j in 0..rec.static_info.requested_modules.len() {
+                    if rec.static_info.requested_modules[j] == specifier && j < rec.dep_ids.len() {
+                        if esm_has_export_dfs(graph, rec.dep_ids[j], export_name, mut seen) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Loads, resolves, and statically links an ES Module graph starting at `entry_path`.
+/// Validates every static named/default import binding against target modules and produces
+/// the cycle-safe post-order evaluation sequence (`eval_order`).
+pub fn load_esm_graph(entry_path: str, cwd: str) -> EsmGraph needs { std.sys.Fs } fails { EsmLinkError } {
+    let modules: Vec<EsmModuleRecord> = Vec.new()
+    let path_to_id: Map<str, u32> = Map.new()
+    let visited: Set<u32> = Set.new()
+    let eval_order: Vec<EsmModId> = Vec.new()
+
+    let entry = load_module_dfs(
+        entry_path,
+        cwd,
+        cwd,
+        true,
+        mut modules,
+        mut path_to_id,
+        mut visited,
+        mut eval_order,
+    )?
+
+    let graph = EsmGraph {
+        entry: entry
+        modules: move modules
+        eval_order: move eval_order
+        path_to_id: move path_to_id
+    }
+
+    // Link-phase validation: verify every named/default import resolves to an export
+    for i in 0..graph.modules.len() {
+        let rec = graph.modules[i]
+        if rec.kind != .Esm {
+            continue
+        }
+        for j in 0..rec.static_info.imports.len() {
+            let imp = rec.static_info.imports[j]
+            let target_opt: Option<EsmModId> = for k in 0..rec.static_info.requested_modules.len() {
+                if rec.static_info.requested_modules[k] == imp.specifier && k < rec.dep_ids.len() {
+                    break .Some(rec.dep_ids[k])
+                }
+            } else { .None }
+            let .Some(target_id) = target_opt else {
+                continue
+            }
+            match imp.kind {
+                .Namespace => ()
+                .Default => {
+                    if !esm_module_has_export(graph, target_id, "default") {
+                        fail .MissingExport {
+                            module_path: graph.modules[target_id.raw.to_u64()].resolved_path.clone()
+                            export_name: "default"
+                            importer: rec.resolved_path.clone()
+                        }
+                    }
+                }
+                .Named { imported } => {
+                    if !esm_module_has_export(graph, target_id, imported) {
+                        fail .MissingExport {
+                            module_path: graph.modules[target_id.raw.to_u64()].resolved_path.clone()
+                            export_name: imported.clone()
+                            importer: rec.resolved_path.clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    graph
+}
+
+// ============================================================================
+// AST-Driven ESM-to-JS Lowerer (Live Bindings, Re-Exports, import.meta, TLA)
+// ============================================================================
+
+priv struct LiveImportRef {
+    local_name: str
+    mod_var: str
+    prop_name: str
+}
+
+priv fn is_js_ident_start(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36
+}
+
+priv fn is_js_ident_part(c: u8) -> bool {
+    is_js_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+priv fn quote_js_str_esm(s: str) -> str from {} {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4)
+    out.push_byte(34)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 34 || c == 92 {
+            out.push_byte(92)
+            out.push_byte(c)
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34)
+    std.bytes.Bytes.into_str(move out) ?? "\"\""
+}
+
+priv fn esm_u64_dec(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    let cur = v
+    while cur > 0 {
+        digits[n] = (48 + (cur % 10)).to_u8()
+        n += 1
+        cur = cur / 10
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0"
+}
+
+priv fn find_live_import(refs: Vec<LiveImportRef>, ident: str) -> Option<u64> {
+    for i in 0..refs.len() {
+        if refs[i].local_name == ident {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Rewrites bare identifier references to imported live bindings, `import.meta`, and `import(`
+/// while skipping string literals, template text, and `//` / `/* */` comments.
+priv fn rewrite_js_fragment(
+    src_bytes: [u8],
+    start: u64,
+    end: u64,
+    live_refs: Vec<LiveImportRef>,
+    mut out: std.bytes.Bytes,
+) {
+    let clamped_end = if end > src_bytes.len() { src_bytes.len() } else { end }
+    let i = start
+    let prev_non_ws: u8 = 0
+    while i < clamped_end {
+        let c = src_bytes[i]
+        // Single-line comment
+        if c == 47 && i + 1 < clamped_end && src_bytes[i + 1] == 47 {
+            while i < clamped_end && src_bytes[i] != 10 {
+                out.push_byte(src_bytes[i])
+                i += 1
+            }
+            continue
+        }
+        // Block comment
+        if c == 47 && i + 1 < clamped_end && src_bytes[i + 1] == 42 {
+            out.push_byte(47)
+            out.push_byte(42)
+            i += 2
+            while i < clamped_end {
+                if src_bytes[i] == 42 && i + 1 < clamped_end && src_bytes[i + 1] == 47 {
+                    out.push_byte(42)
+                    out.push_byte(47)
+                    i += 2
+                    break
+                }
+                out.push_byte(src_bytes[i])
+                i += 1
+            }
+            continue
+        }
+        // String literals ('...', "...", `...`)
+        if c == 34 || c == 39 || c == 96 {
+            let quote = c
+            out.push_byte(c)
+            i += 1
+            while i < clamped_end {
+                let sc = src_bytes[i]
+                out.push_byte(sc)
+                i += 1
+                if sc == 92 && i < clamped_end {
+                    out.push_byte(src_bytes[i])
+                    i += 1
+                    continue
+                }
+                if sc == quote {
+                    break
+                }
+            }
+            prev_non_ws = quote
+            continue
+        }
+        // Identifier token
+        if is_js_ident_start(c) {
+            let id_start = i
+            while i < clamped_end && is_js_ident_part(src_bytes[i]) {
+                i += 1
+            }
+            let ident = std.text.from_utf8_slice(src_bytes[id_start..i]) ?? ""
+            // Peek next non-whitespace byte
+            let pk = i
+            while pk < clamped_end && (src_bytes[pk] == 32 || src_bytes[pk] == 9 || src_bytes[pk] == 10 || src_bytes[pk] == 13) {
+                pk += 1
+            }
+            let next_ch: u8 = if pk < clamped_end { src_bytes[pk] } else { 0 }
+
+            // Handle `import.meta` and dynamic `import(`
+            if ident == "import" && prev_non_ws != 46 {
+                if next_ch == 46 && pk + 5 <= clamped_end {
+                    let after_dot = std.text.from_utf8_slice(src_bytes[pk + 1..pk + 5]) ?? ""
+                    let ok_end = pk + 5 == clamped_end || !is_js_ident_part(src_bytes[pk + 5])
+                    if after_dot == "meta" && ok_end {
+                        out.push_str("__vein_import_meta__")
+                        i = pk + 5
+                        prev_non_ws = 97
+                        continue
+                    }
+                }
+                if next_ch == 40 { // '('
+                    out.push_str("__vein_dynamic_import__")
+                    prev_non_ws = 97
+                    continue
+                }
+            }
+
+            // Rewrite live import bindings (skip property names after `.` and object keys before `:`)
+            if prev_non_ws != 46 && next_ch != 58 {
+                if find_live_import(live_refs, ident) is .Some(ridx) {
+                    let r = live_refs[ridx]
+                    out.push_str(r.mod_var)
+                    out.push_byte(91)
+                    out.push_str(quote_js_str_esm(r.prop_name))
+                    out.push_byte(93)
+                    prev_non_ws = 93
+                    continue
+                }
+            }
+            out.push_str(ident)
+            prev_non_ws = 97
+            continue
+        }
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            prev_non_ws = c
+        }
+        out.push_byte(c)
+        i += 1
+    }
+}
+
+priv fn stmt_has_top_level_await(prog: vein_js_ast.Program, expr_id: vein_js_ast.ExprId) -> bool {
+    let e = prog.expr(expr_id)
+    match e.kind {
+        .Await(_) => true
+        .Binary { left, right, .. } | .Logical { left, right, .. } => {
+            stmt_has_top_level_await(prog, left) || stmt_has_top_level_await(prog, right)
+        }
+        .Assign { value, .. } | .Unary { arg: value, .. } | .OptionalChain(value) => {
+            stmt_has_top_level_await(prog, value)
+        }
+        .Conditional { cond, consequent, alternate } => {
+            stmt_has_top_level_await(prog, cond)
+                || stmt_has_top_level_await(prog, consequent)
+                || stmt_has_top_level_await(prog, alternate)
+        }
+        .Call { callee, args, .. } | .New { callee, args } => {
+            if stmt_has_top_level_await(prog, callee) { return true }
+            for i in 0..args.len() {
+                let ae = match args[i] { .Expr(e) => e, .Spread(e) => e }
+                if stmt_has_top_level_await(prog, ae) { return true }
+            }
+            false
+        }
+        .Member { object, .. } => stmt_has_top_level_await(prog, object)
+        .Sequence(items) => {
+            for i in 0..items.len() {
+                if stmt_has_top_level_await(prog, items[i]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn program_has_top_level_await(prog: vein_js_ast.Program) -> bool {
+    for i in 0..prog.body.len() {
+        let st = prog.stmt(prog.body[i])
+        match st.kind {
+            .ExprStmt(eid) => if stmt_has_top_level_await(prog, eid) { return true }
+            .VarDecl { decls, .. } => {
+                for j in 0..decls.len() {
+                    if decls[j].init is .Some(init_e) {
+                        if stmt_has_top_level_await(prog, init_e) { return true }
+                    }
+                }
+            }
+            .ExportNamed { decl: .Some(dsid), .. } => {
+                let dst = prog.stmt(dsid)
+                if dst.kind is .VarDecl { decls, .. } {
+                    for j in 0..decls.len() {
+                        if decls[j].init is .Some(init_e) {
+                            if stmt_has_top_level_await(prog, init_e) { return true }
+                        }
+                    }
+                }
+            }
+            .ExportDefault(.Expr(eid)) => if stmt_has_top_level_await(prog, eid) { return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Lowers an ES Module source string into an executable JS module factory function:
+/// `(function(__vein_exports__, __vein_import_meta__) { ... return __vein_exports__; })`
+/// supporting true live bindings, `export *`, re-exports, `import.meta`, dynamic `import()`,
+/// `[Symbol.toStringTag] = "Module"`, and top-level `await`.
+pub fn lower_esm_module_to_js(src: str) -> Result<str, str> {
+    let atoms = vein_core.AtomTable.new()
+    let prog = match vein_js_ast.parse_module(src, mut atoms) {
+        .Ok(p) => p
+        .Err(perr) => return .Err(perr.message)
+    }
+
+    let src_bytes: [u8] = src
+    let has_tla = program_has_top_level_await(prog)
+
+    // Pass 1: collect all live import bindings so earlier/later statements rewrite uniformly
+    let live_refs: Vec<LiveImportRef> = Vec.new()
+    let imp_counter: u64 = 0
+    for i in 0..prog.body.len() {
+        let st = prog.stmt(prog.body[i])
+        if st.kind is .ImportDecl { specifiers, .. } {
+            let var_b = std.bytes.Bytes.new()
+            var_b.push_str("__vein_imp_")
+            var_b.push_str(esm_u64_dec(imp_counter))
+            let mod_var = std.bytes.Bytes.into_str(move var_b) ?? "__vein_imp_0"
+            imp_counter += 1
+            for j in 0..specifiers.len() {
+                match specifiers[j] {
+                    .Named { imported, local, .. } => {
+                        live_refs.push(LiveImportRef {
+                            local_name: atom_to_owned(local, atoms)
+                            mod_var: mod_var.clone()
+                            prop_name: export_name_to_str(imported, atoms)
+                        })
+                    }
+                    .Default { local, .. } => {
+                        live_refs.push(LiveImportRef {
+                            local_name: atom_to_owned(local, atoms)
+                            mod_var: mod_var.clone()
+                            prop_name: "default"
+                        })
+                    }
+                    .Namespace { .. } => ()
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(src_bytes.len() + 512)
+    out.push_str("(function(__vein_exports__, __vein_import_meta__) {\n\"use strict\";\n")
+    out.push_str("Object.defineProperty(__vein_exports__, Symbol.toStringTag, { value: \"Module\" });\n")
+
+    // Pass 2: hoist static imports (ECMA-262 evaluates module graph deps before body/TLA)
+    let imp_idx: u64 = 0
+    for i in 0..prog.body.len() {
+        let st = prog.stmt(prog.body[i])
+        if st.kind is .ImportDecl { specifiers, source } {
+            let mv = std.bytes.Bytes.new()
+            mv.push_str("__vein_imp_")
+            mv.push_str(esm_u64_dec(imp_idx))
+            let mod_var = std.bytes.Bytes.into_str(move mv) ?? "__vein_imp_0"
+            imp_idx += 1
+            out.push_str("const ")
+            out.push_str(mod_var)
+            out.push_str(" = __vein_import__(")
+            out.push_str(quote_js_str_esm(source))
+            out.push_str(");\n")
+            for j in 0..specifiers.len() {
+                if specifiers[j] is .Namespace { local, .. } {
+                    out.push_str("const ")
+                    out.push_str(atom_to_owned(local, atoms))
+                    out.push_str(" = ")
+                    out.push_str(mod_var)
+                    out.push_str(";\n")
+                }
+            }
+        }
+    }
+
+    if has_tla {
+        out.push_str("return (async function() {\n")
+    }
+
+    // Pass 3: emit remaining lowered top-level statements in source order
+    let re_idx: u64 = 0
+    let post_exports = std.bytes.Bytes.new()
+
+    for i in 0..prog.body.len() {
+        let st = prog.stmt(prog.body[i])
+        let s0 = st.span.start.to_u64()
+        let s1 = st.span.end.to_u64()
+        match st.kind {
+            .ImportDecl { .. } => ()
+            .ExportNamed { decl, specifiers, source } => {
+                if source is .Some(re_src) {
+                    let rv = std.bytes.Bytes.new()
+                    rv.push_str("__vein_re_")
+                    rv.push_str(esm_u64_dec(re_idx))
+                    let re_var = std.bytes.Bytes.into_str(move rv) ?? "__vein_re_0"
+                    re_idx += 1
+                    out.push_str("const ")
+                    out.push_str(re_var)
+                    out.push_str(" = __vein_import__(")
+                    out.push_str(quote_js_str_esm(re_src))
+                    out.push_str(");\n")
+                    for j in 0..specifiers.len() {
+                        let exp_n = export_name_to_str(specifiers[j].exported, atoms)
+                        let orig_n = export_name_to_str(specifiers[j].local, atoms)
+                        out.push_str("Object.defineProperty(__vein_exports__, ")
+                        out.push_str(quote_js_str_esm(exp_n))
+                        out.push_str(", { enumerable: true, get: function() { return ")
+                        out.push_str(re_var)
+                        out.push_byte(91)
+                        out.push_str(quote_js_str_esm(orig_n))
+                        out.push_str("]; } });\n")
+                    }
+                } else if decl is .Some(dsid) {
+                    let dst = prog.stmt(dsid)
+                    let d0 = dst.span.start.to_u64()
+                    let d1 = dst.span.end.to_u64()
+                    rewrite_js_fragment(src_bytes, d0, d1, live_refs, mut out)
+                    out.push_str("\n")
+                    // Define live getters on __vein_exports__
+                    match dst.kind {
+                        .VarDecl { decls, .. } => {
+                            let names: Vec<str> = Vec.new()
+                            for k in 0..decls.len() {
+                                collect_pat_idents(prog, decls[k].pat, atoms, mut names)
+                            }
+                            for k in 0..names.len() {
+                                let nm = names[k]
+                                post_exports.push_str("Object.defineProperty(__vein_exports__, ")
+                                post_exports.push_str(quote_js_str_esm(nm))
+                                post_exports.push_str(", { enumerable: true, get: function() { return ")
+                                post_exports.push_str(nm)
+                                post_exports.push_str("; } });\n")
+                            }
+                        }
+                        .FnDecl(fid) => {
+                            if prog.func(fid).name is .Some(fa) {
+                                let nm = atom_to_owned(fa, atoms)
+                                post_exports.push_str("Object.defineProperty(__vein_exports__, ")
+                                post_exports.push_str(quote_js_str_esm(nm))
+                                post_exports.push_str(", { enumerable: true, get: function() { return ")
+                                post_exports.push_str(nm)
+                                post_exports.push_str("; } });\n")
+                            }
+                        }
+                        .ClassDecl(cid) => {
+                            if prog.class(cid).name is .Some(ca) {
+                                let nm = atom_to_owned(ca, atoms)
+                                post_exports.push_str("Object.defineProperty(__vein_exports__, ")
+                                post_exports.push_str(quote_js_str_esm(nm))
+                                post_exports.push_str(", { enumerable: true, get: function() { return ")
+                                post_exports.push_str(nm)
+                                post_exports.push_str("; } });\n")
+                            }
+                        }
+                        _ => ()
+                    }
+                } else {
+                    for j in 0..specifiers.len() {
+                        let exp_n = export_name_to_str(specifiers[j].exported, atoms)
+                        let loc_n = export_name_to_str(specifiers[j].local, atoms)
+                        post_exports.push_str("Object.defineProperty(__vein_exports__, ")
+                        post_exports.push_str(quote_js_str_esm(exp_n))
+                        post_exports.push_str(", { enumerable: true, get: function() { return ")
+                        post_exports.push_str(loc_n)
+                        post_exports.push_str("; } });\n")
+                    }
+                }
+            }
+            .ExportDefault(def_decl) => {
+                match def_decl {
+                    .FnDecl(fid) => {
+                        let fdata = prog.func(fid)
+                        let f0 = fdata.span.start.to_u64()
+                        let f1 = fdata.span.end.to_u64()
+                        if fdata.name is .Some(fa) {
+                            let nm = atom_to_owned(fa, atoms)
+                            rewrite_js_fragment(src_bytes, f0, f1, live_refs, mut out)
+                            out.push_str("\n")
+                            post_exports.push_str("Object.defineProperty(__vein_exports__, \"default\", { enumerable: true, get: function() { return ")
+                            post_exports.push_str(nm)
+                            post_exports.push_str("; } });\n")
+                        } else {
+                            out.push_str("const __vein_default__ = (")
+                            rewrite_js_fragment(src_bytes, f0, f1, live_refs, mut out)
+                            out.push_str(");\n")
+                            post_exports.push_str("Object.defineProperty(__vein_exports__, \"default\", { enumerable: true, get: function() { return __vein_default__; } });\n")
+                        }
+                    }
+                    .ClassDecl(cid) => {
+                        let cdata = prog.class(cid)
+                        let c0 = cdata.span.start.to_u64()
+                        let c1 = cdata.span.end.to_u64()
+                        if cdata.name is .Some(ca) {
+                            let nm = atom_to_owned(ca, atoms)
+                            rewrite_js_fragment(src_bytes, c0, c1, live_refs, mut out)
+                            out.push_str("\n")
+                            post_exports.push_str("Object.defineProperty(__vein_exports__, \"default\", { enumerable: true, get: function() { return ")
+                            post_exports.push_str(nm)
+                            post_exports.push_str("; } });\n")
+                        } else {
+                            out.push_str("const __vein_default__ = (")
+                            rewrite_js_fragment(src_bytes, c0, c1, live_refs, mut out)
+                            out.push_str(");\n")
+                            post_exports.push_str("Object.defineProperty(__vein_exports__, \"default\", { enumerable: true, get: function() { return __vein_default__; } });\n")
+                        }
+                    }
+                    .Expr(eid) => {
+                        let ed = prog.expr(eid)
+                        out.push_str("const __vein_default__ = (")
+                        rewrite_js_fragment(src_bytes, ed.span.start.to_u64(), ed.span.end.to_u64(), live_refs, mut out)
+                        out.push_str(");\n")
+                        post_exports.push_str("Object.defineProperty(__vein_exports__, \"default\", { enumerable: true, get: function() { return __vein_default__; } });\n")
+                    }
+                }
+            }
+            .ExportAll { exported, source } => {
+                let rv = std.bytes.Bytes.new()
+                rv.push_str("__vein_re_")
+                rv.push_str(esm_u64_dec(re_idx))
+                let re_var = std.bytes.Bytes.into_str(move rv) ?? "__vein_re_0"
+                re_idx += 1
+                out.push_str("const ")
+                out.push_str(re_var)
+                out.push_str(" = __vein_import__(")
+                out.push_str(quote_js_str_esm(source))
+                out.push_str(");\n")
+                match exported {
+                    .Some(as_name) => {
+                        let n = export_name_to_str(as_name, atoms)
+                        out.push_str("Object.defineProperty(__vein_exports__, ")
+                        out.push_str(quote_js_str_esm(n))
+                        out.push_str(", { enumerable: true, get: function() { return ")
+                        out.push_str(re_var)
+                        out.push_str("; } });\n")
+                    }
+                    .None => {
+                        out.push_str("for (const __k of Object.keys(")
+                        out.push_str(re_var)
+                        out.push_str(")) { if (__k !== \"default\") { Object.defineProperty(__vein_exports__, __k, { enumerable: true, get: function() { return ")
+                        out.push_str(re_var)
+                        out.push_str("[__k]; } }); } }\n")
+                    }
+                }
+            }
+            _ => {
+                rewrite_js_fragment(src_bytes, s0, s1, live_refs, mut out)
+                out.push_str("\n")
+            }
+        }
+    }
+
+    out.push_bytes(post_exports.view_of())
+    if has_tla {
+        out.push_str("return __vein_exports__;\n})();\n})\n")
+    } else {
+        out.push_str("return __vein_exports__;\n})\n")
+    }
+    .Ok(std.bytes.Bytes.into_str(move out) ?? "")
+}

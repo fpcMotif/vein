@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Flex align-items and align-self overrides</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .f { display: flex; width: 400px; height: 120px; align-items: center; }
+        .a { width: 60px; height: 40px; }
+        .b { width: 60px; height: 40px; align-self: flex-start; }
+        .c { width: 60px; height: 40px; align-self: flex-end; }
+        .d { width: 60px; align-self: stretch; }
+        
+</style>
+</head>
+<body>
+
+        <div class="f" data-t="f">
+          <div class="a" data-t="a"></div>
+          <div class="b" data-t="b"></div>
+          <div class="c" data-t="c"></div>
+          <div class="d" data-t="d"></div>
+        </div>
+        
+</body>
+</html>

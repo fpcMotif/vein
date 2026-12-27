@@ -1,0 +1,1228 @@
+/// Pure-Blood WebAssembly 1.0 MVP Binary Decoder, Validator, and Stack Interpreter.
+///
+/// Zero unsafe, pure Blood (`caps: []`), wired into `BrowserDomBridge` to expose real
+/// `WebAssembly.{validate, Module, Instance, instantiate, Memory, Table, CompileError, LinkError, RuntimeError}`.
+namespace vein_browser
+
+pub const WASM_PAGE_SIZE: u64 = 65536u64
+
+@derive(Copy, Eq, Show)
+pub enum WasmValType {
+    I32
+    I64
+    F32
+    F64
+}
+
+@derive(Copy, Eq, Show)
+pub enum WasmVal {
+    I32(i32)
+    I64(i64)
+    F32(f32)
+    F64(f64)
+}
+
+@derive(Eq, Show)
+pub enum WasmError {
+    Compile(str)
+    Link(str)
+    Runtime(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum WasmExportKind {
+    Func
+    Table
+    Memory
+    Global
+}
+
+@derive(Eq, Show)
+pub struct WasmFuncType {
+    pub params: Vec<WasmValType>
+    pub results: Vec<WasmValType>
+}
+
+@derive(Eq, Show)
+pub struct WasmExport {
+    pub name: str
+    pub kind: WasmExportKind
+    pub index: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct WasmGlobalDef {
+    pub val_type: WasmValType
+    pub mutable: bool
+    pub init_val: WasmVal
+}
+
+@derive(Eq, Show)
+pub struct WasmFuncBody {
+    pub locals: Vec<WasmValType>
+    pub code: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct WasmDataSeg {
+    pub mem_idx: u32
+    pub offset: u32
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct WasmModule {
+    pub types: Vec<WasmFuncType>
+    pub func_type_idxs: Vec<u32>
+    pub exports: Vec<WasmExport>
+    pub globals: Vec<WasmGlobalDef>
+    pub bodies: Vec<WasmFuncBody>
+    pub data_segs: Vec<WasmDataSeg>
+    pub has_memory: bool
+    pub mem_min_pages: u32
+    pub mem_max_pages: Option<u32>
+    pub start_func: Option<u32>
+    pub table_funcs: Vec<Option<u32>>
+}
+
+pub struct WasmMemory {
+    pub data: Vec<u8>
+    pub max_pages: Option<u32>
+}
+
+pub struct WasmInstance {
+    pub module: WasmModule
+    pub memory: WasmMemory
+    pub globals: Vec<WasmVal>
+}
+
+pub fn WasmMemory.new(min_pages: u32, max_pages: Option<u32>) -> WasmMemory {
+    let byte_len = min_pages.to_u64() * WASM_PAGE_SIZE
+    let data: Vec<u8> = Vec.with_capacity(byte_len)
+    for _ in 0u64..byte_len {
+        data.push(0u8)
+    }
+    WasmMemory { data, max_pages }
+}
+
+pub fn WasmMemory.page_count(mem: WasmMemory) -> u32 {
+    (mem.data.len() / WASM_PAGE_SIZE).to_u32()
+}
+
+pub fn WasmMemory.grow(mut mem: WasmMemory, delta_pages: u32) -> i32 {
+    let cur = mem.page_count()
+    let next = cur.to_u64() + delta_pages.to_u64()
+    if next > 65536u64 {
+        return -1i32
+    }
+    if mem.max_pages is .Some(mx) && next > mx.to_u64() {
+        return -1i32
+    }
+    let add_bytes = delta_pages.to_u64() * WASM_PAGE_SIZE
+    for _ in 0u64..add_bytes {
+        mem.data.push(0u8)
+    }
+    cur.to_i32()
+}
+
+// ============================================================================
+// Binary Reader & LEB128 Decoding
+// ============================================================================
+
+priv struct WasmReader {
+    bytes: Vec<u8>
+    pos: u64
+}
+
+priv fn WasmReader.new(src: [u8]) -> WasmReader {
+    let bytes: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        bytes.push(src[i])
+    }
+    WasmReader { bytes, pos: 0u64 }
+}
+
+priv fn WasmReader.remaining(r: WasmReader) -> u64 {
+    if r.pos <= r.bytes.len() { r.bytes.len() - r.pos } else { 0u64 }
+}
+
+priv fn WasmReader.read_u8(mut r: WasmReader) -> u8 fails { WasmError } {
+    if r.pos >= r.bytes.len() {
+        fail .Compile("unexpected EOF in WebAssembly binary")
+    }
+    let b = r.bytes[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn WasmReader.read_bytes(mut r: WasmReader, n: u64) -> Vec<u8> fails { WasmError } {
+    if r.remaining() < n {
+        fail .Compile("unexpected EOF reading $n bytes")
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push(r.bytes[r.pos])
+        r.pos += 1u64
+    }
+    out
+}
+
+priv fn WasmReader.read_leb_u32(mut r: WasmReader) -> u32 fails { WasmError } {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    for _ in 0u32..5u32 {
+        let byte = r.read_u8()?
+        let low = (byte & 0x7Fu8).to_u32()
+        result = result | (low << shift)
+        if (byte & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u32
+    }
+    fail .Compile("invalid LEB128 u32")
+}
+
+priv fn WasmReader.read_leb_i32(mut r: WasmReader) -> i32 fails { WasmError } {
+    let result: u64 = 0u64
+    let shift: u32 = 0u32
+    let byte: u8 = 0u8
+    for _ in 0u32..5u32 {
+        byte = r.read_u8()?
+        let low = (byte & 0x7Fu8).to_u64()
+        result = result | (low << shift.to_u64())
+        shift += 7u32
+        if (byte & 0x80u8) == 0u8 {
+            if shift < 32u32 && (byte & 0x40u8) != 0u8 {
+                result = result | ((0xFFFFFFFFu64 << shift.to_u64()) & 0xFFFFFFFFu64)
+            }
+            let u32_bits = (result & 0xFFFFFFFFu64).to_u32()
+            return u32_bits.to_i32()
+        }
+    }
+    fail .Compile("invalid LEB128 i32")
+}
+
+priv fn WasmReader.read_leb_i64(mut r: WasmReader) -> i64 fails { WasmError } {
+    let result: u64 = 0u64
+    let shift: u32 = 0u32
+    for _ in 0u32..10u32 {
+        let byte = r.read_u8()?
+        let low = (byte & 0x7Fu8).to_u64()
+        if shift < 64u32 {
+            result = result | (low << shift.to_u64())
+        }
+        shift += 7u32
+        if (byte & 0x80u8) == 0u8 {
+            if shift < 64u32 && (byte & 0x40u8) != 0u8 {
+                result = result | (0xFFFFFFFFFFFFFFFFu64 << shift.to_u64())
+            }
+            return result.to_i64()
+        }
+    }
+    fail .Compile("invalid LEB128 i64")
+}
+
+priv fn WasmReader.read_u32_le(mut r: WasmReader) -> u32 fails { WasmError } {
+    let b0 = r.read_u8()?.to_u32()
+    let b1 = r.read_u8()?.to_u32()
+    let b2 = r.read_u8()?.to_u32()
+    let b3 = r.read_u8()?.to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn WasmReader.read_u64_le(mut r: WasmReader) -> u64 fails { WasmError } {
+    let lo = r.read_u32_le()?.to_u64()
+    let hi = r.read_u32_le()?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn WasmReader.read_name(mut r: WasmReader) -> str fails { WasmError } {
+    let len = r.read_leb_u32()?.to_u64()
+    let raw = r.read_bytes(len)?
+    let decoded = try {
+        std.text.from_utf8_slice(raw.view_of())?
+    } catch {
+        std.Malformed { .. } => fail .Compile("invalid UTF-8 name in WebAssembly binary")
+    }
+    decoded
+}
+
+priv fn decode_val_type(b: u8) -> WasmValType fails { WasmError } {
+    if b == 0x7Fu8 { return .I32 }
+    if b == 0x7Eu8 { return .I64 }
+    if b == 0x7Du8 { return .F32 }
+    if b == 0x7Cu8 { return .F64 }
+    fail .Compile("unknown WebAssembly value type $b")
+}
+
+priv fn default_val_for(vt: WasmValType) -> WasmVal {
+    match vt {
+        .I32 => .I32(0i32)
+        .I64 => .I64(0i64)
+        .F32 => .F32(0.0)
+        .F64 => .F64(0.0)
+    }
+}
+
+priv fn read_const_expr(mut r: WasmReader) -> WasmVal fails { WasmError } {
+    let op = r.read_u8()?
+    let val = if op == 0x41u8 {
+        WasmVal.I32(r.read_leb_i32()?)
+    } else if op == 0x42u8 {
+        WasmVal.I64(r.read_leb_i64()?)
+    } else if op == 0x43u8 {
+        let bits = r.read_u32_le()?
+        WasmVal.F32(std.f32.from_bits(bits))
+    } else if op == 0x44u8 {
+        let bits = r.read_u64_le()?
+        WasmVal.F64(std.f64.from_bits(bits))
+    } else {
+        fail .Compile("unsupported constant expression opcode $op")
+    }
+    let end_op = r.read_u8()?
+    if end_op != 0x0Bu8 {
+        fail .Compile("expected 0x0B end in constant expression")
+    }
+    val
+}
+
+priv fn read_limits(mut r: WasmReader) -> (u32, Option<u32>) fails { WasmError } {
+    let flags = r.read_u8()?
+    let min_v = r.read_leb_u32()?
+    if flags == 0u8 {
+        return (min_v, .None)
+    }
+    if flags == 1u8 {
+        let max_v = r.read_leb_u32()?
+        if max_v < min_v {
+            fail .Compile("invalid limits: max < min")
+        }
+        return (min_v, .Some(max_v))
+    }
+    fail .Compile("invalid limits flag $flags")
+}
+
+/// Decodes and validates a WebAssembly 1.0 MVP binary module.
+pub fn wasm_decode_module(src: [u8]) -> WasmModule fails { WasmError } {
+    if src.len() < 8u64 {
+        fail .Compile("WebAssembly binary shorter than 8-byte header")
+    }
+    if src[0] != 0x00u8 || src[1] != 0x61u8 || src[2] != 0x73u8 || src[3] != 0x6Du8 {
+        fail .Compile("invalid WebAssembly magic header")
+    }
+    if src[4] != 0x01u8 || src[5] != 0x00u8 || src[6] != 0x00u8 || src[7] != 0x00u8 {
+        fail .Compile("unsupported WebAssembly binary version")
+    }
+
+    let r = WasmReader.new(src)
+    r.pos = 8u64
+
+    let types: Vec<WasmFuncType> = []
+    let func_type_idxs: Vec<u32> = []
+    let exports: Vec<WasmExport> = []
+    let globals: Vec<WasmGlobalDef> = []
+    let bodies: Vec<WasmFuncBody> = []
+    let data_segs: Vec<WasmDataSeg> = []
+    let has_memory = false
+    let mem_min_pages: u32 = 0u32
+    let mem_max_pages: Option<u32> = .None
+    let start_func: Option<u32> = .None
+    let table_funcs: Vec<Option<u32>> = []
+    let last_sec_id: u8 = 0u8
+
+    while r.remaining() > 0u64 {
+        let sec_id = r.read_u8()?
+        let sec_len = r.read_leb_u32()?.to_u64()
+        if r.remaining() < sec_len {
+            fail .Compile("section $sec_id overflows binary")
+        }
+        let sec_end = r.pos + sec_len
+        if sec_id != 0u8 {
+            if sec_id <= last_sec_id {
+                fail .Compile("out-of-order WebAssembly section $sec_id")
+            }
+            last_sec_id = sec_id
+        }
+
+        if sec_id == 0u8 {
+            // Custom section — validate name then skip
+            let _ = r.read_name()?
+            r.pos = sec_end
+        } else if sec_id == 1u8 {
+            // Type section
+            let count = r.read_leb_u32()?
+            for _ in 0u32..count {
+                let form = r.read_u8()?
+                if form != 0x60u8 {
+                    fail .Compile("expected functype 0x60")
+                }
+                let pc = r.read_leb_u32()?
+                let params: Vec<WasmValType> = Vec.with_capacity(pc.to_u64())
+                for _ in 0u32..pc {
+                    params.push(decode_val_type(r.read_u8()?)?)
+                }
+                let rc = r.read_leb_u32()?
+                let results: Vec<WasmValType> = Vec.with_capacity(rc.to_u64())
+                for _ in 0u32..rc {
+                    results.push(decode_val_type(r.read_u8()?)?)
+                }
+                types.push(WasmFuncType { params, results })
+            }
+        } else if sec_id == 2u8 {
+            // Import section (validate structure)
+            let count = r.read_leb_u32()?
+            for _ in 0u32..count {
+                let _mod_name = r.read_name()?
+                let _field_name = r.read_name()?
+                let kind = r.read_u8()?
+                if kind == 0u8 {
+                    let _tidx = r.read_leb_u32()?
+                } else if kind == 1u8 {
+                    let _et = r.read_u8()?
+                    let _ = read_limits(mut r)?
+                } else if kind == 2u8 {
+                    let _ = read_limits(mut r)?
+                } else if kind == 3u8 {
+                    let _vt = decode_val_type(r.read_u8()?)?
+                    let _mut = r.read_u8()?
+                } else {
+                    fail .Compile("unknown import kind $kind")
+                }
+            }
+        } else if sec_id == 3u8 {
+            // Function section
+            let count = r.read_leb_u32()?
+            for _ in 0u32..count {
+                let tidx = r.read_leb_u32()?
+                if tidx.to_u64() >= types.len() {
+                    fail .Compile("function type index $tidx out of range")
+                }
+                func_type_idxs.push(tidx)
+            }
+        } else if sec_id == 4u8 {
+            // Table section
+            let count = r.read_leb_u32()?
+            for _ in 0u32..count {
+                let elem_type = r.read_u8()?
+                if elem_type != 0x70u8 {
+                    fail .Compile("expected funcref table element type 0x70")
+                }
+                let (tmin, _) = read_limits(mut r)?
+                for _ in 0u32..tmin {
+                    table_funcs.push(.None)
+                }
+            }
+        } else if sec_id == 5u8 {
+            // Memory section
+            let count = r.read_leb_u32()?
+            if count > 1u32 {
+                fail .Compile("MVP WebAssembly supports at most 1 memory")
+            }
+            if count == 1u32 {
+                let (mn, mx) = read_limits(mut r)?
+                has_memory = true
+                mem_min_pages = mn
+                mem_max_pages = mx
+            }
+        } else if sec_id == 6u8 {
+            // Global section
+            let count = r.read_leb_u32()?
+            for _ in 0u32..count {
+                let vt = decode_val_type(r.read_u8()?)?
+                let mut_flag = r.read_u8()?
+                if mut_flag != 0u8 && mut_flag != 1u8 {
+                    fail .Compile("invalid global mutability $mut_flag")
+                }
+                let init_val = read_const_expr(mut r)?
+                globals.push(WasmGlobalDef { val_type: vt, mutable: mut_flag == 1u8, init_val })
+            }
+        } else if sec_id == 7u8 {
+            // Export section
+            let count = r.read_leb_u32()?
+            for _ in 0u32..count {
+                let ename = r.read_name()?
+                let ek = r.read_u8()?
+                let idx = r.read_leb_u32()?
+                let kind = if ek == 0u8 {
+                    WasmExportKind.Func
+                } else if ek == 1u8 {
+                    WasmExportKind.Table
+                } else if ek == 2u8 {
+                    WasmExportKind.Memory
+                } else if ek == 3u8 {
+                    WasmExportKind.Global
+                } else {
+                    fail .Compile("invalid export kind $ek")
+                }
+                exports.push(WasmExport { name: ename, kind, index: idx })
+            }
+        } else if sec_id == 8u8 {
+            // Start section
+            start_func = .Some(r.read_leb_u32()?)
+        } else if sec_id == 9u8 {
+            // Element section
+            let count = r.read_leb_u32()?
+            for _ in 0u32..count {
+                let _tidx = r.read_leb_u32()?
+                let off_val = read_const_expr(mut r)?
+                let off = match off_val {
+                    .I32(v) => v.to_u64()
+                    _ => fail .Compile("element offset must be i32")
+                }
+                let fcount = r.read_leb_u32()?
+                for fi in 0u32..fcount {
+                    let fn_idx = r.read_leb_u32()?
+                    let slot = off + fi.to_u64()
+                    let need = slot + 1u64
+                    if table_funcs.len() < need {
+                        table_funcs.reserve(need - table_funcs.len())
+                        while table_funcs.len() < need {
+                            table_funcs.push(.None)
+                        }
+                    }
+                    table_funcs[slot] = .Some(fn_idx)
+                }
+            }
+        } else if sec_id == 10u8 {
+            // Code section
+            let count = r.read_leb_u32()?
+            for _ in 0u32..count {
+                let body_size = r.read_leb_u32()?.to_u64()
+                if r.remaining() < body_size {
+                    fail .Compile("function body overflows code section")
+                }
+                let body_end = r.pos + body_size
+                let decl_groups = r.read_leb_u32()?
+                let locals: Vec<WasmValType> = []
+                for _ in 0u32..decl_groups {
+                    let n = r.read_leb_u32()?
+                    let vt = decode_val_type(r.read_u8()?)?
+                    for _ in 0u32..n {
+                        locals.push(vt)
+                    }
+                }
+                if r.pos > body_end {
+                    fail .Compile("local declarations overflow function body")
+                }
+                let code_len = body_end - r.pos
+                let code = r.read_bytes(code_len)?
+                if code.len() == 0u64 || code[code.len() - 1u64] != 0x0Bu8 {
+                    fail .Compile("function body must terminate with 0x0B end")
+                }
+                bodies.push(WasmFuncBody { locals, code })
+            }
+        } else if sec_id == 11u8 {
+            // Data section
+            let count = r.read_leb_u32()?
+            for _ in 0u32..count {
+                let mem_idx = r.read_leb_u32()?
+                let off_val = read_const_expr(mut r)?
+                let offset = match off_val {
+                    .I32(v) => v.to_u32()
+                    _ => fail .Compile("data segment offset must be i32")
+                }
+                let blen = r.read_leb_u32()?.to_u64()
+                let dbytes = r.read_bytes(blen)?
+                data_segs.push(WasmDataSeg { mem_idx, offset, bytes: dbytes })
+            }
+        } else {
+            fail .Compile("unknown WebAssembly section id $sec_id")
+        }
+
+        if r.pos != sec_end {
+            fail .Compile("section $sec_id size mismatch")
+        }
+    }
+
+    if func_type_idxs.len() != bodies.len() {
+        fail .Compile("function section and code section count mismatch")
+    }
+
+    WasmModule {
+        types
+        func_type_idxs
+        exports
+        globals
+        bodies
+        data_segs
+        has_memory
+        mem_min_pages
+        mem_max_pages
+        start_func
+        table_funcs
+    }
+}
+
+/// Validates a WebAssembly binary (`WebAssembly.validate(bytes)`).
+pub fn wasm_validate(src: [u8]) -> bool {
+    let res: Option<WasmModule> = try wasm_decode_module(src)
+    res is .Some(_)
+}
+
+/// Instantiates a decoded `WasmModule`, initializing memory, data segments, globals, and `start`.
+pub fn wasm_instantiate(module: WasmModule) -> WasmInstance fails { WasmError } {
+    let mem = if module.has_memory {
+        WasmMemory.new(module.mem_min_pages, module.mem_max_pages)
+    } else {
+        WasmMemory.new(0u32, .None)
+    }
+    let globals: Vec<WasmVal> = Vec.with_capacity(module.globals.len())
+    for i in 0u64..module.globals.len() {
+        globals.push(module.globals[i].init_val)
+    }
+    for si in 0u64..module.data_segs.len() {
+        let .Some(seg) = module.data_segs.get_view(si) else { continue }
+        let start = seg.offset.to_u64()
+        let end = start + seg.bytes.len()
+        if end > mem.data.len() {
+            fail .Link("data segment out of bounds of memory")
+        }
+        for bi in 0u64..seg.bytes.len() {
+            mem.data[start + bi] = seg.bytes[bi]
+        }
+    }
+    let start_fn = module.start_func
+    let inst = WasmInstance {
+        module: module.clone()
+        memory: mem
+        globals
+    }
+    if start_fn is .Some(sidx) {
+        let _ = wasm_exec_func(mut inst, sidx, [], 0u32)?
+    }
+    inst
+}
+
+// ============================================================================
+// Stack Machine Execution Engine
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct WasmControlFrame {
+    is_loop: bool
+    start_pc: u64
+    end_pc: u64
+    else_pc: Option<u64>
+    stack_height: u64
+    arity: u64
+}
+
+priv fn skip_immediate(code: [u8], pos: u64, op: u8) -> u64 {
+    let p = pos
+    if op == 0x02u8 || op == 0x03u8 || op == 0x04u8 {
+        return p + 1u64 // blocktype byte
+    }
+    if op == 0x0Cu8 || op == 0x0Du8 || op == 0x10u8
+        || (op >= 0x20u8 && op <= 0x24u8)
+        || op == 0x3Fu8 || op == 0x40u8
+        || op == 0x41u8 || op == 0x42u8
+    {
+        // single LEB128
+        while p < code.len() {
+            let b = code[p]
+            p += 1u64
+            if (b & 0x80u8) == 0u8 { break }
+        }
+        return p
+    }
+    if op == 0x0Eu8 {
+        // br_table: vec(labelidx) + default labelidx
+        let cnt: u64 = 0u64
+        let shift: u64 = 0u64
+        while p < code.len() {
+            let b = code[p]
+            p += 1u64
+            cnt = cnt | ((b & 0x7Fu8).to_u64() << shift)
+            shift += 7u64
+            if (b & 0x80u8) == 0u8 { break }
+        }
+        for _ in 0u64..(cnt + 1u64) {
+            while p < code.len() {
+                let b = code[p]
+                p += 1u64
+                if (b & 0x80u8) == 0u8 { break }
+            }
+        }
+        return p
+    }
+    if op == 0x11u8 || (op >= 0x28u8 && op <= 0x3Eu8) {
+        // two LEB128 immediates (typeidx+tableidx or align+offset)
+        for _ in 0u32..2u32 {
+            while p < code.len() {
+                let b = code[p]
+                p += 1u64
+                if (b & 0x80u8) == 0u8 { break }
+            }
+        }
+        return p
+    }
+    if op == 0x43u8 { return p + 4u64 }
+    if op == 0x44u8 { return p + 8u64 }
+    p
+}
+
+/// Finds matching `else` and `end` PCs for a `block`/`loop`/`if` starting right after its blocktype byte.
+priv fn find_block_targets(code: [u8], body_start: u64) -> (Option<u64>, u64) {
+    let p = body_start
+    let depth: u32 = 1u32
+    let else_pc: Option<u64> = .None
+    while p < code.len() {
+        let op = code[p]
+        p += 1u64
+        if op == 0x02u8 || op == 0x03u8 || op == 0x04u8 {
+            depth += 1u32
+            p = skip_immediate(code, p, op)
+        } else if op == 0x05u8 {
+            if depth == 1u32 {
+                else_pc = .Some(p)
+            }
+        } else if op == 0x0Bu8 {
+            depth -= 1u32
+            if depth == 0u32 {
+                return (else_pc, p)
+            }
+        } else {
+            p = skip_immediate(code, p, op)
+        }
+    }
+    (else_pc, code.len())
+}
+
+priv fn read_leb_u32_at(code: [u8], mut pc: u64) -> u32 {
+    let res: u32 = 0u32
+    let shift: u32 = 0u32
+    while pc < code.len() && shift < 35u32 {
+        let b = code[pc]
+        pc += 1u64
+        res = res | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 { break }
+        shift += 7u32
+    }
+    res
+}
+
+priv fn read_leb_i32_at(code: [u8], mut pc: u64) -> i32 {
+    let res: u64 = 0u64
+    let shift: u32 = 0u32
+    while pc < code.len() && shift < 35u32 {
+        let b = code[pc]
+        pc += 1u64
+        res = res | ((b & 0x7Fu8).to_u64() << shift.to_u64())
+        shift += 7u32
+        if (b & 0x80u8) == 0u8 {
+            if shift < 32u32 && (b & 0x40u8) != 0u8 {
+                res = res | ((0xFFFFFFFFu64 << shift.to_u64()) & 0xFFFFFFFFu64)
+            }
+            break
+        }
+    }
+    (res & 0xFFFFFFFFu64).to_u32().to_i32()
+}
+
+priv fn read_leb_i64_at(code: [u8], mut pc: u64) -> i64 {
+    let res: u64 = 0u64
+    let shift: u32 = 0u32
+    while pc < code.len() && shift < 70u32 {
+        let b = code[pc]
+        pc += 1u64
+        if shift < 64u32 {
+            res = res | ((b & 0x7Fu8).to_u64() << shift.to_u64())
+        }
+        shift += 7u32
+        if (b & 0x80u8) == 0u8 {
+            if shift < 64u32 && (b & 0x40u8) != 0u8 {
+                res = res | (0xFFFFFFFFFFFFFFFFu64 << shift.to_u64())
+            }
+            break
+        }
+    }
+    res.to_i64()
+}
+
+priv fn pop_val(mut stack: Vec<WasmVal>) -> WasmVal fails { WasmError } {
+    if stack.len() == 0u64 {
+        fail .Runtime("WebAssembly stack underflow")
+    }
+    let last = stack.len() - 1u64
+    let v = stack[last]
+    stack.truncate(last)
+    v
+}
+
+priv fn pop_i32(mut stack: Vec<WasmVal>) -> i32 fails { WasmError } {
+    match pop_val(mut stack)? {
+        .I32(v) => v
+        _ => fail .Runtime("expected i32 on Wasm stack")
+    }
+}
+
+priv fn pop_i64(mut stack: Vec<WasmVal>) -> i64 fails { WasmError } {
+    match pop_val(mut stack)? {
+        .I64(v) => v
+        _ => fail .Runtime("expected i64 on Wasm stack")
+    }
+}
+
+priv fn pop_f64(mut stack: Vec<WasmVal>) -> f64 fails { WasmError } {
+    match pop_val(mut stack)? {
+        .F64(v) => v
+        .F32(v) => v.to_f64()
+        _ => fail .Runtime("expected f64 on Wasm stack")
+    }
+}
+
+priv fn do_branch(
+    mut stack: Vec<WasmVal>,
+    mut ctrl: Vec<WasmControlFrame>,
+    depth: u32,
+) -> (bool, u64) fails { WasmError } {
+    if depth.to_u64() >= ctrl.len() {
+        return (true, 0u64) // return from function
+    }
+    let target_idx = ctrl.len() - 1u64 - depth.to_u64()
+    let target = ctrl[target_idx]
+    // Preserve branch arity values
+    let keep: Vec<WasmVal> = []
+    let arity = if target.is_loop { 0u64 } else { target.arity }
+    for _ in 0u64..arity {
+        keep.push(pop_val(mut stack)?)
+    }
+    if stack.len() > target.stack_height {
+        stack.truncate(target.stack_height)
+    }
+    let ki = keep.len()
+    while ki > 0u64 {
+        ki -= 1u64
+        stack.push(keep[ki])
+    }
+    if target.is_loop {
+        ctrl.truncate(target_idx + 1u64)
+        (false, target.start_pc)
+    } else {
+        ctrl.truncate(target_idx)
+        (false, target.end_pc)
+    }
+}
+
+priv fn mem_check(mem: WasmMemory, base: i32, offset: u32, size: u64) -> u64 fails { WasmError } {
+    let ea = base.to_u32().to_u64() + offset.to_u64()
+    if ea + size > mem.data.len() {
+        fail .Runtime("out of bounds memory access")
+    }
+    ea
+}
+
+/// Calls an exported function by name on `inst`.
+pub fn wasm_call_export(
+    mut inst: WasmInstance,
+    name: str,
+    args: [WasmVal],
+) -> Vec<WasmVal> fails { WasmError } {
+    let fn_idx_opt: Option<u32> = for i in 0u64..inst.module.exports.len() {
+        let .Some(ex) = inst.module.exports.get_view(i) else { continue }
+        if ex.kind == .Func && ex.name == name {
+            break .Some(ex.index)
+        }
+    } else {
+        .None
+    }
+    let .Some(fn_idx) = fn_idx_opt else {
+        fail .Link("WebAssembly export '$name' not found")
+    }
+    wasm_exec_func(mut inst, fn_idx, args, 0u32)?
+}
+
+priv fn wasm_exec_func(
+    mut inst: WasmInstance,
+    fn_idx: u32,
+    args: [WasmVal],
+    call_depth: u32,
+) -> Vec<WasmVal> fails { WasmError } {
+    if call_depth > 256u32 {
+        fail .Runtime("WebAssembly call stack exhausted")
+    }
+    if fn_idx.to_u64() >= inst.module.bodies.len() {
+        fail .Runtime("invalid function index $fn_idx")
+    }
+    let type_idx = inst.module.func_type_idxs[fn_idx.to_u64()].to_u64()
+    let param_count = inst.module.types[type_idx].params.len()
+    let result_count = inst.module.types[type_idx].results.len()
+
+    let locals: Vec<WasmVal> = []
+    for i in 0u64..param_count {
+        if i < args.len() {
+            locals.push(args[i])
+        } else {
+            locals.push(default_val_for(inst.module.types[type_idx].params[i]))
+        }
+    }
+    let extra_locals = inst.module.bodies[fn_idx.to_u64()].locals.clone()
+    for i in 0u64..extra_locals.len() {
+        locals.push(default_val_for(extra_locals[i]))
+    }
+
+    let code = inst.module.bodies[fn_idx.to_u64()].code.clone()
+    let code_view = code.view_of()
+    let stack: Vec<WasmVal> = []
+    let ctrl: Vec<WasmControlFrame> = [
+        WasmControlFrame {
+            is_loop: false
+            start_pc: 0u64
+            end_pc: code.len()
+            else_pc: .None
+            stack_height: 0u64
+            arity: result_count
+        }
+    ]
+    let pc: u64 = 0u64
+    let steps: u32 = 0u32
+
+    while pc < code.len() {
+        steps += 1u32
+        if steps > 10000000u32 {
+            fail .Runtime("WebAssembly execution step limit exceeded")
+        }
+        let op = code[pc]
+        pc += 1u64
+
+        if op == 0x00u8 {
+            fail .Runtime("unreachable executed")
+        } else if op == 0x01u8 {
+            // nop
+        } else if op == 0x02u8 || op == 0x03u8 {
+            // block / loop
+            let bt = code[pc]
+            pc += 1u64
+            let arity: u64 = if bt == 0x40u8 { 0u64 } else { 1u64 }
+            let (_, end_pc) = find_block_targets(code_view, pc)
+            ctrl.push(WasmControlFrame {
+                is_loop: op == 0x03u8
+                start_pc: pc
+                end_pc
+                else_pc: .None
+                stack_height: stack.len()
+                arity
+            })
+        } else if op == 0x04u8 {
+            // if
+            let bt = code[pc]
+            pc += 1u64
+            let arity: u64 = if bt == 0x40u8 { 0u64 } else { 1u64 }
+            let (else_pc, end_pc) = find_block_targets(code_view, pc)
+            let cond = pop_i32(mut stack)?
+            if cond != 0i32 {
+                ctrl.push(WasmControlFrame {
+                    is_loop: false
+                    start_pc: pc
+                    end_pc
+                    else_pc
+                    stack_height: stack.len()
+                    arity
+                })
+            } else if else_pc is .Some(ep) {
+                ctrl.push(WasmControlFrame {
+                    is_loop: false
+                    start_pc: ep
+                    end_pc
+                    else_pc: .None
+                    stack_height: stack.len()
+                    arity
+                })
+                pc = ep
+            } else {
+                pc = end_pc
+            }
+        } else if op == 0x05u8 {
+            // else reached after truthy branch -> jump to end
+            if ctrl.len() > 0u64 {
+                let top = ctrl[ctrl.len() - 1u64]
+                ctrl.truncate(ctrl.len() - 1u64)
+                pc = top.end_pc
+            }
+        } else if op == 0x0Bu8 {
+            // end
+            if ctrl.len() <= 1u64 {
+                break
+            }
+            ctrl.truncate(ctrl.len() - 1u64)
+        } else if op == 0x0Cu8 {
+            // br
+            let depth = read_leb_u32_at(code_view, mut pc)
+            let (ret, next_pc) = do_branch(mut stack, mut ctrl, depth)?
+            if ret { break }
+            pc = next_pc
+        } else if op == 0x0Du8 {
+            // br_if
+            let depth = read_leb_u32_at(code_view, mut pc)
+            let cond = pop_i32(mut stack)?
+            if cond != 0i32 {
+                let (ret, next_pc) = do_branch(mut stack, mut ctrl, depth)?
+                if ret { break }
+                pc = next_pc
+            }
+        } else if op == 0x0Eu8 {
+            // br_table
+            let cnt = read_leb_u32_at(code_view, mut pc)
+            let targets: Vec<u32> = Vec.with_capacity(cnt.to_u64())
+            for _ in 0u32..cnt {
+                targets.push(read_leb_u32_at(code_view, mut pc))
+            }
+            let def_target = read_leb_u32_at(code_view, mut pc)
+            let idx = pop_i32(mut stack)?.to_u32()
+            let chosen = if idx < cnt { targets[idx.to_u64()] } else { def_target }
+            let (ret, next_pc) = do_branch(mut stack, mut ctrl, chosen)?
+            if ret { break }
+            pc = next_pc
+        } else if op == 0x0Fu8 {
+            // return
+            break
+        } else if op == 0x10u8 {
+            // call
+            let callee = read_leb_u32_at(code_view, mut pc)
+            let ctidx = inst.module.func_type_idxs[callee.to_u64()].to_u64()
+            let pcnt = inst.module.types[ctidx].params.len()
+            let rev_args: Vec<WasmVal> = Vec.with_capacity(pcnt)
+            for _ in 0u64..pcnt {
+                rev_args.push(pop_val(mut stack)?)
+            }
+            let call_args: Vec<WasmVal> = Vec.with_capacity(pcnt)
+            let ai = rev_args.len()
+            while ai > 0u64 {
+                ai -= 1u64
+                call_args.push(rev_args[ai])
+            }
+            let rets = wasm_exec_func(mut inst, callee, call_args.view_of(), call_depth + 1u32)?
+            for ri in 0u64..rets.len() {
+                stack.push(rets[ri])
+            }
+        } else if op == 0x1Au8 {
+            // drop
+            let _ = pop_val(mut stack)?
+        } else if op == 0x1Bu8 {
+            // select
+            let c = pop_i32(mut stack)?
+            let v2 = pop_val(mut stack)?
+            let v1 = pop_val(mut stack)?
+            stack.push(if c != 0i32 { v1 } else { v2 })
+        } else if op == 0x20u8 {
+            let idx = read_leb_u32_at(code_view, mut pc).to_u64()
+            stack.push(locals[idx])
+        } else if op == 0x21u8 {
+            let idx = read_leb_u32_at(code_view, mut pc).to_u64()
+            locals[idx] = pop_val(mut stack)?
+        } else if op == 0x22u8 {
+            let idx = read_leb_u32_at(code_view, mut pc).to_u64()
+            let v = stack[stack.len() - 1u64]
+            locals[idx] = v
+        } else if op == 0x23u8 {
+            let idx = read_leb_u32_at(code_view, mut pc).to_u64()
+            stack.push(inst.globals[idx])
+        } else if op == 0x24u8 {
+            let idx = read_leb_u32_at(code_view, mut pc).to_u64()
+            inst.globals[idx] = pop_val(mut stack)?
+        } else if op == 0x28u8 {
+            // i32.load
+            let _align = read_leb_u32_at(code_view, mut pc)
+            let offset = read_leb_u32_at(code_view, mut pc)
+            let base = pop_i32(mut stack)?
+            let ea = mem_check(inst.memory, base, offset, 4u64)?
+            let v = inst.memory.data[ea].to_u32()
+                | (inst.memory.data[ea + 1u64].to_u32() << 8u32)
+                | (inst.memory.data[ea + 2u64].to_u32() << 16u32)
+                | (inst.memory.data[ea + 3u64].to_u32() << 24u32)
+            stack.push(.I32(v.to_i32()))
+        } else if op == 0x2Cu8 || op == 0x2Du8 {
+            // i32.load8_s / i32.load8_u
+            let _align = read_leb_u32_at(code_view, mut pc)
+            let offset = read_leb_u32_at(code_view, mut pc)
+            let base = pop_i32(mut stack)?
+            let ea = mem_check(inst.memory, base, offset, 1u64)?
+            let b = inst.memory.data[ea]
+            let v = if op == 0x2Cu8 && b >= 128u8 { b.to_i32() - 256i32 } else { b.to_i32() }
+            stack.push(.I32(v))
+        } else if op == 0x36u8 {
+            // i32.store
+            let _align = read_leb_u32_at(code_view, mut pc)
+            let offset = read_leb_u32_at(code_view, mut pc)
+            let val = pop_i32(mut stack)?.to_u32()
+            let base = pop_i32(mut stack)?
+            let ea = mem_check(inst.memory, base, offset, 4u64)?
+            inst.memory.data[ea] = (val & 0xFFu32).to_u8()
+            inst.memory.data[ea + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+            inst.memory.data[ea + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+            inst.memory.data[ea + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+        } else if op == 0x3Au8 {
+            // i32.store8
+            let _align = read_leb_u32_at(code_view, mut pc)
+            let offset = read_leb_u32_at(code_view, mut pc)
+            let val = pop_i32(mut stack)?.to_u32()
+            let base = pop_i32(mut stack)?
+            let ea = mem_check(inst.memory, base, offset, 1u64)?
+            inst.memory.data[ea] = (val & 0xFFu32).to_u8()
+        } else if op == 0x3Fu8 {
+            // memory.size
+            let _ = read_leb_u32_at(code_view, mut pc)
+            stack.push(.I32(inst.memory.page_count().to_i32()))
+        } else if op == 0x40u8 {
+            // memory.grow
+            let _ = read_leb_u32_at(code_view, mut pc)
+            let delta = pop_i32(mut stack)?.to_u32()
+            stack.push(.I32(inst.memory.grow(delta)))
+        } else if op == 0x41u8 {
+            stack.push(.I32(read_leb_i32_at(code_view, mut pc)))
+        } else if op == 0x42u8 {
+            stack.push(.I64(read_leb_i64_at(code_view, mut pc)))
+        } else if op == 0x43u8 {
+            let bits = code[pc].to_u32()
+                | (code[pc + 1u64].to_u32() << 8u32)
+                | (code[pc + 2u64].to_u32() << 16u32)
+                | (code[pc + 3u64].to_u32() << 24u32)
+            pc += 4u64
+            stack.push(.F32(std.f32.from_bits(bits)))
+        } else if op == 0x44u8 {
+            let lo = code[pc].to_u64()
+                | (code[pc + 1u64].to_u64() << 8u64)
+                | (code[pc + 2u64].to_u64() << 16u64)
+                | (code[pc + 3u64].to_u64() << 24u64)
+            let hi = code[pc + 4u64].to_u64()
+                | (code[pc + 5u64].to_u64() << 8u64)
+                | (code[pc + 6u64].to_u64() << 16u64)
+                | (code[pc + 7u64].to_u64() << 24u64)
+            pc += 8u64
+            stack.push(.F64(std.f64.from_bits(lo | (hi << 32u64))))
+        } else if op >= 0x45u8 && op <= 0x4Fu8 {
+            exec_i32_cmp(mut stack, op)?
+        } else if op >= 0x6Au8 && op <= 0x78u8 {
+            exec_i32_alu(mut stack, op)?
+        } else if op >= 0x7Cu8 && op <= 0x8Au8 {
+            exec_i64_alu(mut stack, op)?
+        } else if op >= 0xA0u8 && op <= 0xA3u8 {
+            let b = pop_f64(mut stack)?
+            let a = pop_f64(mut stack)?
+            let res = if op == 0xA0u8 { a + b }
+                else if op == 0xA1u8 { a - b }
+                else if op == 0xA2u8 { a * b }
+                else { a / b }
+            stack.push(.F64(res))
+        } else if op == 0xA7u8 {
+            // i32.wrap_i64
+            let v = pop_i64(mut stack)?
+            stack.push(.I32((v.to_u64() & 0xFFFFFFFFu64).to_u32().to_i32()))
+        } else if op == 0xACu8 {
+            // i64.extend_i32_s
+            let v = pop_i32(mut stack)?
+            stack.push(.I64(v.to_i64()))
+        } else if op == 0xADu8 {
+            // i64.extend_i32_u
+            let v = pop_i32(mut stack)?
+            stack.push(.I64(v.to_u32().to_u64().to_i64()))
+        } else if op == 0xB7u8 {
+            // f64.convert_i32_s
+            let v = pop_i32(mut stack)?
+            stack.push(.F64(v.to_f64()))
+        } else {
+            fail .Runtime("unsupported WebAssembly opcode $op")
+        }
+    }
+
+    let results: Vec<WasmVal> = Vec.with_capacity(result_count)
+    if result_count > 0u64 && stack.len() >= result_count {
+        let base_idx = stack.len() - result_count
+        for i in 0u64..result_count {
+            results.push(stack[base_idx + i])
+        }
+    }
+    results
+}
+
+priv fn exec_i32_cmp(mut stack: Vec<WasmVal>, op: u8) fails { WasmError } {
+    if op == 0x45u8 {
+        let a = pop_i32(mut stack)?
+        stack.push(.I32(if a == 0i32 { 1i32 } else { 0i32 }))
+        return
+    }
+    let b = pop_i32(mut stack)?
+    let a = pop_i32(mut stack)?
+    let cond = if op == 0x46u8 { a == b }
+        else if op == 0x47u8 { a != b }
+        else if op == 0x48u8 { a < b }
+        else if op == 0x49u8 { a.to_u32() < b.to_u32() }
+        else if op == 0x4Au8 { a > b }
+        else if op == 0x4Bu8 { a.to_u32() > b.to_u32() }
+        else if op == 0x4Cu8 { a <= b }
+        else if op == 0x4Du8 { a.to_u32() <= b.to_u32() }
+        else if op == 0x4Eu8 { a >= b }
+        else { a.to_u32() >= b.to_u32() }
+    stack.push(.I32(if cond { 1i32 } else { 0i32 }))
+}
+
+priv fn exec_i32_alu(mut stack: Vec<WasmVal>, op: u8) fails { WasmError } {
+    let b = pop_i32(mut stack)?
+    let a = pop_i32(mut stack)?
+    let res: i32 = if op == 0x6Au8 {
+        ((a.to_u32().to_u64() + b.to_u32().to_u64()) & 0xFFFFFFFFu64).to_u32().to_i32()
+    } else if op == 0x6Bu8 {
+        ((a.to_u32().to_u64() + 0x100000000u64 - b.to_u32().to_u64()) & 0xFFFFFFFFu64).to_u32().to_i32()
+    } else if op == 0x6Cu8 {
+        ((a.to_u32().to_u64() * b.to_u32().to_u64()) & 0xFFFFFFFFu64).to_u32().to_i32()
+    } else if op == 0x6Du8 {
+        if b == 0i32 { fail .Runtime("integer divide by zero") }
+        if a == -2147483648i32 && b == -1i32 { fail .Runtime("integer overflow") }
+        a / b
+    } else if op == 0x6Eu8 {
+        if b == 0i32 { fail .Runtime("integer divide by zero") }
+        (a.to_u32() / b.to_u32()).to_i32()
+    } else if op == 0x6Fu8 {
+        if b == 0i32 { fail .Runtime("integer divide by zero") }
+        if a == -2147483648i32 && b == -1i32 { 0i32 } else { a % b }
+    } else if op == 0x70u8 {
+        if b == 0i32 { fail .Runtime("integer divide by zero") }
+        (a.to_u32() % b.to_u32()).to_i32()
+    } else if op == 0x71u8 {
+        (a.to_u32() & b.to_u32()).to_i32()
+    } else if op == 0x72u8 {
+        (a.to_u32() | b.to_u32()).to_i32()
+    } else if op == 0x73u8 {
+        (a.to_u32() ^ b.to_u32()).to_i32()
+    } else if op == 0x74u8 {
+        (a.to_u32() << (b.to_u32() & 31u32)).to_i32()
+    } else if op == 0x75u8 {
+        a >> (b.to_u32() & 31u32).to_i32()
+    } else if op == 0x76u8 {
+        (a.to_u32() >> (b.to_u32() & 31u32)).to_i32()
+    } else if op == 0x77u8 {
+        let s = b.to_u32() & 31u32
+        let u = a.to_u32()
+        (if s == 0u32 { u } else { (u << s) | (u >> (32u32 - s)) }).to_i32()
+    } else {
+        let s = b.to_u32() & 31u32
+        let u = a.to_u32()
+        (if s == 0u32 { u } else { (u >> s) | (u << (32u32 - s)) }).to_i32()
+    }
+    stack.push(.I32(res))
+}
+
+priv fn exec_i64_alu(mut stack: Vec<WasmVal>, op: u8) fails { WasmError } {
+    let b = pop_i64(mut stack)?
+    let a = pop_i64(mut stack)?
+    let res: i64 = if op == 0x7Cu8 {
+        a.wrapping_add(b)
+    } else if op == 0x7Du8 {
+        a.wrapping_sub(b)
+    } else if op == 0x7Eu8 {
+        a.wrapping_mul(b)
+    } else if op == 0x7Fu8 {
+        if b == 0i64 { fail .Runtime("integer divide by zero") }
+        a / b
+    } else if op == 0x80u8 {
+        if b == 0i64 { fail .Runtime("integer divide by zero") }
+        (a.to_u64() / b.to_u64()).to_i64()
+    } else if op == 0x83u8 {
+        (a.to_u64() & b.to_u64()).to_i64()
+    } else if op == 0x84u8 {
+        (a.to_u64() | b.to_u64()).to_i64()
+    } else {
+        (a.to_u64() ^ b.to_u64()).to_i64()
+    }
+    stack.push(.I64(res))
+}

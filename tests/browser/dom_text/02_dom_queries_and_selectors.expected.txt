@@ -1,0 +1,19 @@
+PASS: identity
+PASS: getElementsByTagName
+PASS: getElementsByClassName
+PASS: descendant
+PASS: child combinator
+PASS: adjacent sibling
+PASS: general sibling
+PASS: nth-child even
+PASS: nth-child odd count
+PASS: not pseudo
+PASS: is pseudo
+PASS: where pseudo
+PASS: has pseudo
+PASS: attr exact
+PASS: attr dash
+PASS: attr prefix
+PASS: matches
+PASS: closest
+DONE

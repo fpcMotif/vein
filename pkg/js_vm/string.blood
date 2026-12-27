@@ -1,0 +1,338 @@
+/// Dual-representation ECMAScript string:
+/// - `Ascii(Vec<u8>)` fast path for O(1) `charCodeAt`, `len`, `slice`, and zero-decode UTF-8.
+/// - `Utf16(Vec<u16>)` fallback for full ECMA-262 UTF-16 code-unit semantics (incl. lone surrogates).
+namespace vein_js_vm
+
+pub enum JsStringRep {
+    Ascii(Vec<u8>)
+    Utf16(Vec<u16>)
+}
+
+pub struct JsString {
+    pub rep: JsStringRep
+    pub hash: u64
+    pub atom: Option<vein_core.AtomId>
+}
+
+@overflow(wrap)
+priv fn fnv1a_u8(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv1a_u16(units: [u16]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0..units.len() {
+        let u = units[i].to_u64()
+        h = (h ^ (u & 0xffu64)) * 0x0000_0100_0000_01b3u64
+        h = (h ^ ((u >> 8) & 0xffu64)) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+/// Builds a `JsString` from a UTF-8 `str` (auto-selects `Ascii` when all bytes `< 128`).
+pub fn JsString.from_str(s: str) -> JsString {
+    let bytes: [u8] = s
+    let is_ascii = for i in 0..bytes.len() {
+        if bytes[i] >= 128 { break false }
+    } else { true }
+    if is_ascii {
+        let buf: Vec<u8> = Vec.with_capacity(bytes.len())
+        for i in 0..bytes.len() {
+            buf.push(bytes[i])
+        }
+        let hash = fnv1a_u8(buf.view_of())
+        return JsString { rep: .Ascii(move buf), hash, atom: .None }
+    }
+    let units: Vec<u16> = Vec.with_capacity(bytes.len())
+    for cp in s.chars() {
+        if cp <= 0xffffu32 {
+            units.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x10000u32
+            let hi = (0xd800u32 + (adj >> 10)).to_u16()
+            let lo = (0xdc00u32 + (adj & 0x3ffu32)).to_u16()
+            units.push(hi)
+            units.push(lo)
+        }
+    }
+    let hash = fnv1a_u16(units.view_of())
+    JsString { rep: .Utf16(move units), hash, atom: .None }
+}
+
+/// Builds a `JsString` directly from an interned `AtomId`, caching the atom tag.
+pub fn JsString.from_atom(atoms: vein_core.AtomTable, id: vein_core.AtomId) -> JsString {
+    let s = JsString.from_str(atoms.get(id))
+    JsString { rep: move s.rep, hash: s.hash, atom: .Some(id) }
+}
+
+/// Builds a `JsString` from raw UTF-16 code units, compacting to `Ascii` when possible.
+pub fn JsString.from_utf16(units: [u16]) -> JsString {
+    let is_ascii = for i in 0..units.len() {
+        if units[i] >= 128u16 { break false }
+    } else { true }
+    if is_ascii {
+        let buf: Vec<u8> = Vec.with_capacity(units.len())
+        for i in 0..units.len() {
+            buf.push(units[i].to_u8())
+        }
+        let hash = fnv1a_u8(buf.view_of())
+        return JsString { rep: .Ascii(move buf), hash, atom: .None }
+    }
+    let vec: Vec<u16> = Vec.with_capacity(units.len())
+    for i in 0..units.len() {
+        vec.push(units[i])
+    }
+    let hash = fnv1a_u16(vec.view_of())
+    JsString { rep: .Utf16(move vec), hash, atom: .None }
+}
+
+@inline
+pub fn JsString.len(s: JsString) -> u64 {
+    match s.rep {
+        .Ascii(b) => b.len()
+        .Utf16(u) => u.len()
+    }
+}
+
+@inline
+pub fn JsString.is_empty(s: JsString) -> bool {
+    s.len() == 0
+}
+
+@inline
+pub fn JsString.is_ascii(s: JsString) -> bool {
+    s.rep is .Ascii(_)
+}
+
+/// O(1) UTF-16 code unit access (`String.prototype.charCodeAt`).
+@inline
+pub fn JsString.char_code_at(s: JsString, idx: u64) -> Option<u16> {
+    match s.rep {
+        .Ascii(b) => if idx < b.len() { .Some(b[idx].to_u16()) } else { .None }
+        .Utf16(u) => if idx < u.len() { .Some(u[idx]) } else { .None }
+    }
+}
+
+/// Slices UTF-16 code units `[start, end)` (clamped).
+pub fn JsString.slice_units(s: JsString, start: u64, end: u64) -> JsString {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else { end }
+    if a >= b {
+        return JsString.from_str("")
+    }
+    match s.rep {
+        .Ascii(bytes) => {
+            let out: Vec<u8> = Vec.with_capacity(b - a)
+            for i in a..b {
+                out.push(bytes[i])
+            }
+            let hash = fnv1a_u8(out.view_of())
+            JsString { rep: .Ascii(move out), hash, atom: .None }
+        }
+        .Utf16(units) => {
+            let slice = units.view_of()[a..b]
+            JsString.from_utf16(slice)
+        }
+    }
+}
+
+/// Concatenates two `JsString`s, keeping `Ascii` when both inputs are `Ascii`.
+pub fn JsString.concat(a: JsString, b: JsString) -> JsString {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    match (a.rep, b.rep) {
+        (.Ascii(ab), .Ascii(bb)) => {
+            let out: Vec<u8> = Vec.with_capacity(ab.len() + bb.len())
+            for i in 0..ab.len() { out.push(ab[i]) }
+            for i in 0..bb.len() { out.push(bb[i]) }
+            let hash = fnv1a_u8(out.view_of())
+            JsString { rep: .Ascii(move out), hash, atom: .None }
+        }
+        _ => {
+            let na = a.len()
+            let nb = b.len()
+            let out: Vec<u16> = Vec.with_capacity(na + nb)
+            for i in 0..na {
+                out.push(a.char_code_at(i) ?? 0u16)
+            }
+            for i in 0..nb {
+                out.push(b.char_code_at(i) ?? 0u16)
+            }
+            let hash = fnv1a_u16(out.view_of())
+            JsString { rep: .Utf16(move out), hash, atom: .None }
+        }
+    }
+}
+
+/// Exact UTF-16 code-unit equality with O(1) hash & atom fast paths.
+pub fn JsString.eq_str(a: JsString, b: JsString) -> bool {
+    if a.atom is .Some(ia) && b.atom is .Some(ib) {
+        return ia == ib
+    }
+    if a.len() != b.len() {
+        return false
+    }
+    match (a.rep, b.rep) {
+        (.Ascii(ab), .Ascii(bb)) => {
+            if a.hash != b.hash { return false }
+            std.bytes.eq(ab.view_of(), bb.view_of())
+        }
+        (.Utf16(au), .Utf16(bu)) => {
+            if a.hash != b.hash { return false }
+            for i in 0..au.len() {
+                if au[i] != bu[i] { return false }
+            }
+            true
+        }
+        _ => {
+            for i in 0..a.len() {
+                if (a.char_code_at(i) ?? 0u16) != (b.char_code_at(i) ?? 0u16) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Exact ECMA-262 UTF-16 code-unit lexicographic comparison (`<`, `<=`, `>`, `>=`).
+pub fn JsString.cmp_str(a: JsString, b: JsString) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0..n {
+        let ca = a.char_code_at(i) ?? 0u16
+        let cb = b.char_code_at(i) ?? 0u16
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+/// Converts `JsString` to an owned UTF-8 `str` (lone surrogates become U+FFFD).
+pub fn JsString.to_utf8(s: JsString) -> str from {} {
+    match s.rep {
+        .Ascii(b) => std.text.from_utf8_slice(b.view_of()) ?? ""
+        .Utf16(u) => {
+            let out = std.bytes.Bytes.with_capacity(u.len() * 2)
+            let i: u64 = 0
+            while i < u.len() {
+                let c = u[i].to_u32()
+                if c >= 0xd800u32 && c <= 0xdbffu32 && i + 1 < u.len() {
+                    let lo = u[i + 1].to_u32()
+                    if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                        let cp = 0x10000u32 + ((c - 0xd800u32) << 10) + (lo - 0xdc00u32)
+                        push_utf8_codepoint(mut out, cp)
+                        i += 2
+                        continue
+                    }
+                }
+                if c >= 0xd800u32 && c <= 0xdfffu32 {
+                    push_utf8_codepoint(mut out, 0xfffdu32)
+                } else {
+                    push_utf8_codepoint(mut out, c)
+                }
+                i += 1
+            }
+            std.bytes.Bytes.into_str(move out) ?? ""
+        }
+    }
+}
+
+/// ECMA-262 `StringToNumber` (`+str`, `Number(str)`).
+pub fn JsString.to_number(s: JsString) -> f64 {
+    let raw = s.to_utf8()
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 {
+        return 0.0
+    }
+    if trimmed == "Infinity" || trimmed == "+Infinity" {
+        return std.f64.from_bits(POS_INF_BITS)
+    }
+    if trimmed == "-Infinity" {
+        return std.f64.from_bits(NEG_INF_BITS)
+    }
+    let bytes: [u8] = trimmed
+    // Handle `0x`, `0b`, `0o` prefixed integers (case-insensitive)
+    if bytes.len() >= 3 && bytes[0] == 48 {
+        let p = bytes[1]
+        if p == 120 || p == 88 {
+            return parse_radix_int(bytes, 2, 16)
+        }
+        if p == 98 || p == 66 {
+            return parse_radix_int(bytes, 2, 2)
+        }
+        if p == 111 || p == 79 {
+            return parse_radix_int(bytes, 2, 8)
+        }
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(trimmed)
+    match parsed {
+        .Some(v) => v
+        .None => std.f64.from_bits(CANONICAL_QNAN_BITS)
+    }
+}
+
+priv fn parse_radix_int(bytes: [u8], start: u64, radix: u64) -> f64 {
+    if start >= bytes.len() {
+        return std.f64.from_bits(CANONICAL_QNAN_BITS)
+    }
+    let acc: f64 = 0.0
+    let r = radix.to_f64()
+    for i in start..bytes.len() {
+        let d = vein_core.hex_digit_value(bytes[i]).to_u64()
+        if d >= radix {
+            return std.f64.from_bits(CANONICAL_QNAN_BITS)
+        }
+        acc = acc * r + d.to_f64()
+    }
+    acc
+}
+
+/// Parses a canonical array index `0..=4294967294` if `s` is an exact array index string.
+pub fn parse_array_index(s: str) -> Option<u32> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n == 0 || n > 10 {
+        return .None
+    }
+    if n > 1 && bytes[0] == 48 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..n {
+        let b = bytes[i]
+        if b < 48 || b > 57 {
+            return .None
+        }
+        val = val * 10 + (b - 48).to_u64()
+    }
+    if val >= 0xffff_ffffu64 {
+        return .None
+    }
+    .Some(val.to_u32())
+}

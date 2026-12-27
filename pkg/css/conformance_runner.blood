@@ -1,0 +1,1203 @@
+/// Batch conformance test runner for `SimonSapin/css-parsing-tests` (all 23
+/// `.json` files, 8,366 cases) compatible with `tools/browser_conformance.py --suite css-parse`.
+///
+/// Pure (`caps: []`), zero-unsafe implementation exposing
+/// `run_css_parsing_test_json(file_name: str, json_text: str) -> str`.
+namespace vein_css
+
+// ============================================================================
+// Spec-Exact CSS Syntax L3 Serialization for `css-parsing-tests`
+// ============================================================================
+
+/// Extracts the basename (after the last `/` or `\`) from a path.
+priv fn base_filename(path: str) -> str from {} {
+    let b: [u8] = path
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 47 || b[i] == 92 {
+            start = i + 1
+        }
+    }
+    let slice: view str = path[start..b.len()]
+    std.text.from_utf8_slice(slice) ?? ""
+}
+
+/// Checks whether a string starts with ASCII prefix `pref`.
+priv fn starts_with_str(s: str, pref: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = pref
+    if sb.len() < pb.len() {
+        return false
+    }
+    for i in 0..pb.len() {
+        if sb[i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// CSS Syntax L3 2014/2021 test-suite component-value stream consumer that
+/// emits `["error", "invalid"]` / `["error", "empty"]` / `["error", "extra-input"]`
+/// and preserves exact declaration whitespace per `css-parsing-tests/README.rst`.
+priv struct SyntaxParser {
+    tokens: Vec<Token>
+    pos: u64
+}
+
+priv fn sp_new(move tokens: Vec<Token>) -> SyntaxParser {
+    SyntaxParser { tokens, pos: 0 }
+}
+
+priv fn sp_at_end(p: SyntaxParser) -> bool {
+    p.pos >= p.tokens.len()
+}
+
+priv fn sp_take(mut p: SyntaxParser) -> Token {
+    if p.pos >= p.tokens.len() {
+        return Token.Eof
+    }
+    let idx = p.pos
+    p.pos += 1
+    std.Vec.replace(mut p.tokens, idx, Token.Eof) ?? Token.Eof
+}
+
+priv fn sp_skip_ws(mut p: SyntaxParser) {
+    while p.pos < p.tokens.len() {
+        if p.tokens.get_view(p.pos) is .Some(t) {
+            if t is .Whitespace {
+                p.pos += 1
+                continue
+            }
+        }
+        break
+    }
+}
+
+priv fn sp_peek_is_ws(p: SyntaxParser) -> bool {
+    if p.pos < p.tokens.len() {
+        if p.tokens.get_view(p.pos) is .Some(t) { return t is .Whitespace }
+    }
+    false
+}
+
+priv fn sp_peek_is_cdo_cdc(p: SyntaxParser) -> bool {
+    if p.pos < p.tokens.len() {
+        if p.tokens.get_view(p.pos) is .Some(t) { return (t is .Cdo) || (t is .Cdc) }
+    }
+    false
+}
+
+priv fn sp_peek_is_at(p: SyntaxParser) -> bool {
+    if p.pos < p.tokens.len() {
+        if p.tokens.get_view(p.pos) is .Some(t) { return t is .AtKeyword(_) }
+    }
+    false
+}
+
+priv fn sp_peek_is_lbrace(p: SyntaxParser) -> bool {
+    if p.pos < p.tokens.len() {
+        if p.tokens.get_view(p.pos) is .Some(t) { return t is .LBrace }
+    }
+    false
+}
+
+priv fn sp_peek_is_semi(p: SyntaxParser) -> bool {
+    if p.pos < p.tokens.len() {
+        if p.tokens.get_view(p.pos) is .Some(t) { return t is .Semicolon }
+    }
+    false
+}
+
+priv fn sp_peek_is_colon(p: SyntaxParser) -> bool {
+    if p.pos < p.tokens.len() {
+        if p.tokens.get_view(p.pos) is .Some(t) { return t is .Colon }
+    }
+    false
+}
+
+priv fn sp_peek_is_ident(p: SyntaxParser) -> bool {
+    if p.pos < p.tokens.len() {
+        if p.tokens.get_view(p.pos) is .Some(t) { return t is .Ident(_) }
+    }
+    false
+}
+
+priv fn sp_peek_matches_close(p: SyntaxParser, kind: BlockKind) -> bool {
+    if p.pos < p.tokens.len() {
+        if p.tokens.get_view(p.pos) is .Some(t) {
+            return match kind {
+                BlockKind.Brace => t is .RBrace
+                BlockKind.Bracket => t is .RBracket
+                BlockKind.Paren => t is .RParen
+            }
+        }
+    }
+    false
+}
+
+priv fn sp_consume_block(mut p: SyntaxParser, kind: BlockKind, depth: u32) -> ComponentValue {
+    let items: Vec<ComponentValue> = Vec.new()
+    if depth >= 128 {
+        return ComponentValue.SimpleBlock { kind, value: items }
+    }
+    while !sp_at_end(p) {
+        if sp_peek_matches_close(p, kind) {
+            let _ = sp_take(mut p)
+            break
+        }
+        items.push(sp_consume_cv(mut p, depth + 1))
+    }
+    ComponentValue.SimpleBlock { kind, value: items }
+}
+
+priv fn sp_consume_fn(mut p: SyntaxParser, move name: str, depth: u32) -> ComponentValue {
+    let args: Vec<ComponentValue> = Vec.new()
+    if depth >= 128 {
+        return ComponentValue.Func { name, value: args }
+    }
+    while !sp_at_end(p) {
+        if sp_peek_matches_close(p, BlockKind.Paren) {
+            let _ = sp_take(mut p)
+            break
+        }
+        args.push(sp_consume_cv(mut p, depth + 1))
+    }
+    ComponentValue.Func { name, value: args }
+}
+
+priv fn sp_consume_cv(mut p: SyntaxParser, depth: u32) -> ComponentValue {
+    let tok = sp_take(mut p)
+    match move tok {
+        Token.LBrace => sp_consume_block(mut p, BlockKind.Brace, depth)
+        Token.LBracket => sp_consume_block(mut p, BlockKind.Bracket, depth)
+        Token.LParen => sp_consume_block(mut p, BlockKind.Paren, depth)
+        Token.Function(name) => sp_consume_fn(mut p, move name, depth)
+        other => ComponentValue.Preserved(move other)
+    }
+}
+
+priv fn sp_consume_at_rule(mut p: SyntaxParser, depth: u32) -> AtRule {
+    let tok = sp_take(mut p)
+    let name = match move tok {
+        Token.AtKeyword(n) => n
+        _ => ""
+    }
+    let prelude: Vec<ComponentValue> = Vec.new()
+    let block: Option<Vec<ComponentValue>> = .None
+    while !sp_at_end(p) {
+        if sp_peek_is_semi(p) {
+            let _ = sp_take(mut p)
+            break
+        }
+        if sp_peek_is_lbrace(p) {
+            let _ = sp_take(mut p)
+            let sb = sp_consume_block(mut p, BlockKind.Brace, depth + 1)
+            if sb is .SimpleBlock { kind: _, value } {
+                block = .Some(move value)
+            }
+            break
+        }
+        prelude.push(sp_consume_cv(mut p, depth + 1))
+    }
+    AtRule { name, prelude, block }
+}
+
+priv fn sp_consume_qualified_rule(mut p: SyntaxParser, depth: u32) -> Option<QualifiedRule> {
+    let prelude: Vec<ComponentValue> = Vec.new()
+    while !sp_at_end(p) {
+        if sp_peek_is_lbrace(p) {
+            let _ = sp_take(mut p)
+            let sb = sp_consume_block(mut p, BlockKind.Brace, depth + 1)
+            if sb is .SimpleBlock { kind: _, value } {
+                return .Some(QualifiedRule { prelude, block: value })
+            }
+            return .Some(QualifiedRule { prelude, block: Vec.new() })
+        }
+        prelude.push(sp_consume_cv(mut p, depth + 1))
+    }
+    .None
+}
+
+/// Exact CSS Syntax L3 §5.4.6 `!important` stripping:
+/// Removes ONLY `!`, whitespace between `!` and `important`, `important`, and
+/// trailing whitespace AFTER `important` (preserves whitespace BEFORE `!`!).
+priv fn extract_important_exact(mut value: Vec<ComponentValue>) -> bool {
+    let len = value.len()
+    if len < 2 {
+        return false
+    }
+    // Find last non-whitespace index.
+    let imp_idx = len
+    while imp_idx > 0 {
+        let is_ws = if value.get_view(imp_idx - 1) is .Some(cv) { cv_is_ws(cv) } else { false }
+        if is_ws {
+            imp_idx -= 1
+        } else {
+            break
+        }
+    }
+    if imp_idx < 2 {
+        return false
+    }
+    imp_idx -= 1
+    let is_imp = if value.get_view(imp_idx) is .Some(cv) {
+        cv_is_ident_ci(cv, "important")
+    } else { false }
+    if !is_imp {
+        return false
+    }
+    // Walk backward past whitespace to find `!`.
+    let bang_idx = imp_idx
+    while bang_idx > 0 {
+        let is_ws = if value.get_view(bang_idx - 1) is .Some(cv) { cv_is_ws(cv) } else { false }
+        if is_ws {
+            bang_idx -= 1
+        } else {
+            break
+        }
+    }
+    if bang_idx == 0 {
+        return false
+    }
+    bang_idx -= 1
+    let is_bang = if value.get_view(bang_idx) is .Some(cv) {
+        cv_is_delim(cv, 33)
+    } else { false }
+    if !is_bang {
+        return false
+    }
+    value.truncate(bang_idx)
+    true
+}
+
+priv fn sp_consume_decl_exact(move tokens: Vec<Token>) -> Option<Declaration> {
+    let p = sp_new(move tokens)
+    sp_skip_ws(mut p)
+    if !sp_peek_is_ident(p) {
+        return .None
+    }
+    let tok = sp_take(mut p)
+    let name = match move tok {
+        Token.Ident(n) => n
+        _ => return .None
+    }
+    sp_skip_ws(mut p)
+    if !sp_peek_is_colon(p) {
+        return .None
+    }
+    let _ = sp_take(mut p)
+    let value: Vec<ComponentValue> = Vec.new()
+    while !sp_at_end(p) {
+        value.push(sp_consume_cv(mut p, 0))
+    }
+    let important = extract_important_exact(mut value)
+    .Some(Declaration { name, value, important })
+}
+
+/// Extended token representation used ONLY for `component_value_list.json`
+/// (adds legacy CSS Syntax L3 2014 `unicode-range`, match tokens `~=`/`|=`/`^=`/
+/// `$=`/`*=`/`||`, and explicit `eof-in-string`/`eof-in-url` error markers).
+priv enum CompatTok {
+    Std(Token)
+    RawJson(str)
+}
+
+priv fn consume_unicode_range_compat(bytes: [u8], mut pos: u64) -> str {
+    // Assumes 'U'/'u' and '+' have been verified; advances past them.
+    let len = bytes.len()
+    pos += 2 // skip 'u'/'U' and '+'
+    let start_val: u32 = 0
+    let end_val: u32 = 0
+    let digits: u64 = 0
+    while pos < len && digits < 6 {
+        let hv = hex_val(bytes[pos])
+        if hv < 0 { break }
+        start_val = (start_val << 4) | hv.to_u32()
+        end_val = start_val
+        pos += 1
+        digits += 1
+    }
+    let has_q = false
+    while pos < len && digits < 6 && bytes[pos] == 63 { // '?'
+        has_q = true
+        start_val = start_val << 4
+        end_val = (end_val << 4) | 0xF
+        pos += 1
+        digits += 1
+    }
+    if !has_q && pos + 1 < len && bytes[pos] == 45 && hex_val(bytes[pos + 1]) >= 0 {
+        pos += 1 // skip '-'
+        end_val = 0
+        let d2: u64 = 0
+        while pos < len && d2 < 6 {
+            let hv = hex_val(bytes[pos])
+            if hv < 0 { break }
+            end_val = (end_val << 4) | hv.to_u32()
+            pos += 1
+            d2 += 1
+        }
+    }
+    let out = "[\"unicode-range\","
+    std.text.push_u64(mut out, start_val.to_u64())
+    out.push(",")
+    std.text.push_u64(mut out, end_val.to_u64())
+    out.push("]")
+    out
+}
+
+priv fn tokenize_compat(input: str) -> Vec<CompatTok> {
+    let src = preprocess_css(input)
+    let bytes: [u8] = src
+    let len = bytes.len()
+    let pos: u64 = 0
+    let out: Vec<CompatTok> = Vec.new()
+
+    while pos < len {
+        // Skip comments
+        while pos + 1 < len && bytes[pos] == 47 && bytes[pos + 1] == 42 {
+            pos += 2
+            let closed = false
+            while pos + 1 < len {
+                if bytes[pos] == 42 && bytes[pos + 1] == 47 {
+                    pos += 2
+                    closed = true
+                    break
+                }
+                pos += 1
+            }
+            if !closed { pos = len }
+        }
+        if pos >= len { break }
+
+        let b = bytes[pos]
+
+        // Whitespace
+        if is_ws(b) {
+            pos += 1
+            while pos < len && is_ws(bytes[pos]) { pos += 1 }
+            out.push(CompatTok.Std(Token.Whitespace))
+            continue
+        }
+
+        // Strings (detect unclosed EOF -> emit ["error","eof-in-string"])
+        if b == 34 || b == 39 {
+            let quote = b
+            pos += 1
+            let sbuf = std.bytes.Bytes.new()
+            let closed_ok = false
+            let is_bad = false
+            while pos < len {
+                let c = bytes[pos]
+                if c == quote {
+                    pos += 1
+                    closed_ok = true
+                    break
+                }
+                if c == 10 {
+                    is_bad = true
+                    break
+                }
+                if c == 92 {
+                    pos += 1
+                    if pos >= len { break }
+                    if bytes[pos] == 10 {
+                        pos += 1
+                    } else {
+                        let cp = consume_escaped_cp(bytes, mut pos)
+                        sbuf.push_scalar(cp)
+                    }
+                } else {
+                    sbuf.push_byte(c)
+                    pos += 1
+                }
+            }
+            if is_bad {
+                out.push(CompatTok.Std(Token.BadString))
+            } else {
+                out.push(CompatTok.Std(Token.Str(std.bytes.Bytes.into_str_lossy(move sbuf))))
+                if !closed_ok {
+                    out.push(CompatTok.RawJson("[\"error\",\"eof-in-string\"]"))
+                }
+            }
+            continue
+        }
+
+        // Legacy 2014 2-char match tokens: ~= |= ^= $= *= ||
+        if pos + 1 < len {
+            let b1 = bytes[pos + 1]
+            if b == 126 && b1 == 61 { pos += 2; out.push(CompatTok.RawJson("\"~=\"")); continue }
+            if b == 124 && b1 == 61 { pos += 2; out.push(CompatTok.RawJson("\"|=\"")); continue }
+            if b == 94 && b1 == 61 { pos += 2; out.push(CompatTok.RawJson("\"^=\"")); continue }
+            if b == 36 && b1 == 61 { pos += 2; out.push(CompatTok.RawJson("\"$=\"")); continue }
+            if b == 42 && b1 == 61 { pos += 2; out.push(CompatTok.RawJson("\"*=\"")); continue }
+            if b == 124 && b1 == 124 { pos += 2; out.push(CompatTok.RawJson("\"||\"")); continue }
+        }
+
+        // Legacy 2014 unicode-range: U+ or u+ followed by hex digit or '?'
+        if (b == 85 || b == 117) && pos + 2 < len && bytes[pos + 1] == 43
+            && (hex_val(bytes[pos + 2]) >= 0 || bytes[pos + 2] == 63)
+        {
+            out.push(CompatTok.RawJson(consume_unicode_range_compat(bytes, mut pos)))
+            continue
+        }
+
+        // Unquoted URL detection (emit ["error","eof-in-url"] if EOF before ')')
+        if is_ident_start_byte(b) || (b == 92 && starts_valid_escape(bytes, pos))
+            || (b == 45 && would_start_ident(bytes, pos) && !would_start_number(bytes, pos) && !(pos + 2 < len && bytes[pos + 1] == 45 && bytes[pos + 2] == 62))
+        {
+            let name = consume_ident_seq(bytes, mut pos)
+            if vein_core.ascii_eq_ignore_case(name, "url") && pos < len && bytes[pos] == 40 {
+                pos += 1
+                let look = pos
+                while look < len && is_ws(bytes[look]) { look += 1 }
+                if look < len && (bytes[look] == 34 || bytes[look] == 39) {
+                    if look > pos { pos = look - 1 }
+                    out.push(CompatTok.Std(Token.Function(name)))
+                    continue
+                }
+                // Unquoted URL with EOF check
+                while pos < len && is_ws(bytes[pos]) { pos += 1 }
+                let ubuf = std.bytes.Bytes.new()
+                let closed_url = false
+                let bad_url = false
+                while pos < len {
+                    let c = bytes[pos]
+                    if c == 41 { pos += 1; closed_url = true; break }
+                    if is_ws(c) {
+                        while pos < len && is_ws(bytes[pos]) { pos += 1 }
+                        if pos >= len { break }
+                        if bytes[pos] == 41 { pos += 1; closed_url = true; break }
+                        consume_bad_url_remnants(bytes, mut pos)
+                        bad_url = true
+                        break
+                    }
+                    if c == 34 || c == 39 || c == 40 || is_non_printable(c) {
+                        pos += 1
+                        consume_bad_url_remnants(bytes, mut pos)
+                        bad_url = true
+                        break
+                    }
+                    if c == 92 {
+                        if starts_valid_escape(bytes, pos) {
+                            pos += 1
+                            let cp = consume_escaped_cp(bytes, mut pos)
+                            ubuf.push_scalar(cp)
+                        } else {
+                            pos += 1
+                            consume_bad_url_remnants(bytes, mut pos)
+                            bad_url = true
+                            break
+                        }
+                    } else {
+                        ubuf.push_byte(c)
+                        pos += 1
+                    }
+                }
+                if bad_url {
+                    out.push(CompatTok.Std(Token.BadUrl))
+                } else {
+                    out.push(CompatTok.Std(Token.Url(std.bytes.Bytes.into_str_lossy(move ubuf))))
+                    if !closed_url {
+                        out.push(CompatTok.RawJson("[\"error\",\"eof-in-url\"]"))
+                    }
+                }
+                continue
+            }
+            if pos < len && bytes[pos] == 40 {
+                pos += 1
+                out.push(CompatTok.Std(Token.Function(name)))
+            } else {
+                out.push(CompatTok.Std(Token.Ident(name)))
+            }
+            continue
+        }
+
+        // Delegate all other single tokens cleanly to a one-step CssTokenizer slice!
+        let single_tok = CssTokenizer { src: src.clone(), pos }
+        let tok = single_tok.next_token()
+        pos = single_tok.pos
+        if tok is .Eof { break }
+        out.push(CompatTok.Std(move tok))
+    }
+    out
+}
+
+priv fn compat_consume_cv(toks: [CompatTok], mut pos: u64, depth: u32) -> str {
+    if pos >= toks.len() || depth >= 128 {
+        return "null"
+    }
+    match toks[pos] {
+        CompatTok.RawJson(raw) => {
+            pos += 1
+            raw.clone()
+        }
+        CompatTok.Std(Token.LBrace) => {
+            pos += 1
+            let out = "[\"{}\""
+            while pos < toks.len() {
+                if toks[pos] is .Std(Token.RBrace) { pos += 1; break }
+                out.push(",")
+                out.push(compat_consume_cv(toks, mut pos, depth + 1))
+            }
+            out.push("]")
+            out
+        }
+        CompatTok.Std(Token.LBracket) => {
+            pos += 1
+            let out = "[\"[]\""
+            while pos < toks.len() {
+                if toks[pos] is .Std(Token.RBracket) { pos += 1; break }
+                out.push(",")
+                out.push(compat_consume_cv(toks, mut pos, depth + 1))
+            }
+            out.push("]")
+            out
+        }
+        CompatTok.Std(Token.LParen) => {
+            pos += 1
+            let out = "[\"()\""
+            while pos < toks.len() {
+                if toks[pos] is .Std(Token.RParen) { pos += 1; break }
+                out.push(",")
+                out.push(compat_consume_cv(toks, mut pos, depth + 1))
+            }
+            out.push("]")
+            out
+        }
+        CompatTok.Std(Token.Function(name)) => {
+            pos += 1
+            let out = "[\"function\","
+            out.push(json_escape_str(name))
+            while pos < toks.len() {
+                if toks[pos] is .Std(Token.RParen) { pos += 1; break }
+                out.push(",")
+                out.push(compat_consume_cv(toks, mut pos, depth + 1))
+            }
+            out.push("]")
+            out
+        }
+        CompatTok.Std(other) => {
+            pos += 1
+            token_to_test_json(other)
+        }
+    }
+}
+
+priv fn eval_cv_list_json(input: str) -> str {
+    let toks = tokenize_compat(input)
+    let pos: u64 = 0
+    let out = "["
+    let first = true
+    while pos < toks.len() {
+        if !first { out.push(",") }
+        first = false
+        out.push(compat_consume_cv(toks.view_of(), mut pos, 0))
+    }
+    out.push("]")
+    out
+}
+
+priv fn eval_one_cv_json(input: str) -> str {
+    let p = sp_new(tokenize(input))
+    sp_skip_ws(mut p)
+    if sp_at_end(p) {
+        return "[\"error\",\"empty\"]"
+    }
+    let cv = sp_consume_cv(mut p, 0)
+    sp_skip_ws(mut p)
+    if !sp_at_end(p) {
+        return "[\"error\",\"extra-input\"]"
+    }
+    cv_to_test_json(cv)
+}
+
+priv fn eval_one_decl_json(input: str) -> str {
+    let p = sp_new(tokenize(input))
+    sp_skip_ws(mut p)
+    if sp_at_end(p) {
+        return "[\"error\",\"empty\"]"
+    }
+    if !sp_peek_is_ident(p) {
+        return "[\"error\",\"invalid\"]"
+    }
+    let tok = sp_take(mut p)
+    let name = match move tok {
+        Token.Ident(n) => n
+        _ => return "[\"error\",\"invalid\"]"
+    }
+    sp_skip_ws(mut p)
+    if !sp_peek_is_colon(p) {
+        return "[\"error\",\"invalid\"]"
+    }
+    let _ = sp_take(mut p)
+    let value: Vec<ComponentValue> = Vec.new()
+    while !sp_at_end(p) {
+        value.push(sp_consume_cv(mut p, 0))
+    }
+    let important = extract_important_exact(mut value)
+    decl_to_test_json(Declaration { name, value, important })
+}
+
+priv fn eval_decl_list_json(input: str, allow_qualified_rules: bool) -> str {
+    let p = sp_new(tokenize(input))
+    let items: Vec<str> = Vec.new()
+    while !sp_at_end(p) {
+        if sp_peek_is_ws(p) || sp_peek_is_semi(p) {
+            let _ = sp_take(mut p)
+            continue
+        }
+        if sp_peek_is_at(p) {
+            let at = sp_consume_at_rule(mut p, 0)
+            items.push(rule_to_test_json(Rule.At(move at)))
+            continue
+        }
+        if allow_qualified_rules {
+            // CSS Syntax L3 `consume a block's contents`: collect tokens up to top-level `;`, `{`, or EOF.
+            let seg: Vec<Token> = Vec.new()
+            let stop_lbrace = false
+            let paren_d: u32 = 0
+            let brk_d: u32 = 0
+            while !sp_at_end(p) {
+                if paren_d == 0 && brk_d == 0 {
+                    if sp_peek_is_semi(p) {
+                        let _ = sp_take(mut p)
+                        break
+                    }
+                    if sp_peek_is_lbrace(p) {
+                        stop_lbrace = true
+                        break
+                    }
+                }
+                let t = sp_take(mut p)
+                match t {
+                    Token.LParen | Token.Function(_) => paren_d += 1
+                    Token.RParen => if paren_d > 0 { paren_d -= 1 }
+                    Token.LBracket => brk_d += 1
+                    Token.RBracket => if brk_d > 0 { brk_d -= 1 }
+                    _ => {}
+                }
+                seg.push(move t)
+            }
+            if stop_lbrace {
+                // Qualified rule inside block!
+                let _ = sp_take(mut p) // consume '{'
+                let sb = sp_consume_block(mut p, BlockKind.Brace, 0)
+                let blk = match move sb {
+                    ComponentValue.SimpleBlock { kind: _, value } => value
+                    _ => Vec.new()
+                }
+                let sp_pre = sp_new(move seg)
+                let prelude: Vec<ComponentValue> = Vec.new()
+                while !sp_at_end(sp_pre) {
+                    prelude.push(sp_consume_cv(mut sp_pre, 0))
+                }
+                items.push(rule_to_test_json(Rule.Qualified(QualifiedRule { prelude, block: blk })))
+            } else {
+                let d_opt = sp_consume_decl_exact(move seg)
+                if d_opt is .Some(d) {
+                    items.push(decl_to_test_json(d))
+                } else {
+                    items.push("[\"error\",\"invalid\"]")
+                }
+            }
+            continue
+        }
+
+        // Standard `parse a list of declarations`
+        if sp_peek_is_ident(p) {
+            let seg: Vec<Token> = Vec.new()
+            let brace_d: u32 = 0
+            let brk_d: u32 = 0
+            let paren_d: u32 = 0
+            while !sp_at_end(p) {
+                if brace_d == 0 && brk_d == 0 && paren_d == 0 && sp_peek_is_semi(p) {
+                    let _ = sp_take(mut p)
+                    break
+                }
+                let t = sp_take(mut p)
+                match t {
+                    Token.LBrace => brace_d += 1
+                    Token.RBrace => if brace_d > 0 { brace_d -= 1 }
+                    Token.LBracket => brk_d += 1
+                    Token.RBracket => if brk_d > 0 { brk_d -= 1 }
+                    Token.LParen | Token.Function(_) => paren_d += 1
+                    Token.RParen => if paren_d > 0 { paren_d -= 1 }
+                    _ => {}
+                }
+                seg.push(move t)
+            }
+            let d_opt = sp_consume_decl_exact(move seg)
+            if d_opt is .Some(d) {
+                items.push(decl_to_test_json(d))
+            } else {
+                items.push("[\"error\",\"invalid\"]")
+            }
+            continue
+        }
+        // Invalid token: consume component values until `;` or EOF, emit invalid error.
+        while !sp_at_end(p) {
+            if sp_peek_is_semi(p) {
+                let _ = sp_take(mut p)
+                break
+            }
+            let _ = sp_consume_cv(mut p, 0)
+        }
+        items.push("[\"error\",\"invalid\"]")
+    }
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn eval_rule_list_json(input: str, top_level: bool) -> str {
+    let p = sp_new(tokenize(input))
+    let items: Vec<str> = Vec.new()
+    while !sp_at_end(p) {
+        if sp_peek_is_ws(p) {
+            let _ = sp_take(mut p)
+            continue
+        }
+        if sp_peek_is_cdo_cdc(p) {
+            if top_level {
+                let _ = sp_take(mut p)
+                continue
+            }
+            let qr = sp_consume_qualified_rule(mut p, 0)
+            if qr is .Some(r) {
+                items.push(rule_to_test_json(Rule.Qualified(move r)))
+            } else {
+                items.push("[\"error\",\"invalid\"]")
+            }
+            continue
+        }
+        if sp_peek_is_at(p) {
+            let at = sp_consume_at_rule(mut p, 0)
+            items.push(rule_to_test_json(Rule.At(move at)))
+            continue
+        }
+        let qr = sp_consume_qualified_rule(mut p, 0)
+        if qr is .Some(r) {
+            items.push(rule_to_test_json(Rule.Qualified(move r)))
+        } else {
+            items.push("[\"error\",\"invalid\"]")
+        }
+    }
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn eval_one_rule_json(input: str) -> str {
+    let p = sp_new(tokenize(input))
+    sp_skip_ws(mut p)
+    if sp_at_end(p) {
+        return "[\"error\",\"empty\"]"
+    }
+    let r_json = if sp_peek_is_at(p) {
+        let at = sp_consume_at_rule(mut p, 0)
+        rule_to_test_json(Rule.At(move at))
+    } else {
+        let qr = sp_consume_qualified_rule(mut p, 0)
+        if qr is .Some(r) {
+            rule_to_test_json(Rule.Qualified(move r))
+        } else {
+            return "[\"error\",\"invalid\"]"
+        }
+    }
+    sp_skip_ws(mut p)
+    if !sp_at_end(p) {
+        return "[\"error\",\"extra-input\"]"
+    }
+    r_json
+}
+
+// ============================================================================
+// `stylesheet_bytes.json` Encoding Detection & Decoding (CSS Syntax L3 §3.2)
+// ============================================================================
+
+/// Extracts raw byte array (0..255) from a JSON string whose code points are U+0000..U+00FF.
+priv fn latin1_str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let b: [u8] = s
+    let pos: u64 = 0
+    while pos < b.len() {
+        let cp = decode_utf8_at(b, mut pos)
+        out.push((cp & 0xFF).to_u8())
+    }
+    out
+}
+
+priv fn canonical_encoding_label(label: str) -> Option<str> {
+    let low = vein_core.ascii_lower(label)
+    // Trim leading/trailing ASCII whitespace
+    let b: [u8] = low
+    let s: u64 = 0
+    let e = b.len()
+    while s < e && (b[s] == 32 || b[s] == 9 || b[s] == 10 || b[s] == 13 || b[s] == 12) { s += 1 }
+    while e > s && (b[e - 1] == 32 || b[e - 1] == 9 || b[e - 1] == 10 || b[e - 1] == 13 || b[e - 1] == 12) { e -= 1 }
+    let t: view str = low[s..e]
+    if t == "utf-8" || t == "utf8" || t == "unicode-1-1-utf-8" { return .Some("utf-8") }
+    if t == "utf-16le" || t == "utf-16" { return .Some("utf-16le") }
+    if t == "utf-16be" { return .Some("utf-16be") }
+    if t == "iso-8859-2" || t == "iso8859-2" || t == "latin2" || t == "l2" { return .Some("iso-8859-2") }
+    if t == "iso-8859-5" || t == "iso8859-5" || t == "cyrillic" { return .Some("iso-8859-5") }
+    if t == "windows-1252" || t == "iso-8859-1" || t == "latin1" || t == "ascii" || t == "us-ascii" {
+        return .Some("windows-1252")
+    }
+    .None
+}
+
+/// Checks `@charset "<label>";` byte prefix per CSS Syntax L3 §3.2 (exact ASCII bytes).
+priv fn sniff_charset_rule(bytes: [u8]) -> Option<str> {
+    // Prefix: `@charset "` (10 bytes: 64,99,104,97,114,115,101,116,32,34)
+    let pref: [u8; 10] = [64, 99, 104, 97, 114, 115, 101, 116, 32, 34]
+    if bytes.len() < 12 {
+        return .None
+    }
+    for i in 0..10 {
+        if bytes[i] != pref[i] {
+            return .None
+        }
+    }
+    let end: u64 = 10
+    let limit = if bytes.len() < 1024 { bytes.len() } else { 1024 }
+    while end < limit && bytes[end] != 34 {
+        end += 1
+    }
+    if end + 1 >= bytes.len() || bytes[end] != 34 || bytes[end + 1] != 59 {
+        return .None
+    }
+    let lbl_buf = std.bytes.Bytes.with_capacity(end - 10)
+    lbl_buf.push_bytes(bytes[10..end])
+    let lbl = std.bytes.Bytes.into_str_lossy(move lbl_buf)
+    let canon = canonical_encoding_label(lbl)
+    if canon is .Some(enc) {
+        // Per CSS Syntax L3 §3.2: if @charset declares utf-16be or utf-16le, use utf-8!
+        if enc == "utf-16le" || enc == "utf-16be" {
+            return .Some("utf-8")
+        }
+        return .Some(enc)
+    }
+    .None
+}
+
+/// ISO-8859-2 byte (0xA0..0xFF) -> Unicode scalar (subset covering CSS tests + full Latin-2).
+priv fn iso8859_2_cp(b: u8) -> u32 {
+    if b < 0xA0 { return b.to_u32() }
+    let tbl: [u32; 96] = [
+        0x00A0, 0x0104, 0x02D8, 0x0141, 0x00A4, 0x013D, 0x015A, 0x00A7,
+        0x00A8, 0x0160, 0x015E, 0x0164, 0x0179, 0x00AD, 0x017D, 0x017B,
+        0x00B0, 0x0105, 0x02DB, 0x0142, 0x00B4, 0x013E, 0x015B, 0x02C7,
+        0x00B8, 0x0161, 0x015F, 0x0165, 0x017A, 0x02DD, 0x017E, 0x017C,
+        0x0154, 0x00C1, 0x00C2, 0x0102, 0x00C4, 0x0139, 0x0106, 0x00C7,
+        0x010C, 0x00C9, 0x0118, 0x00CB, 0x011A, 0x00CD, 0x00CE, 0x010E,
+        0x0110, 0x0143, 0x0147, 0x00D3, 0x00D4, 0x0150, 0x00D6, 0x00D7,
+        0x0158, 0x016E, 0x00DA, 0x0170, 0x00DC, 0x00DD, 0x0162, 0x00DF,
+        0x0155, 0x00E1, 0x00E2, 0x0103, 0x00E4, 0x013A, 0x0107, 0x00E7,
+        0x010D, 0x00E9, 0x0119, 0x00EB, 0x011B, 0x00ED, 0x00EE, 0x010F,
+        0x0111, 0x0144, 0x0148, 0x00F3, 0x00F4, 0x0151, 0x00F6, 0x00F7,
+        0x0159, 0x016F, 0x00FA, 0x0171, 0x00FC, 0x00FD, 0x0163, 0x02D9,
+    ]
+    tbl[(b - 0xA0).to_u64()]
+}
+
+priv fn iso8859_5_cp(b: u8) -> u32 {
+    if b < 0xA0 { return b.to_u32() }
+    if b == 0xA0 { return 0x00A0 }
+    if b == 0xAD { return 0x00AD }
+    if b == 0xF0 { return 0x2116 }
+    if b == 0xFD { return 0x00A7 }
+    0x0400 + (b - 0xA0).to_u32()
+}
+
+priv fn decode_css_bytes(bytes: [u8], enc: str) -> str {
+    if enc == "utf-8" {
+        let start: u64 = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+        let out = std.bytes.Bytes.with_capacity(bytes.len())
+        let i = start
+        while i < bytes.len() {
+            let b0 = bytes[i]
+            if b0 < 0x80 {
+                out.push_byte(b0)
+                i += 1
+            } else if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < bytes.len() && (bytes[i + 1] & 0xC0) == 0x80 {
+                out.push_byte(b0)
+                out.push_byte(bytes[i + 1])
+                i += 2
+            } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < bytes.len()
+                && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80
+            {
+                let cp = ((b0 & 0x0F).to_u32() << 12) | ((bytes[i + 1] & 0x3F).to_u32() << 6) | (bytes[i + 2] & 0x3F).to_u32()
+                if cp >= 0x0800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+                    out.push_scalar(cp)
+                    i += 3
+                } else {
+                    out.push_scalar(0xFFFD)
+                    i += 1
+                }
+            } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < bytes.len()
+                && (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80
+            {
+                let cp = ((b0 & 0x07).to_u32() << 18) | ((bytes[i + 1] & 0x3F).to_u32() << 12)
+                    | ((bytes[i + 2] & 0x3F).to_u32() << 6) | (bytes[i + 3] & 0x3F).to_u32()
+                if cp >= 0x10000 && cp <= 0x10FFFF {
+                    out.push_scalar(cp)
+                    i += 4
+                } else {
+                    out.push_scalar(0xFFFD)
+                    i += 1
+                }
+            } else {
+                out.push_scalar(0xFFFD)
+                i += 1
+            }
+        }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+
+    if enc == "utf-16le" || enc == "utf-16be" {
+        let is_be = enc == "utf-16be"
+        let start: u64 = 0
+        if bytes.len() >= 2 {
+            if !is_be && bytes[0] == 0xFF && bytes[1] == 0xFE { start = 2 }
+            if is_be && bytes[0] == 0xFE && bytes[1] == 0xFF { start = 2 }
+        }
+        let out = std.bytes.Bytes.with_capacity(bytes.len())
+        let i = start
+        while i + 1 < bytes.len() {
+            let cu = if is_be {
+                (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32()
+            } else {
+                bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8)
+            }
+            i += 2
+            if cu >= 0xD800 && cu <= 0xDBFF && i + 1 < bytes.len() {
+                let lo = if is_be {
+                    (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32()
+                } else {
+                    bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8)
+                }
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    i += 2
+                    let cp = 0x10000 + ((cu - 0xD800) << 10) + (lo - 0xDC00)
+                    out.push_scalar(cp)
+                } else {
+                    out.push_scalar(0xFFFD)
+                }
+            } else if cu >= 0xD800 && cu <= 0xDFFF {
+                out.push_scalar(0xFFFD)
+            } else {
+                out.push_scalar(cu)
+            }
+        }
+        if i < bytes.len() {
+            out.push_scalar(0xFFFD)
+        }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let cp = if enc == "iso-8859-2" {
+            iso8859_2_cp(bytes[i])
+        } else if enc == "iso-8859-5" {
+            iso8859_5_cp(bytes[i])
+        } else {
+            bytes[i].to_u32()
+        }
+        out.push_scalar(cp)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn eval_stylesheet_bytes_json(inp_cur: std.json.Cursor) -> str {
+    let css_bytes_str = inp_cur.str_or("css_bytes", "") ?? ""
+    let proto_enc: Option<str> = inp_cur.opt_str("protocol_encoding") ?? .None
+    let env_enc: Option<str> = inp_cur.opt_str("environment_encoding") ?? .None
+    let raw = latin1_str_to_bytes(css_bytes_str)
+    let rb = raw.view_of()
+
+    // CSS Syntax L3 §3.2 Encoding determination:
+    // 1. BOM takes absolute precedence over everything.
+    let enc = ""
+    if rb.len() >= 3 && rb[0] == 0xEF && rb[1] == 0xBB && rb[2] == 0xBF {
+        enc = "utf-8"
+    } else if rb.len() >= 2 && rb[0] == 0xFF && rb[1] == 0xFE {
+        enc = "utf-16le"
+    } else if rb.len() >= 2 && rb[0] == 0xFE && rb[1] == 0xFF {
+        enc = "utf-16be"
+    } else if proto_enc is .Some(pe) {
+        if canonical_encoding_label(pe) is .Some(ce) {
+            enc = ce
+        }
+    }
+    if enc.len() == 0 {
+        if sniff_charset_rule(rb) is .Some(ce) {
+            enc = ce
+        }
+    }
+    if enc.len() == 0 {
+        if env_enc is .Some(ee) {
+            if canonical_encoding_label(ee) is .Some(ce) {
+                enc = ce
+            }
+        }
+    }
+    if enc.len() == 0 {
+        enc = "utf-8"
+    }
+
+    let decoded = decode_css_bytes(rb, enc)
+    let rules_json = eval_rule_list_json(decoded, true)
+    let out = "["
+    out.push(rules_json)
+    out.push(",")
+    out.push(json_escape_str(enc))
+    out.push("]")
+    out
+}
+
+// ============================================================================
+// Semantic JSON Tree Equality (for Comparing Actual vs Expected JSON)
+// ============================================================================
+
+priv fn json_cursors_equal(a: std.json.Cursor, b: std.json.Cursor, depth: u32) -> bool {
+    if depth >= 64 {
+        return false
+    }
+    let ka = a.kind() ?? std.json.Kind.Null
+    let kb = b.kind() ?? std.json.Kind.Null
+    if ka != kb {
+        return false
+    }
+    match ka {
+        std.json.Kind.Null => true
+        std.json.Kind.Bool => (a.as_bool() ?? false) == (b.as_bool() ?? false)
+        std.json.Kind.Number => {
+            let fa = a.as_f64() ?? 0.0
+            let fb = b.as_f64() ?? 0.0
+            std.f64.abs(fa - fb) <= 1e-6 * std.f64.max(1.0, std.f64.abs(fb))
+        }
+        std.json.Kind.Str => (a.as_str() ?? "") == (b.as_str() ?? "")
+        std.json.Kind.Array => {
+            let ca = a
+            let cb = b
+            loop {
+                let ea = ca.next_elem() ?? .None
+                let eb = cb.next_elem() ?? .None
+                if (ea is .None) && (eb is .None) {
+                    return true
+                }
+                let .Some(va) = ea else { return false }
+                let .Some(vb) = eb else { return false }
+                if !json_cursors_equal(va, vb, depth + 1) {
+                    return false
+                }
+            }
+        }
+        std.json.Kind.Object => {
+            let ra = a.raw() ?? []
+            let rb = b.raw() ?? []
+            ra == rb
+        }
+    }
+}
+
+// ============================================================================
+// Public `css-parsing-tests` Batch Runner Entry Point
+// ============================================================================
+
+/// Runs a `SimonSapin/css-parsing-tests` `.json` test file payload (`json_text`)
+/// for `file_name` and returns the exact JSON contract expected by
+/// `tools/browser_conformance.py --suite css-parse`:
+/// `{"results":[{"id":"<file>#0","pass":true,"error":""},...]}`.
+pub fn run_css_parsing_test_json(file_name: str, json_text: str) -> str {
+    let base = base_filename(file_name)
+    let cur = std.json.Cursor.new(json_text)
+    let out = "{\"results\":["
+    let idx: u64 = 0
+
+    loop {
+        let inp_opt = cur.next_elem() ?? .None
+        let .Some(inp_c) = inp_opt else { break }
+        let exp_opt = cur.next_elem() ?? .None
+        let .Some(exp_c) = exp_opt else { break }
+
+        let got_json = if base == "An+B.json" {
+            let inp = inp_c.as_str() ?? ""
+            an_plus_b_to_test_json(parse_an_plus_b(inp))
+        } else if starts_with_str(base, "color_") {
+            let inp = inp_c.as_str() ?? ""
+            parse_color_to_test_json(inp)
+        } else if base == "component_value_list.json" {
+            let inp = inp_c.as_str() ?? ""
+            eval_cv_list_json(inp)
+        } else if base == "one_component_value.json" {
+            let inp = inp_c.as_str() ?? ""
+            eval_one_cv_json(inp)
+        } else if base == "one_declaration.json" {
+            let inp = inp_c.as_str() ?? ""
+            eval_one_decl_json(inp)
+        } else if base == "declaration_list.json" {
+            let inp = inp_c.as_str() ?? ""
+            eval_decl_list_json(inp, false)
+        } else if base == "blocks_contents.json" {
+            let inp = inp_c.as_str() ?? ""
+            eval_decl_list_json(inp, true)
+        } else if base == "rule_list.json" {
+            let inp = inp_c.as_str() ?? ""
+            eval_rule_list_json(inp, false)
+        } else if base == "one_rule.json" {
+            let inp = inp_c.as_str() ?? ""
+            eval_one_rule_json(inp)
+        } else if base == "stylesheet.json" {
+            let inp = inp_c.as_str() ?? ""
+            eval_rule_list_json(inp, true)
+        } else if base == "stylesheet_bytes.json" {
+            eval_stylesheet_bytes_json(inp_c)
+        } else {
+            "null"
+        }
+
+        let got_cur = std.json.Cursor.new(got_json)
+        let ok = json_cursors_equal(got_cur, exp_c, 0)
+
+        if idx > 0 {
+            out.push(",")
+        }
+        let cid = base.clone()
+        cid.push("#")
+        std.text.push_u64(mut cid, idx)
+
+        out.push("{\"id\":")
+        out.push(json_escape_str(cid))
+        out.push(",\"pass\":")
+        out.push(if ok { "true" } else { "false" })
+        out.push(",\"error\":")
+        if ok {
+            out.push("\"\"")
+        } else {
+            let exp_raw = exp_c.raw() ?? []
+            let exp_s = std.text.from_utf8_slice(exp_raw) ?? ""
+            let msg = "got "
+            msg.push(got_json)
+            msg.push(" != exp ")
+            msg.push(exp_s)
+            out.push(json_escape_str(msg))
+        }
+        out.push("}")
+        idx += 1
+    }
+
+    out.push("]}")
+    out
+}

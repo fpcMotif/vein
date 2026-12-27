@@ -1,0 +1,319 @@
+/// DOM node types, typed `NodeId` handles, namespaces, attributes, and dirty flags.
+namespace vein_dom
+
+// ============================================================================
+// Dirty-flag bitmasks (propagated up to root via `DomArena.mark_dirty`)
+// ============================================================================
+
+pub const DIRTY_STYLE: u8 = 1
+pub const DIRTY_LAYOUT: u8 = 2
+pub const DIRTY_PAINT: u8 = 4
+pub const DIRTY_SUBTREE_STYLE: u8 = 8
+pub const DIRTY_SUBTREE_LAYOUT: u8 = 16
+pub const DIRTY_ALL: u8 = 31
+
+// ============================================================================
+// Standard XML / HTML / Foreign Namespace URIs
+// ============================================================================
+
+pub const NS_HTML: str = "http://www.w3.org/1999/xhtml"
+pub const NS_SVG: str = "http://www.w3.org/2000/svg"
+pub const NS_MATHML: str = "http://www.w3.org/1998/Math/MathML"
+pub const NS_XLINK: str = "http://www.w3.org/1999/xlink"
+pub const NS_XML: str = "http://www.w3.org/XML/1998/namespace"
+pub const NS_XMLNS: str = "http://www.w3.org/2000/xmlns/"
+
+// ============================================================================
+// Core Typed Handles & Enums
+// ============================================================================
+
+/// Compact 4-byte typed handle indexing into `DomArena.nodes`.
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct NodeId {
+    pub raw: u32
+}
+
+@inline
+pub fn NodeId.new(raw: u32) -> NodeId {
+    NodeId { raw: raw }
+}
+
+@inline
+pub fn NodeId.index(id: NodeId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Element namespace (WHATWG HTML / SVG / MathML).
+@derive(Copy, Eq, Hash, Show)
+pub enum Namespace {
+    Html
+    Svg
+    MathMl
+}
+
+/// Returns the canonical W3C namespace URI string for `ns`.
+pub fn Namespace.uri(ns: Namespace) -> str {
+    match ns {
+        .Html => NS_HTML
+        .Svg => NS_SVG
+        .MathMl => NS_MATHML
+    }
+}
+
+/// Parses a namespace URI (or short `"svg"` / `"math"` alias) into `Namespace`.
+pub fn Namespace.from_uri(uri: str) -> Namespace {
+    if uri == NS_SVG || uri == "svg" {
+        return .Svg
+    }
+    if uri == NS_MATHML || uri == "math" || uri == "mathml" {
+        return .MathMl
+    }
+    .Html
+}
+
+/// Document quirks mode determined by DOCTYPE during HTML5 parsing.
+@derive(Copy, Eq, Hash, Show)
+pub enum QuirksMode {
+    NoQuirks
+    LimitedQuirks
+    Quirks
+}
+
+/// Single DOM attribute on an Element node.
+@derive(Eq, Show)
+pub struct Attr {
+    pub ns: Option<str>
+    pub prefix: Option<str>
+    pub name: vein_core.AtomId
+    pub local_name: str
+    pub value: str
+}
+
+/// Constructs a no-namespace attribute with owned copies of `local_name` and `value`.
+pub fn Attr.new(name: vein_core.AtomId, local_name: str, value: str) -> Attr {
+    Attr {
+        ns: .None,
+        prefix: .None,
+        name: name,
+        local_name: own_str(local_name),
+        value: own_str(value),
+    }
+}
+
+/// Constructs a namespaced attribute with owned copies of all strings.
+pub fn Attr.with_ns(
+    ns: Option<str>,
+    prefix: Option<str>,
+    name: vein_core.AtomId,
+    local_name: str,
+    value: str,
+) -> Attr {
+    Attr {
+        ns: own_opt_str(ns),
+        prefix: own_opt_str(prefix),
+        name: name,
+        local_name: own_str(local_name),
+        value: own_str(value),
+    }
+}
+
+/// Payload discriminating DOM node kinds inside `DomNode`.
+pub enum NodeData {
+    Document {
+        quirks_mode: QuirksMode
+    }
+    DocumentType {
+        name: str
+        public_id: str
+        system_id: str
+    }
+    Element {
+        tag: vein_core.AtomId
+        tag_name: str
+        ns: Namespace
+        attrs: Vec<Attr>
+        id_attr: Option<str>
+        classes: Vec<str>
+        template_content: Option<NodeId>
+    }
+    Text {
+        data: str
+    }
+    Comment {
+        data: str
+    }
+    ProcessingInstruction {
+        target: str
+        data: str
+    }
+    DocumentFragment
+}
+
+/// Arena-allocated DOM node with O(1) doubly-linked parent/child/sibling handles.
+pub struct DomNode {
+    pub data: NodeData
+    pub parent: Option<NodeId>
+    pub first_child: Option<NodeId>
+    pub last_child: Option<NodeId>
+    pub prev_sibling: Option<NodeId>
+    pub next_sibling: Option<NodeId>
+    pub alive: bool
+    pub dirty_flags: u8
+}
+
+// ============================================================================
+// Zero-Copy Predicates & Borrow Helpers on DomNode
+// ============================================================================
+
+@inline
+pub fn DomNode.is_document(node: DomNode) -> bool {
+    node.data is .Document { .. }
+}
+
+@inline
+pub fn DomNode.is_doctype(node: DomNode) -> bool {
+    node.data is .DocumentType { .. }
+}
+
+@inline
+pub fn DomNode.is_element(node: DomNode) -> bool {
+    node.data is .Element { .. }
+}
+
+@inline
+pub fn DomNode.is_text(node: DomNode) -> bool {
+    node.data is .Text { .. }
+}
+
+@inline
+pub fn DomNode.is_comment(node: DomNode) -> bool {
+    node.data is .Comment { .. }
+}
+
+@inline
+pub fn DomNode.is_processing_instruction(node: DomNode) -> bool {
+    node.data is .ProcessingInstruction { .. }
+}
+
+@inline
+pub fn DomNode.is_fragment(node: DomNode) -> bool {
+    node.data is .DocumentFragment
+}
+
+@inline
+pub fn DomNode.tag_atom(node: DomNode) -> Option<vein_core.AtomId> {
+    if node.data is .Element { tag, .. } {
+        .Some(tag)
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn DomNode.tag_name_view(node: DomNode) -> Option<view str> {
+    if node.data is .Element { tag_name, .. } {
+        .Some(tag_name)
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn DomNode.namespace(node: DomNode) -> Option<Namespace> {
+    if node.data is .Element { ns, .. } {
+        .Some(ns)
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn DomNode.template_content_id(node: DomNode) -> Option<NodeId> {
+    if node.data is .Element { template_content, .. } {
+        template_content
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn DomNode.pi_target_view(node: DomNode) -> Option<view str> {
+    if node.data is .ProcessingInstruction { target, .. } {
+        .Some(target)
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn DomNode.text_view(node: DomNode) -> Option<view str> {
+    match node.data {
+        .Text { data } => .Some(data)
+        .Comment { data } => .Some(data)
+        .ProcessingInstruction { data, .. } => .Some(data)
+        _ => .None
+    }
+}
+
+// ============================================================================
+// Internal String & Whitespace Utilities (Package-Private)
+// ============================================================================
+
+/// Creates an owned `str` detached from any borrowed `view str` provenance.
+priv fn own_str(s: str) -> str from {} {
+    let bytes: [u8] = s
+    if bytes.len() == 0 {
+        return ""
+    }
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+priv fn own_opt_str(opt: Option<str>) -> Option<str> from {} {
+    if opt is .Some(s) {
+        .Some(own_str(s))
+    } else {
+        .None
+    }
+}
+
+@inline
+priv fn is_ascii_whitespace_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+/// Splits a string on WHATWG ASCII whitespace (SPACE, TAB, LF, FF, CR), omitting empty tokens.
+priv fn split_ascii_whitespace(s: str) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_whitespace_byte(bytes[i]) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_whitespace_byte(bytes[i]) {
+            i += 1
+        }
+        if i > start {
+            let slice: view str = s[start..i]
+            out.push(own_str(slice))
+        }
+    }
+    out
+}
+
+/// Joins class tokens with a single ASCII space.
+priv fn join_tokens_with_space(tokens: Vec<str>) -> str from {} {
+    if tokens.len() == 0 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.new()
+    for i in 0..tokens.len() {
+        if i > 0 {
+            buf.push_byte(32)
+        }
+        buf.push_str(tokens[i])
+    }
+    std.bytes.Bytes.into_str(move buf) ?? ""
+}

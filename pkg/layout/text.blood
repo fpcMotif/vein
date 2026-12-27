@@ -1,0 +1,417 @@
+/// Deterministic text measurement, CSS whitespace collapsing, and word/line breaking
+/// matching both Ahem (`1ch == 1em`) and `pkg/render`'s built-in 8x16 bitmap font (`0.5em`).
+namespace vein_layout
+
+/// Horizontal glyph advance in px (exact match with `vein_render.glyph_advance`).
+@inline
+pub fn glyph_advance(font_size: f32, ahem: bool) -> f32 {
+    if font_size <= 0.0 {
+        return 0.0
+    }
+    if ahem { font_size } else { font_size * 0.5 }
+}
+
+/// Default line height in px (exact match with `vein_render.default_line_height`).
+@inline
+pub fn default_line_height(font_size: f32, ahem: bool) -> f32 {
+    if font_size <= 0.0 {
+        return 0.0
+    }
+    if ahem { font_size } else { font_size * 1.2 }
+}
+
+/// Resolves a CSS `LineHeight` against `font_size` and `ahem` mode.
+@inline
+pub fn resolved_line_height(lh: vein_css.LineHeight, font_size: f32, ahem: bool) -> f32 {
+    match lh {
+        .Normal => default_line_height(font_size, ahem)
+        .Number(n) => f32_max(0.0, font_size * n)
+        .Px(px) => f32_max(0.0, px)
+    }
+}
+
+/// Baseline distance from the top of a line box of height `line_height`.
+@inline
+pub fn baseline_offset(font_size: f32, line_height: f32, ahem: bool) -> f32 {
+    let half_leading = (line_height - font_size) * 0.5
+    let ascent = if ahem { font_size * 0.8 } else { font_size * 0.8 }
+    half_leading + ascent
+}
+
+/// Counts Unicode scalar values (UTF-8 leading bytes) ignoring `\r` and `\n`.
+pub fn count_display_chars(text: str) -> u64 {
+    let bytes: [u8] = text
+    let count: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b & 0xC0u8) == 0x80u8 || b == 10u8 || b == 13u8 {
+            continue
+        }
+        count += 1
+    }
+    count
+}
+
+/// Measures single-line advance width of `text` in px (including `letter_spacing`).
+pub fn measure_text_width(text: str, font_size: f32, letter_spacing: f32, ahem: bool) -> f32 {
+    if font_size <= 0.0 {
+        return 0.0
+    }
+    let count = count_display_chars(text)
+    if count == 0 {
+        return 0.0
+    }
+    let adv = glyph_advance(font_size, ahem)
+    count.to_f32() * adv + count.to_f32() * letter_spacing
+}
+
+@inline
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+@inline
+priv fn is_space_or_tab(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 12u8
+}
+
+/// Applies CSS Text Level 3 whitespace normalization according to `white-space`.
+pub fn normalize_whitespace(text: str, ws: vein_css.WhiteSpace) -> str {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n == 0 {
+        return ""
+    }
+    match ws {
+        .Pre | .PreWrap | .BreakSpaces => {
+            // Normalize CRLF / CR to LF, preserving all spaces and newlines.
+            let out = std.bytes.Bytes.with_capacity(n)
+            let i: u64 = 0
+            while i < n {
+                let b = bytes[i]
+                if b == 13u8 {
+                    out.push_byte(10u8)
+                    if i + 1 < n && bytes[i + 1] == 10u8 {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                } else {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+            std.bytes.Bytes.into_str(move out) ?? ""
+        }
+        .PreLine => {
+            // Collapse spaces/tabs into single space; preserve explicit newlines; drop spaces around newlines.
+            let out = std.bytes.Bytes.with_capacity(n)
+            let pending_space = false
+            let i: u64 = 0
+            while i < n {
+                let b = bytes[i]
+                if b == 13u8 || b == 10u8 {
+                    pending_space = false
+                    out.push_byte(10u8)
+                    if b == 13u8 && i + 1 < n && bytes[i + 1] == 10u8 {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                } else if is_space_or_tab(b) {
+                    if !out.is_empty() && out.byte(out.len() - 1) != 10u8 {
+                        pending_space = true
+                    }
+                    i += 1
+                } else {
+                    if pending_space {
+                        out.push_byte(32u8)
+                        pending_space = false
+                    }
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+            std.bytes.Bytes.into_str(move out) ?? ""
+        }
+        .Normal | .NoWrap => {
+            // Collapse every run of ASCII whitespace into a single space.
+            let out = std.bytes.Bytes.with_capacity(n)
+            let in_ws = false
+            for i in 0..n {
+                let b = bytes[i]
+                if is_ws_byte(b) {
+                    if !in_ws {
+                        out.push_byte(32u8)
+                        in_ws = true
+                    }
+                } else {
+                    out.push_byte(b)
+                    in_ws = false
+                }
+            }
+            std.bytes.Bytes.into_str(move out) ?? ""
+        }
+    }
+}
+
+/// Trims leading and trailing ASCII spaces (`0x20`) from `s`.
+pub fn trim_ascii_spaces(s: str) -> str {
+    let bytes: [u8] = s
+    let start: u64 = 0
+    let end = bytes.len()
+    while start < end && bytes[start] == 32u8 {
+        start += 1
+    }
+    while end > start && bytes[end - 1] == 32u8 {
+        end -= 1
+    }
+    if start >= end {
+        return ""
+    }
+    let slice: view str = s[start..end]
+    std.text.from_utf8_slice(slice) ?? ""
+}
+
+/// Returns `true` if `s` consists solely of ASCII whitespace.
+pub fn is_all_ascii_whitespace(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if !is_ws_byte(bytes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits a normalized string into explicit `\n`-separated hard lines.
+priv fn split_hard_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 10u8 {
+            let slice: view str = s[start..i]
+            out.push(std.text.from_utf8_slice(slice) ?? "")
+            start = i + 1
+        }
+    }
+    let tail: view str = s[start..bytes.len()]
+    out.push(std.text.from_utf8_slice(tail) ?? "")
+    out
+}
+
+/// Soft-wraps a single hard line to `max_width` using word boundaries (spaces),
+/// falling back to keeping an indivisible word on its own line (matching CSS `overflow-wrap: normal`).
+priv fn wrap_single_line(
+    line: str,
+    max_width: f32,
+    font_size: f32,
+    letter_spacing: f32,
+    ws: vein_css.WhiteSpace,
+    ahem: bool,
+) -> Vec<str> {
+    let preserve = ws is .Pre | .PreWrap | .BreakSpaces
+    let allow_wrap = ws is .Normal | .PreWrap | .PreLine | .BreakSpaces
+    let work = if preserve {
+        let bytes: [u8] = line
+        std.text.from_utf8_slice(bytes) ?? ""
+    } else {
+        trim_ascii_spaces(line)
+    }
+    if !allow_wrap || max_width <= 0.0 || work == "" {
+        return [move work]
+    }
+    if measure_text_width(work, font_size, letter_spacing, ahem) <= max_width + 0.001 {
+        return [move work]
+    }
+
+    // Tokenize into alternating words and space runs.
+    let tokens: Vec<str> = []
+    let bytes: [u8] = work
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        if bytes[i] == 32u8 {
+            while i < n && bytes[i] == 32u8 {
+                i += 1
+            }
+        } else {
+            while i < n && bytes[i] != 32u8 {
+                i += 1
+            }
+        }
+        let sl: view str = work[start..i]
+        tokens.push(std.text.from_utf8_slice(sl) ?? "")
+    }
+
+    let lines: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let cur_w: f32 = 0.0
+    let pending_sp = std.bytes.Bytes.new()
+    let pending_sp_w: f32 = 0.0
+
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        let tok_bytes: [u8] = tok
+        if tok_bytes.len() > 0 && tok_bytes[0] == 32u8 {
+            if !cur.is_empty() || preserve {
+                pending_sp.push_str(tok)
+                pending_sp_w += measure_text_width(tok, font_size, letter_spacing, ahem)
+            }
+            continue
+        }
+        let tok_w = measure_text_width(tok, font_size, letter_spacing, ahem)
+        if !cur.is_empty() && cur_w + pending_sp_w + tok_w > max_width + 0.001 {
+            // Flush current line (discarding trailing collapsible space).
+            lines.push(std.bytes.Bytes.into_str(move cur) ?? "")
+            cur = std.bytes.Bytes.new()
+            cur_w = 0.0
+            pending_sp.clear()
+            pending_sp_w = 0.0
+        } else if !pending_sp.is_empty() {
+            cur.push_bytes(pending_sp.view_of())
+            cur_w += pending_sp_w
+            pending_sp.clear()
+            pending_sp_w = 0.0
+        }
+        cur.push_str(tok)
+        cur_w += tok_w
+    }
+
+    if preserve && !pending_sp.is_empty() {
+        cur.push_bytes(pending_sp.view_of())
+    }
+    if !cur.is_empty() || lines.len() == 0 {
+        lines.push(std.bytes.Bytes.into_str(move cur) ?? "")
+    }
+    lines
+}
+
+/// Parameters controlling text line breaking and alignment.
+@derive(Copy, Eq, Show)
+pub struct TextLayoutConfig {
+    pub origin_x: f32
+    pub origin_y: f32
+    pub max_width: f32
+    pub font_size: f32
+    pub line_height: f32
+    pub letter_spacing: f32
+    pub white_space: vein_css.WhiteSpace
+    pub text_align: vein_css.TextAlign
+    pub ahem: bool
+}
+
+/// Lays out `text` into positioned `LineFragment`s honoring `white-space`, `text-align`,
+/// `line-height`, and Ahem/bitmap glyph metrics.
+pub fn layout_text_lines(
+    text: str,
+    config: TextLayoutConfig,
+    node_id: Option<vein_dom.NodeId>,
+) -> Vec<LineFragment> {
+    let norm = normalize_whitespace(text, config.white_space)
+    let preserve = config.white_space is .Pre | .PreWrap | .BreakSpaces
+    if !preserve && trim_ascii_spaces(norm) == "" {
+        return []
+    }
+    let hard_lines = split_hard_lines(norm)
+    let all_lines: Vec<str> = []
+    for hi in 0..hard_lines.len() {
+        let wrapped = wrap_single_line(
+            hard_lines[hi],
+            config.max_width,
+            config.font_size,
+            config.letter_spacing,
+            config.white_space,
+            config.ahem,
+        )
+        for wi in 0..wrapped.len() {
+            all_lines.push(wrapped[wi].clone())
+        }
+    }
+
+    let out: Vec<LineFragment> = Vec.with_capacity(all_lines.len())
+    let base_off = baseline_offset(config.font_size, config.line_height, config.ahem)
+    let y = config.origin_y
+    for li in 0..all_lines.len() {
+        let line_text = all_lines[li].clone()
+        let w = measure_text_width(line_text, config.font_size, config.letter_spacing, config.ahem)
+        let x = config.origin_x
+        if config.max_width > w {
+            match config.text_align {
+                .Center => x += (config.max_width - w) * 0.5
+                .Right | .End => x += (config.max_width - w)
+                _ => {}
+            }
+        }
+        let line_rect = vein_core.Rect.new(x, y, w, config.line_height)
+        let frags: Vec<TextFragment> = []
+        if line_text != "" {
+            frags.push(TextFragment {
+                text: move line_text,
+                rect: line_rect,
+                font_size: config.font_size,
+                baseline: base_off,
+                node_id: node_id,
+            })
+        }
+        out.push(LineFragment {
+            rect: line_rect,
+            baseline: base_off,
+            fragments: move frags,
+        })
+        y += config.line_height
+    }
+    out
+}
+
+/// Computes `(min_content_width, max_content_width)` of `text` for intrinsic sizing.
+pub fn measure_intrinsic_text(
+    text: str,
+    font_size: f32,
+    letter_spacing: f32,
+    ws: vein_css.WhiteSpace,
+    ahem: bool,
+) -> (f32, f32) {
+    let norm = normalize_whitespace(text, ws)
+    let preserve = ws is .Pre | .PreWrap | .BreakSpaces
+    let allow_wrap = ws is .Normal | .PreWrap | .PreLine | .BreakSpaces
+    let hard_lines = split_hard_lines(norm)
+    let max_w: f32 = 0.0
+    let min_w: f32 = 0.0
+
+    for hi in 0..hard_lines.len() {
+        let line = if preserve { hard_lines[hi].clone() } else { trim_ascii_spaces(hard_lines[hi]) }
+        let lw = measure_text_width(line, font_size, letter_spacing, ahem)
+        if lw > max_w {
+            max_w = lw
+        }
+        if !allow_wrap {
+            if lw > min_w {
+                min_w = lw
+            }
+        } else {
+            let bytes: [u8] = line
+            let n = bytes.len()
+            let i: u64 = 0
+            while i < n {
+                while i < n && bytes[i] == 32u8 {
+                    i += 1
+                }
+                let start = i
+                while i < n && bytes[i] != 32u8 {
+                    i += 1
+                }
+                if i > start {
+                    let sl: view str = line[start..i]
+                    let ww = measure_text_width(sl, font_size, letter_spacing, ahem)
+                    if ww > min_w {
+                        min_w = ww
+                    }
+                }
+            }
+        }
+    }
+    (min_w, max_w)
+}

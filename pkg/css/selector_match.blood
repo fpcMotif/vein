@@ -1,0 +1,654 @@
+/// Fast right-to-left Selectors Level 4 matcher over `vein_dom.DomArena`,
+/// plus `query_selector`, `query_selector_all`, `matches_selector`, and
+/// `closest_element` DOM query APIs.
+namespace vein_css
+
+/// Optional dynamic element interaction states (`:hover`, `:focus`, `:active`, `:target`).
+@derive(Copy, Eq, Show)
+pub struct ElementState {
+    pub hovered: Option<vein_dom.NodeId>
+    pub focused: Option<vein_dom.NodeId>
+    pub active: Option<vein_dom.NodeId>
+    pub target: Option<vein_dom.NodeId>
+}
+
+pub fn ElementState.empty() -> ElementState {
+    ElementState {
+        hovered: .None
+        focused: .None
+        active: .None
+        target: .None
+    }
+}
+
+priv fn is_self_or_ancestor(dom: vein_dom.DomArena, ancestor: vein_dom.NodeId, node: vein_dom.NodeId) -> bool {
+    let cur: Option<vein_dom.NodeId> = .Some(node)
+    while cur is .Some(id) {
+        if id == ancestor {
+            return true
+        }
+        cur = dom.parent(id)
+    }
+    false
+}
+
+/// Checks whether `val` matches attribute selector `(op, target, case_insensitive)`.
+priv fn match_attr_value(val: str, op: AttrOp, target: str, ci: bool) -> bool {
+    match op {
+        AttrOp.Exists => true
+        AttrOp.Exact => {
+            if ci { vein_core.ascii_eq_ignore_case(val, target) } else { val == target }
+        }
+        AttrOp.Includes => {
+            if target.len() == 0 {
+                return false
+            }
+            // Whitespace-separated word list
+            let vb: [u8] = val
+            let i: u64 = 0
+            while i < vb.len() {
+                while i < vb.len() && (vb[i] == 32 || vb[i] == 9 || vb[i] == 10 || vb[i] == 12 || vb[i] == 13) {
+                    i += 1
+                }
+                let start = i
+                while i < vb.len() && vb[i] != 32 && vb[i] != 9 && vb[i] != 10 && vb[i] != 12 && vb[i] != 13 {
+                    i += 1
+                }
+                if i > start {
+                    let word: view str = val[start..i]
+                    let ok = if ci {
+                        vein_core.ascii_eq_ignore_case(word, target)
+                    } else {
+                        word == target
+                    }
+                    if ok {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        AttrOp.DashMatch => {
+            let vb: [u8] = val
+            let tb: [u8] = target
+            if vb.len() < tb.len() {
+                return false
+            }
+            let prefix: view str = val[0..tb.len()]
+            let prefix_ok = if ci {
+                vein_core.ascii_eq_ignore_case(prefix, target)
+            } else {
+                prefix == target
+            }
+            if !prefix_ok {
+                return false
+            }
+            vb.len() == tb.len() || vb[tb.len()] == 45 // '-'
+        }
+        AttrOp.Prefix => {
+            let vb: [u8] = val
+            let tb: [u8] = target
+            if tb.len() == 0 || vb.len() < tb.len() {
+                return false
+            }
+            let prefix: view str = val[0..tb.len()]
+            if ci { vein_core.ascii_eq_ignore_case(prefix, target) } else { prefix == target }
+        }
+        AttrOp.Suffix => {
+            let vb: [u8] = val
+            let tb: [u8] = target
+            if tb.len() == 0 || vb.len() < tb.len() {
+                return false
+            }
+            let suffix: view str = val[(vb.len() - tb.len())..vb.len()]
+            if ci { vein_core.ascii_eq_ignore_case(suffix, target) } else { suffix == target }
+        }
+        AttrOp.Substring => {
+            let vb: [u8] = val
+            let tb: [u8] = target
+            if tb.len() == 0 || vb.len() < tb.len() {
+                return false
+            }
+            let limit = vb.len() - tb.len()
+            for start in 0..(limit + 1) {
+                let sub: view str = val[start..(start + tb.len())]
+                let ok = if ci {
+                    vein_core.ascii_eq_ignore_case(sub, target)
+                } else {
+                    sub == target
+                }
+                if ok {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Checks if element `id` has no element children and no non-empty text children.
+priv fn is_empty_element(dom: vein_dom.DomArena, id: vein_dom.NodeId) -> bool {
+    let child = dom.first_child(id)
+    while child is .Some(cid) {
+        if dom.is_element(cid) {
+            return false
+        }
+        if dom.is_text(cid) {
+            if dom.text_data(cid) is .Some(txt) {
+                if txt.len() > 0 {
+                    return false
+                }
+            }
+        }
+        child = dom.next_sibling(cid)
+    }
+    true
+}
+
+/// Counts 1-based sibling index of `id` among element siblings (optionally filtered by `of_list` or tag).
+priv fn nth_child_index(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    from_end: bool,
+    of_list: [ComplexSelector],
+    state: ElementState
+) -> i32 {
+    if of_list.len() > 0 && !matches_any_complex(dom, id, of_list, state) {
+        return 0
+    }
+    let idx: i32 = 1
+    let cur = if from_end { dom.next_element_sibling(id) } else { dom.prev_element_sibling(id) }
+    while cur is .Some(sib) {
+        if of_list.len() == 0 || matches_any_complex(dom, sib, of_list, state) {
+            idx += 1
+        }
+        cur = if from_end { dom.next_element_sibling(sib) } else { dom.prev_element_sibling(sib) }
+    }
+    idx
+}
+
+priv fn nth_of_type_index(dom: vein_dom.DomArena, id: vein_dom.NodeId, from_end: bool) -> i32 {
+    let .Some(my_atom) = dom.tag_atom(id) else { return 0 }
+    let idx: i32 = 1
+    let cur = if from_end { dom.next_element_sibling(id) } else { dom.prev_element_sibling(id) }
+    while cur is .Some(sib) {
+        if dom.tag_atom(sib) is .Some(sa) {
+            if sa == my_atom {
+                idx += 1
+            }
+        }
+        cur = if from_end { dom.next_element_sibling(sib) } else { dom.prev_element_sibling(sib) }
+    }
+    idx
+}
+
+priv fn has_sibling_of_same_type(dom: vein_dom.DomArena, id: vein_dom.NodeId, forward: bool) -> bool {
+    let .Some(my_atom) = dom.tag_atom(id) else { return false }
+    let cur = if forward { dom.next_element_sibling(id) } else { dom.prev_element_sibling(id) }
+    while cur is .Some(sib) {
+        if dom.tag_atom(sib) is .Some(sa) {
+            if sa == my_atom {
+                return true
+            }
+        }
+        cur = if forward { dom.next_element_sibling(sib) } else { dom.prev_element_sibling(sib) }
+    }
+    false
+}
+
+/// Evaluates `:has(rel_sel)` anchored at `anchor`.
+priv fn matches_relative_selector(
+    dom: vein_dom.DomArena,
+    anchor: vein_dom.NodeId,
+    rel: RelativeSelector,
+    state: ElementState
+) -> bool {
+    match rel.leading {
+        Combinator.Child => {
+            let child = dom.first_element_child(anchor)
+            while child is .Some(cid) {
+                if matches_complex_anchored(dom, cid, rel.selector, .Some(anchor), Combinator.Child, state) {
+                    return true
+                }
+                child = dom.next_element_sibling(cid)
+            }
+            false
+        }
+        Combinator.Descendant => {
+            // Iterative subtree walk under `anchor`
+            let stack: Vec<vein_dom.NodeId> = Vec.new()
+            let child = dom.first_element_child(anchor)
+            while child is .Some(cid) {
+                stack.push(cid)
+                child = dom.next_element_sibling(cid)
+            }
+            while stack.len() > 0 {
+                let popped: Option<vein_dom.NodeId> = try stack.pop()
+                let .Some(cur) = popped else { break }
+                if matches_complex_anchored(dom, cur, rel.selector, .Some(anchor), Combinator.Descendant, state) {
+                    return true
+                }
+                let ch = dom.first_element_child(cur)
+                while ch is .Some(cid) {
+                    stack.push(cid)
+                    ch = dom.next_element_sibling(cid)
+                }
+            }
+            false
+        }
+        Combinator.NextSibling => {
+            if dom.next_element_sibling(anchor) is .Some(sib) {
+                return matches_complex_anchored(dom, sib, rel.selector, .Some(anchor), Combinator.NextSibling, state)
+            }
+            false
+        }
+        Combinator.SubsequentSibling => {
+            let sib = dom.next_element_sibling(anchor)
+            while sib is .Some(sid) {
+                if matches_complex_anchored(dom, sid, rel.selector, .Some(anchor), Combinator.SubsequentSibling, state) {
+                    return true
+                }
+                sib = dom.next_element_sibling(sid)
+            }
+            false
+        }
+    }
+}
+
+/// Matches a complex selector right-to-left, requiring the leftmost compound to
+/// satisfy `leading_comb` from `anchor` when `anchor` is `.Some(...)`.
+priv fn matches_complex_anchored(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    sel: ComplexSelector,
+    anchor: Option<vein_dom.NodeId>,
+    leading_comb: Combinator,
+    state: ElementState
+) -> bool {
+    if sel.compounds.len() == 0 {
+        return false
+    }
+    let last_idx = sel.compounds.len() - 1
+    match_complex_at(dom, id, sel, last_idx, anchor, leading_comb, state)
+}
+
+priv fn match_complex_at(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    sel: ComplexSelector,
+    comp_idx: u64,
+    anchor: Option<vein_dom.NodeId>,
+    leading_comb: Combinator,
+    state: ElementState
+) -> bool {
+    if !matches_compound(dom, id, sel.compounds[comp_idx], state) {
+        return false
+    }
+    if comp_idx == 0 {
+        // Reached leftmost compound; verify anchor constraint if inside `:has(...)`.
+        if anchor is .Some(anc) {
+            return match leading_comb {
+                Combinator.Child => dom.parent(id) == .Some(anc)
+                Combinator.Descendant => {
+                    let p = dom.parent(id)
+                    while p is .Some(pid) {
+                        if pid == anc { return true }
+                        p = dom.parent(pid)
+                    }
+                    false
+                }
+                Combinator.NextSibling => dom.prev_element_sibling(id) == .Some(anc)
+                Combinator.SubsequentSibling => {
+                    let s = dom.prev_element_sibling(id)
+                    while s is .Some(sid) {
+                        if sid == anc { return true }
+                        s = dom.prev_element_sibling(sid)
+                    }
+                    false
+                }
+            }
+        }
+        return true
+    }
+
+    let comb = sel.combinators[comp_idx - 1]
+    match comb {
+        Combinator.Child => {
+            let .Some(parent_id) = dom.parent(id) else { return false }
+            if !dom.is_element(parent_id) {
+                return false
+            }
+            match_complex_at(dom, parent_id, sel, comp_idx - 1, anchor, leading_comb, state)
+        }
+        Combinator.Descendant => {
+            let cur = dom.parent(id)
+            while cur is .Some(anc_id) {
+                if dom.is_element(anc_id) {
+                    if match_complex_at(dom, anc_id, sel, comp_idx - 1, anchor, leading_comb, state) {
+                        return true
+                    }
+                }
+                cur = dom.parent(anc_id)
+            }
+            false
+        }
+        Combinator.NextSibling => {
+            let .Some(prev_id) = dom.prev_element_sibling(id) else { return false }
+            match_complex_at(dom, prev_id, sel, comp_idx - 1, anchor, leading_comb, state)
+        }
+        Combinator.SubsequentSibling => {
+            let cur = dom.prev_element_sibling(id)
+            while cur is .Some(sib_id) {
+                if match_complex_at(dom, sib_id, sel, comp_idx - 1, anchor, leading_comb, state) {
+                    return true
+                }
+                cur = dom.prev_element_sibling(sib_id)
+            }
+            false
+        }
+    }
+}
+
+priv fn matches_pseudo_class(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    pc: PseudoClass,
+    state: ElementState
+) -> bool {
+    match pc {
+        PseudoClass.FirstChild => dom.prev_element_sibling(id) is .None
+        PseudoClass.LastChild => dom.next_element_sibling(id) is .None
+        PseudoClass.OnlyChild => (dom.prev_element_sibling(id) is .None) && (dom.next_element_sibling(id) is .None)
+        PseudoClass.FirstOfType => !has_sibling_of_same_type(dom, id, false)
+        PseudoClass.LastOfType => !has_sibling_of_same_type(dom, id, true)
+        PseudoClass.OnlyOfType => !has_sibling_of_same_type(dom, id, false) && !has_sibling_of_same_type(dom, id, true)
+        PseudoClass.Empty => is_empty_element(dom, id)
+        PseudoClass.Root => {
+            if dom.parent(id) is .Some(pid) {
+                return dom.is_document(pid)
+            }
+            false
+        }
+        PseudoClass.NthChild { anb, of_list } => {
+            let idx = nth_child_index(dom, id, false, of_list.view_of(), state)
+            anb.matches(idx)
+        }
+        PseudoClass.NthLastChild { anb, of_list } => {
+            let idx = nth_child_index(dom, id, true, of_list.view_of(), state)
+            anb.matches(idx)
+        }
+        PseudoClass.NthOfType(anb) => {
+            let idx = nth_of_type_index(dom, id, false)
+            anb.matches(idx)
+        }
+        PseudoClass.NthLastOfType(anb) => {
+            let idx = nth_of_type_index(dom, id, true)
+            anb.matches(idx)
+        }
+        PseudoClass.Not(list) => !matches_any_complex(dom, id, list.view_of(), state)
+        PseudoClass.Is(list) => matches_any_complex(dom, id, list.view_of(), state)
+        PseudoClass.Where(list) => matches_any_complex(dom, id, list.view_of(), state)
+        PseudoClass.Has(rels) => {
+            for i in 0..rels.len() {
+                if matches_relative_selector(dom, id, rels[i], state) {
+                    return true
+                }
+            }
+            false
+        }
+        PseudoClass.Hover => {
+            if state.hovered is .Some(hid) { is_self_or_ancestor(dom, id, hid) } else { false }
+        }
+        PseudoClass.Focus => state.focused == .Some(id)
+        PseudoClass.FocusVisible => state.focused == .Some(id)
+        PseudoClass.FocusWithin => {
+            if state.focused is .Some(fid) { is_self_or_ancestor(dom, id, fid) } else { false }
+        }
+        PseudoClass.Active => {
+            if state.active is .Some(aid) { is_self_or_ancestor(dom, id, aid) } else { false }
+        }
+        PseudoClass.Target => state.target == .Some(id)
+        PseudoClass.Visited => false
+        PseudoClass.Link | PseudoClass.AnyLink => {
+            if dom.tag_name(id) is .Some(tag) {
+                let is_link_tag = vein_core.ascii_eq_ignore_case(tag, "a")
+                    || vein_core.ascii_eq_ignore_case(tag, "area")
+                return is_link_tag && dom.has_attr(id, "href")
+            }
+            false
+        }
+        PseudoClass.Checked => dom.has_attr(id, "checked") || dom.has_attr(id, "selected")
+        PseudoClass.Indeterminate => false
+        PseudoClass.Disabled => dom.has_attr(id, "disabled")
+        PseudoClass.Enabled => {
+            if dom.tag_name(id) is .Some(tag) {
+                let form_ctrl = vein_core.ascii_eq_ignore_case(tag, "button")
+                    || vein_core.ascii_eq_ignore_case(tag, "input")
+                    || vein_core.ascii_eq_ignore_case(tag, "select")
+                    || vein_core.ascii_eq_ignore_case(tag, "textarea")
+                    || vein_core.ascii_eq_ignore_case(tag, "option")
+                    || vein_core.ascii_eq_ignore_case(tag, "fieldset")
+                return form_ctrl && !dom.has_attr(id, "disabled")
+            }
+            false
+        }
+        PseudoClass.Required => dom.has_attr(id, "required")
+        PseudoClass.Optional => !dom.has_attr(id, "required")
+        PseudoClass.ReadOnly => dom.has_attr(id, "readonly") || dom.has_attr(id, "disabled")
+        PseudoClass.ReadWrite => !dom.has_attr(id, "readonly") && !dom.has_attr(id, "disabled")
+        PseudoClass.Lang(lang_target) => {
+            let cur: Option<vein_dom.NodeId> = .Some(id)
+            while cur is .Some(nid) {
+                if dom.get_attr(nid, "lang") is .Some(lv) {
+                    return match_attr_value(lv, AttrOp.DashMatch, lang_target, true)
+                }
+                cur = dom.parent(nid)
+            }
+            false
+        }
+    }
+}
+
+priv fn matches_simple(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    simple: SimpleSelector,
+    state: ElementState
+) -> bool {
+    match simple {
+        SimpleSelector.Universal => true
+        SimpleSelector.Type(want_tag) => {
+            if dom.tag_name(id) is .Some(actual) {
+                return vein_core.ascii_eq_ignore_case(actual, want_tag)
+            }
+            false
+        }
+        SimpleSelector.Id(want_id) => {
+            if dom.get_id(id) is .Some(actual_id) {
+                return actual_id == want_id
+            }
+            false
+        }
+        SimpleSelector.Class(want_cls) => dom.has_class(id, want_cls)
+        SimpleSelector.Attr { name, op, value, case_mode } => {
+            let .Some(actual_val) = dom.get_attr(id, name) else { return false }
+            let ci = match case_mode {
+                AttrCase.CaseInsensitive => true
+                AttrCase.CaseSensitive => false
+                AttrCase.Default => false
+            }
+            match_attr_value(actual_val, op, value, ci)
+        }
+        SimpleSelector.PseudoClass(pc) => matches_pseudo_class(dom, id, pc, state)
+        // Pseudo-elements match on the originating element during rule matching;
+        // DOM `query_selector` filters out selectors with pseudo-elements.
+        SimpleSelector.PseudoElement(_) => true
+    }
+}
+
+/// Checks whether DOM element `id` matches a single `CompoundSelector`.
+pub fn matches_compound(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    cs: CompoundSelector,
+    state: ElementState
+) -> bool {
+    if !dom.is_element(id) {
+        return false
+    }
+    for i in 0..cs.simple.len() {
+        if !matches_simple(dom, id, cs.simple[i], state) {
+            return false
+        }
+    }
+    true
+}
+
+/// Right-to-left matcher for a single `ComplexSelector` on element `id`.
+pub fn matches_complex_selector(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    sel: ComplexSelector,
+    state: ElementState
+) -> bool {
+    if !dom.is_element(id) || sel.compounds.len() == 0 {
+        return false
+    }
+    let last_idx = sel.compounds.len() - 1
+    match_complex_at(dom, id, sel, last_idx, .None, Combinator.Descendant, state)
+}
+
+priv fn matches_any_complex(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    list: [ComplexSelector],
+    state: ElementState
+) -> bool {
+    for i in 0..list.len() {
+        if matches_complex_selector(dom, id, list[i], state) {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether element `id` matches any selector in `list` (ignoring pseudo-element rules).
+pub fn matches_selector_list(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    list: SelectorList,
+    state: ElementState
+) -> bool {
+    for i in 0..list.selectors.len() {
+        let sel = list.selectors[i]
+        if sel.pseudo_element() is .Some(_) {
+            continue
+        }
+        if matches_complex_selector(dom, id, sel, state) {
+            return true
+        }
+    }
+    false
+}
+
+/// `Element.matches(selector)` convenience helper.
+pub fn matches_selector(dom: vein_dom.DomArena, id: vein_dom.NodeId, selector_str: str) -> bool {
+    let .Some(list) = parse_selector_list(selector_str) else { return false }
+    matches_selector_list(dom, id, list, ElementState.empty())
+}
+
+/// `Element.closest(selector)` convenience helper (walks `id` up to root).
+pub fn closest_element(
+    dom: vein_dom.DomArena,
+    id: vein_dom.NodeId,
+    selector_str: str
+) -> Option<vein_dom.NodeId> {
+    let .Some(list) = parse_selector_list(selector_str) else { return .None }
+    let state = ElementState.empty()
+    let cur: Option<vein_dom.NodeId> = .Some(id)
+    while cur is .Some(nid) {
+        if dom.is_element(nid) && matches_selector_list(dom, nid, list, state) {
+            return .Some(nid)
+        }
+        cur = dom.parent(nid)
+    }
+    .None
+}
+
+/// `ParentNode.querySelector(selector)` — returns the first descendant element
+/// of `root` in document tree order matching `selector_str`.
+pub fn query_selector(
+    dom: vein_dom.DomArena,
+    root: vein_dom.NodeId,
+    selector_str: str
+) -> Option<vein_dom.NodeId> {
+    let .Some(list) = parse_selector_list(selector_str) else { return .None }
+    query_selector_parsed(dom, root, list, ElementState.empty())
+}
+
+pub fn query_selector_parsed(
+    dom: vein_dom.DomArena,
+    root: vein_dom.NodeId,
+    list: SelectorList,
+    state: ElementState
+) -> Option<vein_dom.NodeId> {
+    // Iterative pre-order DFS over descendants of `root`.
+    let stack: Vec<vein_dom.NodeId> = Vec.new()
+    let ch = dom.last_child(root)
+    while ch is .Some(cid) {
+        stack.push(cid)
+        ch = dom.prev_sibling(cid)
+    }
+    while stack.len() > 0 {
+        let popped: Option<vein_dom.NodeId> = try stack.pop()
+        let .Some(cur) = popped else { break }
+        if dom.is_element(cur) && matches_selector_list(dom, cur, list, state) {
+            return .Some(cur)
+        }
+        let child = dom.last_child(cur)
+        while child is .Some(cid) {
+            stack.push(cid)
+            child = dom.prev_sibling(cid)
+        }
+    }
+    .None
+}
+
+/// `ParentNode.querySelectorAll(selector)` — returns all descendant elements of
+/// `root` in document tree order matching `selector_str`.
+pub fn query_selector_all(
+    dom: vein_dom.DomArena,
+    root: vein_dom.NodeId,
+    selector_str: str
+) -> Vec<vein_dom.NodeId> {
+    let .Some(list) = parse_selector_list(selector_str) else { return Vec.new() }
+    query_selector_all_parsed(dom, root, list, ElementState.empty())
+}
+
+pub fn query_selector_all_parsed(
+    dom: vein_dom.DomArena,
+    root: vein_dom.NodeId,
+    list: SelectorList,
+    state: ElementState
+) -> Vec<vein_dom.NodeId> {
+    let out: Vec<vein_dom.NodeId> = Vec.new()
+    let stack: Vec<vein_dom.NodeId> = Vec.new()
+    let ch = dom.last_child(root)
+    while ch is .Some(cid) {
+        stack.push(cid)
+        ch = dom.prev_sibling(cid)
+    }
+    while stack.len() > 0 {
+        let popped: Option<vein_dom.NodeId> = try stack.pop()
+        let .Some(cur) = popped else { break }
+        if dom.is_element(cur) && matches_selector_list(dom, cur, list, state) {
+            out.push(cur)
+        }
+        let child = dom.last_child(cur)
+        while child is .Some(cid) {
+            stack.push(cid)
+            child = dom.prev_sibling(cid)
+        }
+    }
+    out
+}

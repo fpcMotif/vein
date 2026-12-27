@@ -1,0 +1,736 @@
+/// Full W3C CSS Flexible Box Layout Level 1 (§9) engine:
+/// `row`/`row-reverse`/`column`/`column-reverse`, `nowrap`/`wrap`/`wrap-reverse`,
+/// `order` sorting, flex-basis & content sizing, multi-line wrapping, §9.7 grow/shrink
+/// freezing & min/max clamping loop, auto margins, `justify-content`, `align-items`,
+/// `align-self`, `align-content`, and `row-gap`/`column-gap`.
+namespace vein_layout
+
+@derive(Eq, Show)
+priv struct FlexItemState {
+    box_id: BoxId
+    order: i32
+    source_idx: u64
+    flex_grow: f32
+    flex_shrink: f32
+    base_main: f32       // inner content flex base size
+    hypo_main: f32       // inner content hypothetical main size
+    target_main: f32     // inner content resolved main size
+    min_main: f32        // inner content min clamp
+    max_main: f32        // inner content max clamp (1e9 if none)
+    chrome_main: f32     // padding + border along main axis
+    chrome_cross: f32    // padding + border along cross axis
+    margin_main_start: f32
+    margin_main_end: f32
+    margin_cross_start: f32
+    margin_cross_end: f32
+    auto_main_start: bool
+    auto_main_end: bool
+    auto_cross_start: bool
+    auto_cross_end: bool
+    frozen: bool
+    cross_size: f32      // outer border-box cross size (excluding margin)
+    outer_cross: f32     // margin-box cross size
+}
+
+@derive(Copy, Eq, Show)
+priv struct FlexLine {
+    start_idx: u64
+    end_idx: u64
+    cross_size: f32
+}
+
+/// Resolves an item's effective cross alignment (`align-self` overriding container `align-items`).
+priv fn effective_align(container_align: vein_css.AlignItems, item_self: vein_css.AlignSelf) -> vein_css.AlignItems {
+    match item_self {
+        .Auto => container_align
+        .Stretch => .Stretch
+        .FlexStart => .FlexStart
+        .FlexEnd => .FlexEnd
+        .Center => .Center
+        .Baseline => .Baseline
+        .Start => .Start
+        .End => .End
+    }
+}
+
+/// Runs W3C Flexbox §9 on `box_id` and returns its `BlockOutcome` to the enclosing BFC.
+priv fn layout_flex_container(
+    mut tree: LayoutTree,
+    box_id: BoxId,
+    ctx: LayoutCtx,
+    mut parent_abs: Vec<PendingAbsPos>,
+) -> BlockOutcome {
+    let idx = box_id.raw.to_u64()
+    let css = tree.boxes[idx].style.css.clone()
+    let pad = resolve_padding_edges(css.padding, ctx.cb_w)
+    let border = resolve_border_edges(css)
+    let margin = resolve_margin_edges(css.margin, ctx.cb_w)
+
+    // 1. Resolve container outer width & horizontal auto margins.
+    let ml_auto = css.margin.left.is_auto()
+    let mr_auto = css.margin.right.is_auto()
+    let content_w: f32 = 0.0
+    if ctx.forced_content_w is .Some(fw) {
+        content_w = f32_max(0.0, fw)
+    } else if resolve_len_checked(css.width, ctx.cb_w, true) is .Some(sw) {
+        content_w = clamp_content_width(specified_to_content_w(sw, css.box_sizing, pad, border), css, ctx.cb_w, pad, border)
+        let rem = ctx.cb_w - (content_w + pad.horizontal() + border.horizontal() + margin.horizontal())
+        if !ctx.shrink_to_fit {
+            if ml_auto && mr_auto {
+                let half = f32_max(0.0, rem) * 0.5
+                margin.left = half
+                margin.right = half
+            } else if ml_auto {
+                margin.left = f32_max(0.0, rem)
+            } else if mr_auto {
+                margin.right = f32_max(0.0, rem)
+            }
+        }
+    } else if ctx.shrink_to_fit {
+        let intr = measure_intrinsic_width(tree, box_id, ctx.cb_w)
+        let avail_border = f32_max(0.0, ctx.cb_w - margin.horizontal())
+        let chosen = f32_min(f32_max(intr.0, avail_border), intr.1)
+        content_w = clamp_content_width(f32_max(0.0, chosen - pad.horizontal() - border.horizontal()), css, ctx.cb_w, pad, border)
+    } else {
+        content_w = clamp_content_width(
+            f32_max(0.0, ctx.cb_w - margin.horizontal() - pad.horizontal() - border.horizontal()),
+            css,
+            ctx.cb_w,
+            pad,
+            border,
+        )
+    }
+
+    let definite_h: Option<f32> = if ctx.forced_content_h is .Some(fh) {
+        .Some(f32_max(0.0, fh))
+    } else if resolve_len_checked(css.height, ctx.cb_h, ctx.cb_h_definite) is .Some(sh) {
+        .Some(clamp_content_height(specified_to_content_h(sh, css.box_sizing, pad, border), css, ctx.cb_h, ctx.cb_h_definite, pad, border))
+    } else {
+        .None
+    }
+
+    let border_x = ctx.origin_x + margin.left
+    let border_y = ctx.origin_y
+    let content_x = border_x + border.left + pad.left
+    let content_y = border_y + border.top + pad.top
+
+    tree.boxes[idx].padding = pad
+    tree.boxes[idx].border = border
+    tree.boxes[idx].margin = margin
+    tree.boxes[idx].content_rect = vein_core.Rect.new(content_x, content_y, content_w, definite_h ?? 0.0)
+
+    let is_pos_cb = !(css.position is .Static)
+    let my_pos_cb = if is_pos_cb {
+        vein_core.Rect.new(border_x + border.left, border_y + border.top, content_w + pad.horizontal(), (definite_h ?? 0.0) + pad.vertical())
+    } else {
+        ctx.pos_cb
+    }
+
+    let is_row = css.flex_direction is .Row | .RowReverse
+    let is_reverse = css.flex_direction is .RowReverse | .ColumnReverse
+    let is_wrap_reverse = css.flex_wrap is .WrapReverse
+    let container_main: f32 = if is_row { content_w } else { definite_h ?? 0.0 }
+    let container_main_definite = is_row || definite_h is .Some(_)
+    let row_gap = f32_max(0.0, css.row_gap.resolve_or(definite_h ?? ctx.cb_h, 0.0))
+    let col_gap = f32_max(0.0, css.column_gap.resolve_or(content_w, 0.0))
+    let main_gap = if is_row { col_gap } else { row_gap }
+    let cross_gap = if is_row { row_gap } else { col_gap }
+
+    // 2. Collect in-flow flex items and defer out-of-flow absolute/fixed children.
+    let items: Vec<FlexItemState> = []
+    let local_abs: Vec<PendingAbsPos> = []
+    let children = tree.boxes[idx].children.clone()
+
+    for ci in 0..children.len() {
+        let cid = children[ci]
+        let c_idx = cid.raw.to_u64()
+        if tree.boxes[c_idx].is_out_of_flow() {
+            let rec = PendingAbsPos {
+                box_id: cid,
+                static_x: content_x,
+                static_y: content_y,
+                is_fixed: tree.boxes[c_idx].style.css.position is .Fixed,
+            }
+            if is_pos_cb && !rec.is_fixed { local_abs.push(rec) } else { parent_abs.push(rec) }
+            continue
+        }
+
+        // Flex items always establish an independent BFC.
+        if tree.boxes[c_idx].fc is .None {
+            tree.boxes[c_idx].fc = .Bfc
+        }
+
+        let icss = tree.boxes[c_idx].style.css.clone()
+        let ipad = resolve_padding_edges(icss.padding, content_w)
+        let iborder = resolve_border_edges(icss)
+        let imargin = resolve_margin_edges(icss.margin, content_w)
+        let chrome_main = if is_row { ipad.horizontal() + iborder.horizontal() } else { ipad.vertical() + iborder.vertical() }
+        let chrome_cross = if is_row { ipad.vertical() + iborder.vertical() } else { ipad.horizontal() + iborder.horizontal() }
+
+        let main_ref = if is_row { content_w } else { definite_h ?? 0.0 }
+        let main_ref_def = if is_row { true } else { definite_h is .Some(_) }
+
+        // Determine flex base size (content-box along main axis).
+        let base_main: f32 = 0.0
+        let basis_lv = icss.flex_basis
+        if resolve_len_checked(basis_lv, main_ref, main_ref_def) is .Some(bval) {
+            base_main = if is_row {
+                specified_to_content_w(bval, icss.box_sizing, ipad, iborder)
+            } else {
+                specified_to_content_h(bval, icss.box_sizing, ipad, iborder)
+            }
+        } else {
+            let main_dim_lv = if is_row { icss.width } else { icss.height }
+            if resolve_len_checked(main_dim_lv, main_ref, main_ref_def) is .Some(dval) {
+                base_main = if is_row {
+                    specified_to_content_w(dval, icss.box_sizing, ipad, iborder)
+                } else {
+                    specified_to_content_h(dval, icss.box_sizing, ipad, iborder)
+                }
+            } else if is_row {
+                let intr = measure_intrinsic_width(tree, cid, content_w)
+                base_main = f32_max(0.0, intr.1 - chrome_main)
+            } else {
+                // Measure column item's natural content height by laying it out provisionally.
+                let probe_ctx = LayoutCtx {
+                    cb_w: content_w,
+                    cb_h: definite_h ?? ctx.cb_h,
+                    cb_h_definite: definite_h is .Some(_),
+                    origin_x: content_x,
+                    origin_y: content_y,
+                    pos_cb: my_pos_cb,
+                    fixed_cb: ctx.fixed_cb,
+                    forced_content_w: .None,
+                    forced_content_h: .None,
+                    shrink_to_fit: false,
+                    suppress_parent_margin_collapse: true,
+                }
+                let dummy_f = FloatContext.new()
+                let dummy_a: Vec<PendingAbsPos> = []
+                let _ = layout_box_dispatch(mut tree, cid, probe_ctx, mut dummy_f, mut dummy_a)
+                base_main = tree.boxes[c_idx].content_rect.h
+            }
+        }
+
+        // Resolve min / max main clamps (content-box).
+        let min_main: f32 = 0.0
+        let max_main: f32 = 1000000000.0
+        let min_lv = if is_row { icss.min_width } else { icss.min_height }
+        let max_lv = if is_row { icss.max_width } else { icss.max_height }
+        if resolve_len_checked(min_lv, main_ref, main_ref_def) is .Some(mn) {
+            min_main = if is_row { specified_to_content_w(mn, icss.box_sizing, ipad, iborder) } else { specified_to_content_h(mn, icss.box_sizing, ipad, iborder) }
+        }
+        if resolve_len_checked(max_lv, main_ref, main_ref_def) is .Some(mx) {
+            max_main = if is_row { specified_to_content_w(mx, icss.box_sizing, ipad, iborder) } else { specified_to_content_h(mx, icss.box_sizing, ipad, iborder) }
+        }
+        if max_main < min_main {
+            max_main = min_main
+        }
+        let hypo_main = f32_clamp(base_main, min_main, max_main)
+
+        items.push(FlexItemState {
+            box_id: cid,
+            order: icss.order,
+            source_idx: ci,
+            flex_grow: f32_max(0.0, icss.flex_grow),
+            flex_shrink: f32_max(0.0, icss.flex_shrink),
+            base_main: base_main,
+            hypo_main: hypo_main,
+            target_main: hypo_main,
+            min_main: min_main,
+            max_main: max_main,
+            chrome_main: chrome_main,
+            chrome_cross: chrome_cross,
+            margin_main_start: if is_row { imargin.left } else { imargin.top },
+            margin_main_end: if is_row { imargin.right } else { imargin.bottom },
+            margin_cross_start: if is_row { imargin.top } else { imargin.left },
+            margin_cross_end: if is_row { imargin.bottom } else { imargin.right },
+            auto_main_start: if is_row { icss.margin.left.is_auto() } else { icss.margin.top.is_auto() },
+            auto_main_end: if is_row { icss.margin.right.is_auto() } else { icss.margin.bottom.is_auto() },
+            auto_cross_start: if is_row { icss.margin.top.is_auto() } else { icss.margin.left.is_auto() },
+            auto_cross_end: if is_row { icss.margin.bottom.is_auto() } else { icss.margin.right.is_auto() },
+            frozen: false,
+            cross_size: 0.0,
+            outer_cross: 0.0,
+        })
+    }
+
+    // Stable sort by CSS `order` (tie-breaking on DOM `source_idx`).
+    items.sort_by { a, b =>
+        if a.order < b.order {
+            .Less
+        } else if a.order > b.order {
+            .Greater
+        } else if a.source_idx < b.source_idx {
+            .Less
+        } else if a.source_idx > b.source_idx {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    // 3. Collect flex items into lines (§9.3).
+    let lines: Vec<FlexLine> = []
+    if items.len() > 0 {
+        let do_wrap = !(css.flex_wrap is .NoWrap) && container_main_definite
+        let line_start: u64 = 0
+        let line_used: f32 = 0.0
+        for i in 0..items.len() {
+            let item_outer = items[i].hypo_main + items[i].chrome_main + items[i].margin_main_start + items[i].margin_main_end
+            let gap_add = if i > line_start { main_gap } else { 0.0 }
+            if do_wrap && i > line_start && line_used + gap_add + item_outer > container_main + 0.001 {
+                lines.push(FlexLine { start_idx: line_start, end_idx: i, cross_size: 0.0 })
+                line_start = i
+                line_used = item_outer
+            } else {
+                line_used += gap_add + item_outer
+            }
+        }
+        lines.push(FlexLine { start_idx: line_start, end_idx: items.len(), cross_size: 0.0 })
+    }
+
+    // 4. §9.7 Resolve flexible lengths per line (with exact freezing & min/max clamping loop).
+    for li in 0..lines.len() {
+        let start = lines[li].start_idx
+        let end = lines[li].end_idx
+        let count = end - start
+        let total_gaps = if count > 1 { main_gap * (count - 1).to_f32() } else { 0.0 }
+
+        // Sum outer hypothetical sizes to decide grow vs shrink.
+        let sum_hypo_outer: f32 = total_gaps
+        for i in start..end {
+            sum_hypo_outer += items[i].hypo_main + items[i].chrome_main + items[i].margin_main_start + items[i].margin_main_end
+        }
+        let growing = container_main_definite && (container_main >= sum_hypo_outer)
+
+        if !container_main_definite {
+            for i in start..end {
+                items[i].target_main = items[i].hypo_main
+                items[i].frozen = true
+            }
+        } else {
+            // Freeze inflexible items initially.
+            for i in start..end {
+                let inflexible = if growing {
+                    items[i].flex_grow == 0.0 || items[i].base_main > items[i].hypo_main
+                } else {
+                    items[i].flex_shrink == 0.0 || items[i].base_main < items[i].hypo_main
+                }
+                if inflexible {
+                    items[i].target_main = items[i].hypo_main
+                    items[i].frozen = true
+                } else {
+                    items[i].target_main = items[i].base_main
+                    items[i].frozen = false
+                }
+            }
+
+            // Compute initial free space.
+            let init_used: f32 = total_gaps
+            for i in start..end {
+                let sz = if items[i].frozen { items[i].target_main } else { items[i].base_main }
+                init_used += sz + items[i].chrome_main + items[i].margin_main_start + items[i].margin_main_end
+            }
+            let init_free = container_main - init_used
+
+            // Bounded freezing loop (terminates in at most `count + 1` iterations).
+            for _ in 0..(count + 2) {
+                let unfrozen: u64 = 0
+                let sum_factors: f32 = 0.0
+                let sum_scaled_shrink: f32 = 0.0
+                let used: f32 = total_gaps
+
+                for i in start..end {
+                    used += items[i].chrome_main + items[i].margin_main_start + items[i].margin_main_end
+                    if items[i].frozen {
+                        used += items[i].target_main
+                    } else {
+                        unfrozen += 1
+                        used += items[i].base_main
+                        if growing {
+                            sum_factors += items[i].flex_grow
+                        } else {
+                            sum_factors += items[i].flex_shrink
+                            sum_scaled_shrink += items[i].flex_shrink * f32_max(items[i].base_main, 0.0)
+                        }
+                    }
+                }
+                if unfrozen == 0 {
+                    break
+                }
+
+                let rem_free = container_main - used
+                if sum_factors < 1.0 {
+                    let scaled = init_free * sum_factors
+                    if (growing && scaled < rem_free) || (!growing && scaled > rem_free) {
+                        rem_free = scaled
+                    }
+                }
+
+                if rem_free != 0.0 {
+                    if growing && sum_factors > 0.0 {
+                        for i in start..end {
+                            if !items[i].frozen {
+                                items[i].target_main = items[i].base_main + rem_free * (items[i].flex_grow / sum_factors)
+                            }
+                        }
+                    } else if !growing && sum_scaled_shrink > 0.0 {
+                        for i in start..end {
+                            if !items[i].frozen {
+                                let w = items[i].flex_shrink * f32_max(items[i].base_main, 0.0)
+                                items[i].target_main = items[i].base_main + rem_free * (w / sum_scaled_shrink)
+                            }
+                        }
+                    } else if !growing && sum_factors > 0.0 {
+                        for i in start..end {
+                            if !items[i].frozen {
+                                items[i].target_main = items[i].base_main + rem_free * (items[i].flex_shrink / sum_factors)
+                            }
+                        }
+                    }
+                }
+
+                // Clamp min/max and accumulate total violation.
+                let total_viol: f32 = 0.0
+                let viols: Vec<f32> = Vec.with_capacity(count)
+                for i in start..end {
+                    if items[i].frozen {
+                        viols.push(0.0)
+                    } else {
+                        let clamped = f32_clamp(items[i].target_main, items[i].min_main, items[i].max_main)
+                        let v = clamped - items[i].target_main
+                        items[i].target_main = clamped
+                        viols.push(v)
+                        total_viol += v
+                    }
+                }
+
+                if total_viol > -0.001 && total_viol < 0.001 {
+                    for i in start..end { items[i].frozen = true }
+                    break
+                } else if total_viol > 0.0 {
+                    for i in start..end {
+                        if viols[i - start] > 0.001 { items[i].frozen = true }
+                    }
+                } else {
+                    for i in start..end {
+                        if viols[i - start] < -0.001 { items[i].frozen = true }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Lay out each item at its resolved main size to compute line cross sizes (§9.4).
+    let single_line = lines.len() == 1
+    let container_cross_def: Option<f32> = if is_row { definite_h } else { .Some(content_w) }
+
+    for li in 0..lines.len() {
+        let start = lines[li].start_idx
+        let end = lines[li].end_idx
+        let max_cross: f32 = 0.0
+
+        for i in start..end {
+            let cid = items[i].box_id
+            let c_idx = cid.raw.to_u64()
+            let icss = tree.boxes[c_idx].style.css.clone()
+            let align = effective_align(css.align_items, icss.align_self)
+            let can_stretch_cross = (align is .Stretch)
+                && !items[i].auto_cross_start
+                && !items[i].auto_cross_end
+                && (if is_row { icss.height.is_auto() } else { icss.width.is_auto() })
+
+            let forced_w: Option<f32> = if is_row {
+                .Some(items[i].target_main)
+            } else if single_line && can_stretch_cross {
+                let s_w = f32_max(0.0, content_w - items[i].chrome_cross - items[i].margin_cross_start - items[i].margin_cross_end)
+                let ipad = resolve_padding_edges(icss.padding, content_w)
+                let iborder = resolve_border_edges(icss)
+                .Some(clamp_content_width(s_w, icss, content_w, ipad, iborder))
+            } else {
+                .None
+            }
+            let forced_h: Option<f32> = if !is_row {
+                .Some(items[i].target_main)
+            } else if single_line && can_stretch_cross {
+                if container_cross_def is .Some(ch) {
+                    let s_h = f32_max(0.0, ch - items[i].chrome_cross - items[i].margin_cross_start - items[i].margin_cross_end)
+                    let ipad = resolve_padding_edges(icss.padding, content_w)
+                    let iborder = resolve_border_edges(icss)
+                    .Some(clamp_content_height(s_h, icss, ch, true, ipad, iborder))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+
+            let item_ctx = LayoutCtx {
+                cb_w: content_w,
+                cb_h: definite_h ?? ctx.cb_h,
+                cb_h_definite: definite_h is .Some(_),
+                origin_x: content_x,
+                origin_y: content_y,
+                pos_cb: my_pos_cb,
+                fixed_cb: ctx.fixed_cb,
+                forced_content_w: forced_w,
+                forced_content_h: forced_h,
+                shrink_to_fit: !is_row && forced_w is .None,
+                suppress_parent_margin_collapse: true,
+            }
+            let dummy_f = FloatContext.new()
+            let _ = layout_box_dispatch(mut tree, cid, item_ctx, mut dummy_f, mut parent_abs)
+
+            let bb = tree.boxes[c_idx].border_box()
+            let cross = if is_row { bb.h } else { bb.w }
+            let outer_cross = cross + items[i].margin_cross_start + items[i].margin_cross_end
+            items[i].cross_size = cross
+            items[i].outer_cross = outer_cross
+            if outer_cross > max_cross {
+                max_cross = outer_cross
+            }
+        }
+
+        if single_line {
+            if container_cross_def is .Some(cc) {
+                lines[li].cross_size = cc
+            } else {
+                lines[li].cross_size = max_cross
+            }
+        } else {
+            lines[li].cross_size = max_cross
+        }
+    }
+
+    // Compute final container height if `auto`.
+    let total_lines_cross: f32 = 0.0
+    for li in 0..lines.len() {
+        total_lines_cross += lines[li].cross_size
+    }
+    if lines.len() > 1 {
+        total_lines_cross += cross_gap * (lines.len() - 1).to_f32()
+    }
+
+    let final_h: f32 = if definite_h is .Some(dh) {
+        dh
+    } else if is_row {
+        clamp_content_height(total_lines_cross, css, ctx.cb_h, ctx.cb_h_definite, pad, border)
+    } else {
+        // Column flex container with auto height: sum items along main axis.
+        let max_col_main: f32 = 0.0
+        for li in 0..lines.len() {
+            let s = lines[li].start_idx
+            let e = lines[li].end_idx
+            let cnt = e - s
+            let msum: f32 = if cnt > 1 { main_gap * (cnt - 1).to_f32() } else { 0.0 }
+            for i in s..e {
+                msum += items[i].target_main + items[i].chrome_main + items[i].margin_main_start + items[i].margin_main_end
+            }
+            if msum > max_col_main { max_col_main = msum }
+        }
+        clamp_content_height(max_col_main, css, ctx.cb_h, ctx.cb_h_definite, pad, border)
+    }
+    tree.boxes[idx].content_rect.h = final_h
+
+    let final_main = if is_row { content_w } else { final_h }
+    let final_cross = if is_row { final_h } else { content_w }
+
+    // 6. Multi-line `align-content` distribution across lines (§9.6).
+    let line_cross_starts: Vec<f32> = Vec.with_capacity(lines.len())
+    let cross_free = final_cross - total_lines_cross
+    if lines.len() > 1 && cross_free > 0.0 && css.align_content is .Stretch {
+        let extra = cross_free / lines.len().to_f32()
+        for li in 0..lines.len() {
+            lines[li].cross_size += extra
+        }
+        cross_free = 0.0
+    }
+    let line_y_cursor: f32 = 0.0
+    let line_extra_gap: f32 = 0.0
+    if lines.len() > 0 && cross_free > 0.0 {
+        match css.align_content {
+            .FlexEnd | .End => line_y_cursor = cross_free
+            .Center => line_y_cursor = cross_free * 0.5
+            .SpaceBetween => {
+                if lines.len() > 1 { line_extra_gap = cross_free / (lines.len() - 1).to_f32() }
+            }
+            .SpaceAround => {
+                let step = cross_free / lines.len().to_f32()
+                line_y_cursor = step * 0.5
+                line_extra_gap = step
+            }
+            .SpaceEvenly => {
+                let step = cross_free / (lines.len() + 1).to_f32()
+                line_y_cursor = step
+                line_extra_gap = step
+            }
+            _ => {}
+        }
+    }
+    for li in 0..lines.len() {
+        let pos = if is_wrap_reverse {
+            final_cross - line_y_cursor - lines[li].cross_size
+        } else {
+            line_y_cursor
+        }
+        line_cross_starts.push(pos)
+        line_y_cursor += lines[li].cross_size + cross_gap + line_extra_gap
+    }
+
+    // 7. Re-stretch items needing stretch on finalized line cross size, then position items!
+    for li in 0..lines.len() {
+        let start = lines[li].start_idx
+        let end = lines[li].end_idx
+        let count = end - start
+        let line_cross = lines[li].cross_size
+        let line_cross_origin = line_cross_starts[li]
+
+        // Compute remaining main-axis free space and count main-axis auto margins.
+        let used_main: f32 = if count > 1 { main_gap * (count - 1).to_f32() } else { 0.0 }
+        let auto_margin_slots: u64 = 0
+        for i in start..end {
+            used_main += items[i].target_main + items[i].chrome_main + items[i].margin_main_start + items[i].margin_main_end
+            if items[i].auto_main_start { auto_margin_slots += 1 }
+            if items[i].auto_main_end { auto_margin_slots += 1 }
+        }
+        let main_free = final_main - used_main
+        let auto_margin_share: f32 = if auto_margin_slots > 0 && main_free > 0.0 {
+            main_free / auto_margin_slots.to_f32()
+        } else {
+            0.0
+        }
+
+        // Main-axis justification (only when no auto margins absorbed the free space).
+        let main_cursor: f32 = 0.0
+        let extra_main_gap: f32 = 0.0
+        if auto_margin_slots == 0 && main_free != 0.0 {
+            match css.justify_content {
+                .FlexEnd | .End => main_cursor = main_free
+                .Center => main_cursor = main_free * 0.5
+                .SpaceBetween => {
+                    if count > 1 && main_free > 0.0 { extra_main_gap = main_free / (count - 1).to_f32() }
+                }
+                .SpaceAround => {
+                    if main_free > 0.0 {
+                        let step = main_free / count.to_f32()
+                        main_cursor = step * 0.5
+                        extra_main_gap = step
+                    } else {
+                        main_cursor = main_free * 0.5
+                    }
+                }
+                .SpaceEvenly => {
+                    if main_free > 0.0 {
+                        let step = main_free / (count + 1).to_f32()
+                        main_cursor = step
+                        extra_main_gap = step
+                    } else {
+                        main_cursor = main_free * 0.5
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for i in start..end {
+            let cid = items[i].box_id
+            let c_idx = cid.raw.to_u64()
+            let icss = tree.boxes[c_idx].style.css.clone()
+            let align = effective_align(css.align_items, icss.align_self)
+
+            // Re-layout stretched item if its cross size differs from line cross size.
+            let can_stretch = (align is .Stretch)
+                && !items[i].auto_cross_start
+                && !items[i].auto_cross_end
+                && (if is_row { icss.height.is_auto() } else { icss.width.is_auto() })
+            if can_stretch {
+                let target_cross_inner = f32_max(0.0, line_cross - items[i].chrome_cross - items[i].margin_cross_start - items[i].margin_cross_end)
+                let ipad = resolve_padding_edges(icss.padding, content_w)
+                let iborder = resolve_border_edges(icss)
+                let clamped_cross = if is_row {
+                    clamp_content_height(target_cross_inner, icss, final_h, true, ipad, iborder)
+                } else {
+                    clamp_content_width(target_cross_inner, icss, content_w, ipad, iborder)
+                }
+                let cur_inner = if is_row { tree.boxes[c_idx].content_rect.h } else { tree.boxes[c_idx].content_rect.w }
+                if (clamped_cross - cur_inner) > 0.01 || (clamped_cross - cur_inner) < -0.01 {
+                    let r_ctx = LayoutCtx {
+                        cb_w: content_w,
+                        cb_h: final_h,
+                        cb_h_definite: true,
+                        origin_x: content_x,
+                        origin_y: content_y,
+                        pos_cb: my_pos_cb,
+                        fixed_cb: ctx.fixed_cb,
+                        forced_content_w: if is_row { .Some(items[i].target_main) } else { .Some(clamped_cross) },
+                        forced_content_h: if is_row { .Some(clamped_cross) } else { .Some(items[i].target_main) },
+                        shrink_to_fit: false,
+                        suppress_parent_margin_collapse: true,
+                    }
+                    let dummy_f = FloatContext.new()
+                    let dummy_a: Vec<PendingAbsPos> = []
+                    let _ = layout_box_dispatch(mut tree, cid, r_ctx, mut dummy_f, mut dummy_a)
+                    let bb2 = tree.boxes[c_idx].border_box()
+                    items[i].cross_size = if is_row { bb2.h } else { bb2.w }
+                }
+            }
+
+            let ms = items[i].margin_main_start + (if items[i].auto_main_start { auto_margin_share } else { 0.0 })
+            let me = items[i].margin_main_end + (if items[i].auto_main_end { auto_margin_share } else { 0.0 })
+            let item_border_main = items[i].target_main + items[i].chrome_main
+
+            let border_main_pos = if is_reverse {
+                final_main - (main_cursor + ms + item_border_main)
+            } else {
+                main_cursor + ms
+            }
+
+            // Cross-axis alignment (auto margins first, then align-self/align-items).
+            let cross_rem = line_cross - items[i].cross_size - items[i].margin_cross_start - items[i].margin_cross_end
+            let cs = items[i].margin_cross_start
+            let cross_off: f32 = cs
+            if items[i].auto_cross_start && items[i].auto_cross_end {
+                cross_off = cs + f32_max(0.0, cross_rem) * 0.5
+            } else if items[i].auto_cross_start {
+                cross_off = cs + f32_max(0.0, cross_rem)
+            } else if items[i].auto_cross_end {
+                cross_off = cs
+            } else {
+                match align {
+                    .FlexEnd | .End => cross_off = cs + cross_rem
+                    .Center => cross_off = cs + cross_rem * 0.5
+                    _ => cross_off = cs
+                }
+            }
+            let border_cross_pos = if is_wrap_reverse {
+                line_cross_origin + (line_cross - cross_off - items[i].cross_size)
+            } else {
+                line_cross_origin + cross_off
+            }
+
+            let target_bx = if is_row { content_x + border_main_pos } else { content_x + border_cross_pos }
+            let target_by = if is_row { content_y + border_cross_pos } else { content_y + border_main_pos }
+            let cur_bb = tree.boxes[c_idx].border_box()
+            shift_subtree(mut tree, cid, target_bx - cur_bb.x, target_by - cur_bb.y)
+
+            main_cursor += ms + item_border_main + me + main_gap + extra_main_gap
+        }
+    }
+
+    if is_pos_cb && local_abs.len() > 0 {
+        let final_pos_cb = tree.boxes[idx].padding_box()
+        resolve_deferred_abs(mut tree, local_abs, final_pos_cb, ctx.fixed_cb)
+    }
+
+    if css.position is .Relative | .Sticky {
+        tree.boxes[idx].rel_dx = resolve_relative_dx(css, ctx.cb_w)
+        tree.boxes[idx].rel_dy = resolve_relative_dy(css, ctx.cb_h, ctx.cb_h_definite)
+    }
+
+    BlockOutcome {
+        top_margin: mc_from(margin.top),
+        bottom_margin: mc_from(margin.bottom),
+        self_collapsed: false,
+    }
+}

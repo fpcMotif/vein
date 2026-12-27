@@ -1,0 +1,55 @@
+/// Benchmarks for `vein_render` SIMD software rasterizer and PNG encoder.
+namespace vein_render
+
+@overflow(wrap)
+pub fn bench_simd_fill_800x600(mut b: std.perf.Bencher) -> u64 {
+    let fb = Framebuffer.new(800u32, 600u32, vein_core.Color.white())
+    let rect = vein_core.Rect.new(0.0, 0.0, 800.0, 600.0)
+    let color = vein_core.Color.rgb(34u8, 102u8, 170u8)
+    let acc: u64 = 0
+    while b.step() {
+        fb.fill_rect(rect, color)
+        acc += fb.pixels[0].to_u64()
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn bench_simd_alpha_blend_800x600(mut b: std.perf.Bencher) -> u64 {
+    let fb = Framebuffer.new(800u32, 600u32, vein_core.Color.white())
+    let rect = vein_core.Rect.new(0.0, 0.0, 800.0, 600.0)
+    let color = vein_core.Color.rgba(0u8, 128u8, 255u8, 128u8)
+    let acc: u64 = 0
+    while b.step() {
+        fb.fill_rect(rect, color)
+        acc += fb.pixels[0].to_u64()
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn bench_rasterize_page_and_png_400x300(mut b: std.perf.Bencher) -> u64 {
+    let dl = DisplayList.new()
+    dl.fill_rect(vein_core.Rect.new(0.0, 0.0, 400.0, 48.0), vein_core.Color.rgb(30u8, 41u8, 59u8))
+    dl.text_run(16.0, 16.0, "Vein Pure-Blood Browser", TextStyle.bold(16.0, vein_core.Color.white()))
+    dl.fill_rounded_rect(
+        vein_core.Rect.new(20.0, 70.0, 360.0, 180.0)
+        [12.0, 12.0, 12.0, 12.0]
+        vein_core.Color.rgb(241u8, 245u8, 249u8)
+    )
+    let bc = vein_core.Color.rgb(203u8, 213u8, 225u8)
+    dl.stroke_border(
+        vein_core.Rect.new(20.0, 70.0, 360.0, 180.0)
+        vein_core.Edges.all(2.0)
+        [bc, bc, bc, bc]
+        [12.0, 12.0, 12.0, 12.0]
+    )
+    dl.text_run(40.0, 96.0, "Zero-unsafe SIMD software rasterizer.", TextStyle.normal(16.0, vein_core.Color.black()))
+    let acc: u64 = 0
+    while b.step() {
+        let fb = rasterize(dl, 400u32, 300u32, vein_core.Color.white())
+        let png = encode_png(fb)
+        acc += png.len()
+    }
+    acc
+}

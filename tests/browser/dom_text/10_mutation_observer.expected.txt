@@ -1,0 +1,6 @@
+PASS: sync before microtask empty
+PASS: attributeOldValue
+PASS: microtask delivered
+PASS: takeRecords count
+PASS: disconnected no new records
+DONE

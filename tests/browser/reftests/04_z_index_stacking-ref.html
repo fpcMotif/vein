@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Higher z-index paints above lower z-index regardless of DOM order (ref)</title>
+
+<style>
+html, body { margin: 0; padding: 0; background: #ffffff; }
+.a { position: absolute; left: 20px; top: 20px; width: 100px; height: 100px; background: green; }
+</style>
+</head>
+<body>
+<div class="a"></div>
+</body>
+</html>

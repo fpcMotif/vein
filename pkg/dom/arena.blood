@@ -1,0 +1,1679 @@
+/// Contiguous arena-indexed DOM (`DomArena`) with O(1) tree mutations,
+/// attribute/classList caches, iterative traversal queries, and dirty-flag propagation.
+namespace vein_dom
+
+/// Self-contained arena storing all DOM nodes, free-list slots, document root,
+/// and shared `AtomTable` for O(1) tag/attribute comparisons.
+pub struct DomArena {
+    pub nodes: Vec<DomNode>
+    priv free_list: Vec<u32>
+    pub root: NodeId
+    pub atoms: vein_core.AtomTable
+}
+
+// ============================================================================
+// Construction & Basic Arena Access
+// ============================================================================
+
+/// Creates a new `DomArena` with a fresh pre-seeded `AtomTable` and Document root at `NodeId(0)`.
+pub fn DomArena.new() -> DomArena {
+    DomArena.with_atoms(vein_core.AtomTable.new())
+}
+
+/// Creates a new `DomArena` taking ownership of an existing `AtomTable`.
+pub fn DomArena.with_atoms(move atoms: vein_core.AtomTable) -> DomArena {
+    let nodes: Vec<DomNode> = Vec.with_capacity(64)
+    nodes.push(DomNode {
+        data: .Document { quirks_mode: .NoQuirks },
+        parent: .None,
+        first_child: .None,
+        last_child: .None,
+        prev_sibling: .None,
+        next_sibling: .None,
+        alive: true,
+        dirty_flags: DIRTY_ALL,
+    })
+    DomArena {
+        nodes: move nodes,
+        free_list: [],
+        root: NodeId { raw: 0 },
+        atoms: move atoms,
+    }
+}
+
+/// Returns the Document root `NodeId` (alias for `dom.root`).
+@inline
+pub fn DomArena.doc(dom: DomArena) -> NodeId {
+    dom.root
+}
+
+/// Total number of allocated slots in `dom.nodes` (including recycled slots).
+@inline
+pub fn DomArena.len(dom: DomArena) -> u64 {
+    dom.nodes.len()
+}
+
+/// Number of currently live nodes in the arena.
+@inline
+pub fn DomArena.live_count(dom: DomArena) -> u64 {
+    dom.nodes.len() - dom.free_list.len()
+}
+
+/// Returns `true` iff `id` is in-bounds and points to a live node.
+@inline
+pub fn DomArena.is_valid(dom: DomArena, id: NodeId) -> bool {
+    let idx = id.raw.to_u64()
+    idx < dom.nodes.len() && dom.nodes[idx].alive
+}
+
+/// Zero-copy borrow of the `DomNode` at `id` (traps if out of range).
+@inline
+pub fn DomArena.node_view(dom: DomArena, id: NodeId) -> view DomNode from { dom } {
+    dom.nodes[id.raw.to_u64()]
+}
+
+/// Bounds- and liveness-checked zero-copy borrow of the `DomNode` at `id`.
+@inline
+pub fn DomArena.get_view(dom: DomArena, id: NodeId) -> Option<view DomNode> {
+    let idx = id.raw.to_u64()
+    if idx < dom.nodes.len() && dom.nodes[idx].alive {
+        .Some(dom.nodes[idx])
+    } else {
+        .None
+    }
+}
+
+/// Returns the document's current `QuirksMode`.
+pub fn DomArena.quirks_mode(dom: DomArena) -> QuirksMode {
+    if dom.nodes[dom.root.raw.to_u64()].data is .Document { quirks_mode } {
+        quirks_mode
+    } else {
+        .NoQuirks
+    }
+}
+
+/// Sets the document's `QuirksMode`.
+pub fn DomArena.set_quirks_mode(mut dom: DomArena, mode: QuirksMode) {
+    let idx = dom.root.raw.to_u64()
+    dom.nodes[idx].data = .Document { quirks_mode: mode }
+}
+
+// ============================================================================
+// Internal Slot Allocation
+// ============================================================================
+
+priv fn alloc_node(mut dom: DomArena, move data: NodeData) -> NodeId {
+    let node = DomNode {
+        data: move data,
+        parent: .None,
+        first_child: .None,
+        last_child: .None,
+        prev_sibling: .None,
+        next_sibling: .None,
+        alive: true,
+        dirty_flags: DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT,
+    }
+    if dom.free_list.len() > 0 {
+        let raw = dom.free_list.pop() ?? 0u32
+        dom.nodes[raw.to_u64()] = move node
+        return NodeId { raw: raw }
+    }
+    let raw = dom.nodes.len().to_u32()
+    dom.nodes.push(move node)
+    NodeId { raw: raw }
+}
+
+// ============================================================================
+// Node Creation APIs
+// ============================================================================
+
+/// Creates a standalone Document node (e.g., for sub-documents or fragment contexts).
+pub fn DomArena.create_document(mut dom: DomArena, quirks_mode: QuirksMode) -> NodeId {
+    alloc_node(mut dom, move NodeData.Document { quirks_mode: quirks_mode })
+}
+
+/// Creates an HTML-namespace Element (ASCII-lowercases `tag_name` per HTML DOM).
+/// Automatically initializes `template_content` if `tag_name` is `"template"`.
+pub fn DomArena.create_element(mut dom: DomArena, tag_name: str) -> NodeId {
+    let lower = vein_core.ascii_lower(tag_name)
+    let tag_atom = dom.atoms.intern(lower)
+    let tmpl: Option<NodeId> = if tag_atom == vein_core.ATOM_TEMPLATE {
+        .Some(dom.create_fragment())
+    } else {
+        .None
+    }
+    alloc_node(
+        mut dom,
+        move NodeData.Element {
+            tag: tag_atom,
+            tag_name: move lower,
+            ns: .Html,
+            attrs: [],
+            id_attr: .None,
+            classes: [],
+            template_content: tmpl,
+        },
+    )
+}
+
+/// Creates an Element in the specified `Namespace` (preserving exact `tag_name` case
+/// for SVG/MathML elements like `foreignObject` or `linearGradient`).
+/// Automatically initializes `template_content` for HTML `<template>`.
+pub fn DomArena.create_element_ns(mut dom: DomArena, tag_name: str, ns: Namespace) -> NodeId {
+    let owned_name = own_str(tag_name)
+    let tag_atom = dom.atoms.intern(owned_name)
+    let tmpl: Option<NodeId> = if ns == .Html && tag_atom == vein_core.ATOM_TEMPLATE {
+        .Some(dom.create_fragment())
+    } else {
+        .None
+    }
+    alloc_node(
+        mut dom,
+        move NodeData.Element {
+            tag: tag_atom,
+            tag_name: move owned_name,
+            ns: ns,
+            attrs: [],
+            id_attr: .None,
+            classes: [],
+            template_content: tmpl,
+        },
+    )
+}
+
+/// Creates an Element in `ns` pre-populated with `attrs`, syncing `id_attr` and `classes`.
+pub fn DomArena.create_element_with_attrs(
+    mut dom: DomArena,
+    tag_name: str,
+    ns: Namespace,
+    move attrs: Vec<Attr>,
+) -> NodeId {
+    let owned_name = own_str(tag_name)
+    let tag_atom = dom.atoms.intern(owned_name)
+    let id_attr: Option<str> = .None
+    let classes: Vec<str> = []
+    for i in 0..attrs.len() {
+        if attrs[i].ns is .None {
+            if attrs[i].name == vein_core.ATOM_ID {
+                id_attr = .Some(own_str(attrs[i].value))
+            } else if attrs[i].name == vein_core.ATOM_CLASS {
+                classes = split_ascii_whitespace(attrs[i].value)
+            }
+        }
+    }
+    let tmpl: Option<NodeId> = if ns == .Html && tag_atom == vein_core.ATOM_TEMPLATE {
+        .Some(dom.create_fragment())
+    } else {
+        .None
+    }
+    alloc_node(
+        mut dom,
+        move NodeData.Element {
+            tag: tag_atom,
+            tag_name: move owned_name,
+            ns: ns,
+            attrs: move attrs,
+            id_attr: move id_attr,
+            classes: move classes,
+            template_content: tmpl,
+        },
+    )
+}
+
+/// Creates a Text node.
+pub fn DomArena.create_text(mut dom: DomArena, data: str) -> NodeId {
+    alloc_node(mut dom, move NodeData.Text { data: own_str(data) })
+}
+
+/// Creates a Comment node.
+pub fn DomArena.create_comment(mut dom: DomArena, data: str) -> NodeId {
+    alloc_node(mut dom, move NodeData.Comment { data: own_str(data) })
+}
+
+/// Creates a ProcessingInstruction node (`<?target data?>`).
+pub fn DomArena.create_processing_instruction(
+    mut dom: DomArena,
+    target: str,
+    data: str,
+) -> NodeId {
+    alloc_node(
+        mut dom,
+        move NodeData.ProcessingInstruction {
+            target: own_str(target),
+            data: own_str(data),
+        },
+    )
+}
+
+/// Creates a DocumentType node.
+pub fn DomArena.create_doctype(
+    mut dom: DomArena,
+    name: str,
+    public_id: str,
+    system_id: str,
+) -> NodeId {
+    alloc_node(
+        mut dom,
+        move NodeData.DocumentType {
+            name: own_str(name),
+            public_id: own_str(public_id),
+            system_id: own_str(system_id),
+        },
+    )
+}
+
+/// Creates a DocumentFragment node.
+pub fn DomArena.create_fragment(mut dom: DomArena) -> NodeId {
+    alloc_node(mut dom, move NodeData.DocumentFragment)
+}
+
+/// Creates an HTML `<template>` element with an initialized `template_content` DocumentFragment.
+pub fn DomArena.create_template(mut dom: DomArena) -> NodeId {
+    dom.create_element("template")
+}
+
+// ============================================================================
+// Fast O(1) Navigation & Node Data Inspection
+// ============================================================================
+
+@inline
+pub fn DomArena.parent(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].parent
+}
+
+@inline
+pub fn DomArena.first_child(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].first_child
+}
+
+@inline
+pub fn DomArena.last_child(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].last_child
+}
+
+@inline
+pub fn DomArena.prev_sibling(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].prev_sibling
+}
+
+@inline
+pub fn DomArena.next_sibling(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].next_sibling
+}
+
+/// Returns the nearest preceding Element sibling of `id`, if any.
+pub fn DomArena.prev_element_sibling(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    let cur = dom.prev_sibling(id)
+    while cur is .Some(sib) {
+        if dom.nodes[sib.raw.to_u64()].is_element() {
+            return .Some(sib)
+        }
+        cur = dom.nodes[sib.raw.to_u64()].prev_sibling
+    }
+    .None
+}
+
+/// Returns the nearest following Element sibling of `id`, if any.
+pub fn DomArena.next_element_sibling(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    let cur = dom.next_sibling(id)
+    while cur is .Some(sib) {
+        if dom.nodes[sib.raw.to_u64()].is_element() {
+            return .Some(sib)
+        }
+        cur = dom.nodes[sib.raw.to_u64()].next_sibling
+    }
+    .None
+}
+
+/// Returns the first Element child of `id`, if any.
+pub fn DomArena.first_element_child(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    let cur = dom.first_child(id)
+    while cur is .Some(ch) {
+        if dom.nodes[ch.raw.to_u64()].is_element() {
+            return .Some(ch)
+        }
+        cur = dom.nodes[ch.raw.to_u64()].next_sibling
+    }
+    .None
+}
+
+/// Returns the last Element child of `id`, if any.
+pub fn DomArena.last_element_child(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    let cur = dom.last_child(id)
+    while cur is .Some(ch) {
+        if dom.nodes[ch.raw.to_u64()].is_element() {
+            return .Some(ch)
+        }
+        cur = dom.nodes[ch.raw.to_u64()].prev_sibling
+    }
+    .None
+}
+
+/// Returns the root Element (`<html>`) of `dom.root`, if present.
+pub fn DomArena.document_element(dom: DomArena) -> Option<NodeId> {
+    dom.first_element_child(dom.root)
+}
+
+/// Returns the first HTML `<head>` child of `document_element`, if present.
+pub fn DomArena.head_element(dom: DomArena) -> Option<NodeId> {
+    let .Some(html) = dom.document_element() else { return .None }
+    let cur = dom.first_child(html)
+    while cur is .Some(ch) {
+        if dom.nodes[ch.raw.to_u64()].data is .Element { tag, ns, .. } {
+            if ns == .Html && tag == vein_core.ATOM_HEAD {
+                return .Some(ch)
+            }
+        }
+        cur = dom.nodes[ch.raw.to_u64()].next_sibling
+    }
+    .None
+}
+
+/// Returns the first HTML `<body>` child of `document_element`, if present.
+pub fn DomArena.body_element(dom: DomArena) -> Option<NodeId> {
+    let .Some(html) = dom.document_element() else { return .None }
+    let cur = dom.first_child(html)
+    while cur is .Some(ch) {
+        if dom.nodes[ch.raw.to_u64()].data is .Element { tag, ns, .. } {
+            if ns == .Html && tag == vein_core.ATOM_BODY {
+                return .Some(ch)
+            }
+        }
+        cur = dom.nodes[ch.raw.to_u64()].next_sibling
+    }
+    .None
+}
+
+@inline
+pub fn DomArena.is_document(dom: DomArena, id: NodeId) -> bool {
+    dom.is_valid(id) && dom.nodes[id.raw.to_u64()].is_document()
+}
+
+@inline
+pub fn DomArena.is_doctype(dom: DomArena, id: NodeId) -> bool {
+    dom.is_valid(id) && dom.nodes[id.raw.to_u64()].is_doctype()
+}
+
+@inline
+pub fn DomArena.is_element(dom: DomArena, id: NodeId) -> bool {
+    dom.is_valid(id) && dom.nodes[id.raw.to_u64()].is_element()
+}
+
+@inline
+pub fn DomArena.is_text(dom: DomArena, id: NodeId) -> bool {
+    dom.is_valid(id) && dom.nodes[id.raw.to_u64()].is_text()
+}
+
+@inline
+pub fn DomArena.is_comment(dom: DomArena, id: NodeId) -> bool {
+    dom.is_valid(id) && dom.nodes[id.raw.to_u64()].is_comment()
+}
+
+@inline
+pub fn DomArena.is_processing_instruction(dom: DomArena, id: NodeId) -> bool {
+    dom.is_valid(id) && dom.nodes[id.raw.to_u64()].is_processing_instruction()
+}
+
+@inline
+pub fn DomArena.is_fragment(dom: DomArena, id: NodeId) -> bool {
+    dom.is_valid(id) && dom.nodes[id.raw.to_u64()].is_fragment()
+}
+
+@inline
+pub fn DomArena.pi_target(dom: DomArena, id: NodeId) -> Option<view str> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].pi_target_view()
+}
+
+@inline
+pub fn DomArena.tag_atom(dom: DomArena, id: NodeId) -> Option<vein_core.AtomId> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].tag_atom()
+}
+
+@inline
+pub fn DomArena.tag_name(dom: DomArena, id: NodeId) -> Option<view str> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].tag_name_view()
+}
+
+@inline
+pub fn DomArena.namespace(dom: DomArena, id: NodeId) -> Option<Namespace> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].namespace()
+}
+
+@inline
+pub fn DomArena.template_content(dom: DomArena, id: NodeId) -> Option<NodeId> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].template_content_id()
+}
+
+/// Associates a DocumentFragment as an element's `template_content`.
+pub fn DomArena.set_template_content(mut dom: DomArena, id: NodeId, frag_id: NodeId) {
+    if !dom.is_valid(id) { return }
+    let idx = id.raw.to_u64()
+    let old = std.mem.replace(mut dom.nodes[idx].data, .DocumentFragment)
+    match move old {
+        .Element { tag, tag_name, ns, attrs, id_attr, classes, .. } => {
+            dom.nodes[idx].data = .Element {
+                tag: tag,
+                tag_name: move tag_name,
+                ns: ns,
+                attrs: move attrs,
+                id_attr: move id_attr,
+                classes: move classes,
+                template_content: .Some(frag_id),
+            }
+        }
+        other => {
+            dom.nodes[idx].data = move other
+        }
+    }
+}
+
+/// Zero-copy view of a Text or Comment node's character data.
+@inline
+pub fn DomArena.text_data(dom: DomArena, id: NodeId) -> Option<view str> {
+    if !dom.is_valid(id) { return .None }
+    dom.nodes[id.raw.to_u64()].text_view()
+}
+
+/// Appends text to an existing Text (or Comment) node in place (fast path for HTML5 tree builder).
+pub fn DomArena.append_text_data(mut dom: DomArena, id: NodeId, more: str) {
+    if !dom.is_valid(id) { return }
+    let extra = own_str(more)
+    if extra == "" { return }
+    let idx = id.raw.to_u64()
+    let old = std.mem.replace(mut dom.nodes[idx].data, .DocumentFragment)
+    let mutated = match move old {
+        .Text { data } => {
+            let s = move data
+            s.push(extra)
+            dom.nodes[idx].data = .Text { data: move s }
+            true
+        }
+        .Comment { data } => {
+            let s = move data
+            s.push(extra)
+            dom.nodes[idx].data = .Comment { data: move s }
+            true
+        }
+        other => {
+            dom.nodes[idx].data = move other
+            false
+        }
+    }
+    if mutated {
+        dom.mark_dirty(id, DIRTY_LAYOUT | DIRTY_PAINT)
+    }
+}
+
+/// Replaces the character data of a Text, Comment, or ProcessingInstruction node.
+pub fn DomArena.set_text_data(mut dom: DomArena, id: NodeId, data: str) {
+    if !dom.is_valid(id) { return }
+    let owned = own_str(data)
+    let idx = id.raw.to_u64()
+    if dom.nodes[idx].is_text() {
+        dom.nodes[idx].data = .Text { data: move owned }
+        dom.mark_dirty(id, DIRTY_LAYOUT | DIRTY_PAINT)
+    } else if dom.nodes[idx].is_comment() {
+        dom.nodes[idx].data = .Comment { data: move owned }
+        dom.mark_dirty(id, DIRTY_PAINT)
+    } else if dom.nodes[idx].is_processing_instruction() {
+        let old = std.mem.replace(mut dom.nodes[idx].data, .DocumentFragment)
+        match move old {
+            .ProcessingInstruction { target, .. } => {
+                dom.nodes[idx].data = .ProcessingInstruction { target: move target, data: move owned }
+                dom.mark_dirty(id, DIRTY_PAINT)
+            }
+            other => {
+                dom.nodes[idx].data = move other
+            }
+        }
+    }
+}
+
+// ============================================================================
+// O(1) Tree Mutation Primitives
+// ============================================================================
+
+/// Unlinks `child` from its current parent and siblings in O(1).
+/// Returns `true` if `child` had a parent and was unlinked.
+pub fn DomArena.detach(mut dom: DomArena, child: NodeId) -> bool {
+    if !dom.is_valid(child) {
+        return false
+    }
+    let c_idx = child.raw.to_u64()
+    let .Some(parent) = dom.nodes[c_idx].parent else {
+        return false
+    }
+    let p_idx = parent.raw.to_u64()
+    let prev = dom.nodes[c_idx].prev_sibling
+    let next = dom.nodes[c_idx].next_sibling
+
+    if prev is .Some(pr) {
+        dom.nodes[pr.raw.to_u64()].next_sibling = next
+    } else {
+        dom.nodes[p_idx].first_child = next
+    }
+
+    if next is .Some(nx) {
+        dom.nodes[nx.raw.to_u64()].prev_sibling = prev
+    } else {
+        dom.nodes[p_idx].last_child = prev
+    }
+
+    dom.nodes[c_idx].parent = .None
+    dom.nodes[c_idx].prev_sibling = .None
+    dom.nodes[c_idx].next_sibling = .None
+    dom.mark_dirty(parent, DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT)
+    true
+}
+
+/// Low-level O(1) link of a single non-fragment node `child` directly before `ref_child`
+/// (or at the end of `parent` if `ref_child` is `.None`). Caller must have verified cycle safety.
+priv fn link_single_before(mut dom: DomArena, parent: NodeId, child: NodeId, ref_child: Option<NodeId>) {
+    dom.detach(child)
+    let p_idx = parent.raw.to_u64()
+    let c_idx = child.raw.to_u64()
+
+    if ref_child is .Some(r) {
+        let r_idx = r.raw.to_u64()
+        let prev = dom.nodes[r_idx].prev_sibling
+        dom.nodes[c_idx].parent = .Some(parent)
+        dom.nodes[c_idx].prev_sibling = prev
+        dom.nodes[c_idx].next_sibling = .Some(r)
+        dom.nodes[r_idx].prev_sibling = .Some(child)
+        if prev is .Some(pr) {
+            dom.nodes[pr.raw.to_u64()].next_sibling = .Some(child)
+        } else {
+            dom.nodes[p_idx].first_child = .Some(child)
+        }
+    } else {
+        let last = dom.nodes[p_idx].last_child
+        dom.nodes[c_idx].parent = .Some(parent)
+        dom.nodes[c_idx].prev_sibling = last
+        dom.nodes[c_idx].next_sibling = .None
+        if last is .Some(la) {
+            dom.nodes[la.raw.to_u64()].next_sibling = .Some(child)
+        } else {
+            dom.nodes[p_idx].first_child = .Some(child)
+        }
+        dom.nodes[p_idx].last_child = .Some(child)
+    }
+}
+
+/// Moves all children of `fragment` into `parent` right before `ref_child` (or at end if `.None`).
+priv fn splice_fragment_before(
+    mut dom: DomArena,
+    parent: NodeId,
+    fragment: NodeId,
+    ref_child: Option<NodeId>,
+) {
+    let f_idx = fragment.raw.to_u64()
+    let .Some(first) = dom.nodes[f_idx].first_child else {
+        return
+    }
+    let .Some(last) = dom.nodes[f_idx].last_child else {
+        return
+    }
+    // Clear fragment's child pointers first.
+    dom.nodes[f_idx].first_child = .None
+    dom.nodes[f_idx].last_child = .None
+
+    // Update parent pointer on every moved child.
+    let cur: Option<NodeId> = .Some(first)
+    while cur is .Some(ch) {
+        dom.nodes[ch.raw.to_u64()].parent = .Some(parent)
+        dom.nodes[ch.raw.to_u64()].dirty_flags |= DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT
+        cur = dom.nodes[ch.raw.to_u64()].next_sibling
+    }
+
+    let p_idx = parent.raw.to_u64()
+    let first_idx = first.raw.to_u64()
+    let last_idx = last.raw.to_u64()
+
+    if ref_child is .Some(r) {
+        let r_idx = r.raw.to_u64()
+        let prev = dom.nodes[r_idx].prev_sibling
+        dom.nodes[first_idx].prev_sibling = prev
+        dom.nodes[last_idx].next_sibling = .Some(r)
+        dom.nodes[r_idx].prev_sibling = .Some(last)
+        if prev is .Some(pr) {
+            dom.nodes[pr.raw.to_u64()].next_sibling = .Some(first)
+        } else {
+            dom.nodes[p_idx].first_child = .Some(first)
+        }
+    } else {
+        let p_last = dom.nodes[p_idx].last_child
+        dom.nodes[first_idx].prev_sibling = p_last
+        dom.nodes[last_idx].next_sibling = .None
+        if p_last is .Some(la) {
+            dom.nodes[la.raw.to_u64()].next_sibling = .Some(first)
+        } else {
+            dom.nodes[p_idx].first_child = .Some(first)
+        }
+        dom.nodes[p_idx].last_child = .Some(last)
+    }
+}
+
+/// Inserts `new_child` into `parent` immediately before `ref_child` (or appends if `.None`).
+/// Automatically detaches `new_child` from any previous parent, splices `DocumentFragment`
+/// children per WHATWG DOM, and rejects hierarchy cycles (`false`).
+pub fn DomArena.insert_before(
+    mut dom: DomArena,
+    parent: NodeId,
+    new_child: NodeId,
+    ref_child: Option<NodeId>,
+) -> bool {
+    if !dom.is_valid(parent) || !dom.is_valid(new_child) {
+        return false
+    }
+    // WHATWG DOM §4.2.4: Document nodes (including `dom.root`) cannot be inserted as children.
+    if new_child == dom.root || dom.nodes[new_child.raw.to_u64()].is_document() {
+        return false
+    }
+    // Reject inserting an ancestor (or self) into its descendant.
+    if dom.contains(new_child, parent) {
+        return false
+    }
+    if ref_child is .Some(r) {
+        if !dom.is_valid(r) {
+            return false
+        }
+        let .Some(rp) = dom.nodes[r.raw.to_u64()].parent else {
+            return false
+        }
+        if rp != parent {
+            return false
+        }
+        if new_child == r {
+            return true
+        }
+    }
+    if dom.nodes[new_child.raw.to_u64()].is_fragment() {
+        splice_fragment_before(mut dom, parent, new_child, ref_child)
+        dom.mark_dirty(parent, DIRTY_ALL)
+        return true
+    }
+    link_single_before(mut dom, parent, new_child, ref_child)
+    dom.mark_dirty(new_child, DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT)
+    true
+}
+
+/// Appends `child` as the last child of `parent` in O(1).
+/// Automatically detaches from prior parent and expands `DocumentFragment`.
+pub fn DomArena.append_child(mut dom: DomArena, parent: NodeId, child: NodeId) -> bool {
+    dom.insert_before(parent, child, .None)
+}
+
+/// Removes `child` from `parent` in O(1) if `child`'s parent is `parent`.
+pub fn DomArena.remove_child(mut dom: DomArena, parent: NodeId, child: NodeId) -> bool {
+    if !dom.is_valid(parent) || !dom.is_valid(child) {
+        return false
+    }
+    let .Some(p) = dom.nodes[child.raw.to_u64()].parent else {
+        return false
+    }
+    if p != parent {
+        return false
+    }
+    dom.detach(child)
+}
+
+/// Replaces `old_child` (which must be a child of `parent`) with `new_child` in O(1).
+pub fn DomArena.replace_child(
+    mut dom: DomArena,
+    parent: NodeId,
+    new_child: NodeId,
+    old_child: NodeId,
+) -> bool {
+    if !dom.is_valid(parent) || !dom.is_valid(new_child) || !dom.is_valid(old_child) {
+        return false
+    }
+    if new_child == dom.root || dom.nodes[new_child.raw.to_u64()].is_document() {
+        return false
+    }
+    let .Some(op) = dom.nodes[old_child.raw.to_u64()].parent else {
+        return false
+    }
+    if op != parent {
+        return false
+    }
+    if dom.contains(new_child, parent) {
+        return false
+    }
+    if new_child == old_child {
+        return true
+    }
+    // Insert right before `old_child`, then detach `old_child`.
+    if !dom.insert_before(parent, new_child, .Some(old_child)) {
+        return false
+    }
+    dom.detach(old_child)
+    true
+}
+
+/// Moves all children of `old_parent` to the end of `new_parent` (used by HTML5
+/// Adoption Agency Algorithm and Foster Parenting).
+pub fn DomArena.reparent_children(mut dom: DomArena, old_parent: NodeId, new_parent: NodeId) {
+    if !dom.is_valid(old_parent) || !dom.is_valid(new_parent) || old_parent == new_parent {
+        return
+    }
+    if dom.contains(old_parent, new_parent) {
+        return
+    }
+    let op_idx = old_parent.raw.to_u64()
+    let .Some(first) = dom.nodes[op_idx].first_child else {
+        return
+    }
+    let .Some(last) = dom.nodes[op_idx].last_child else {
+        return
+    }
+    dom.nodes[op_idx].first_child = .None
+    dom.nodes[op_idx].last_child = .None
+
+    let cur: Option<NodeId> = .Some(first)
+    while cur is .Some(ch) {
+        dom.nodes[ch.raw.to_u64()].parent = .Some(new_parent)
+        dom.nodes[ch.raw.to_u64()].dirty_flags |= DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT
+        cur = dom.nodes[ch.raw.to_u64()].next_sibling
+    }
+
+    let np_idx = new_parent.raw.to_u64()
+    let np_last = dom.nodes[np_idx].last_child
+    dom.nodes[first.raw.to_u64()].prev_sibling = np_last
+    dom.nodes[last.raw.to_u64()].next_sibling = .None
+    if np_last is .Some(la) {
+        dom.nodes[la.raw.to_u64()].next_sibling = .Some(first)
+    } else {
+        dom.nodes[np_idx].first_child = .Some(first)
+    }
+    dom.nodes[np_idx].last_child = .Some(last)
+    dom.mark_dirty(old_parent, DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT)
+    dom.mark_dirty(new_parent, DIRTY_ALL)
+}
+
+/// Shallow-clones a single node's data (preserving element tag, namespace, attrs,
+/// `id_attr`, `classes`; creates an empty `template_content` fragment for `<template>`).
+priv fn clone_single_node(mut dom: DomArena, src_id: NodeId) -> NodeId {
+    let idx = src_id.raw.to_u64()
+    match dom.nodes[idx].data {
+        .Document { quirks_mode } => {
+            dom.create_document(quirks_mode)
+        }
+        .DocumentType { name, public_id, system_id } => {
+            let n = own_str(name)
+            let p = own_str(public_id)
+            let s = own_str(system_id)
+            alloc_node(mut dom, move NodeData.DocumentType { name: move n, public_id: move p, system_id: move s })
+        }
+        .Element { tag, tag_name, ns, attrs, id_attr, classes, template_content } => {
+            let cloned_tag_name = own_str(tag_name)
+            let cloned_attrs: Vec<Attr> = Vec.with_capacity(attrs.len())
+            for i in 0..attrs.len() {
+                cloned_attrs.push(Attr {
+                    ns: own_opt_str(attrs[i].ns),
+                    prefix: own_opt_str(attrs[i].prefix),
+                    name: attrs[i].name,
+                    local_name: own_str(attrs[i].local_name),
+                    value: own_str(attrs[i].value),
+                })
+            }
+            let cloned_id = own_opt_str(id_attr)
+            let cloned_classes: Vec<str> = Vec.with_capacity(classes.len())
+            for i in 0..classes.len() {
+                cloned_classes.push(own_str(classes[i]))
+            }
+            let has_tmpl = template_content is .Some(_)
+            let new_tmpl: Option<NodeId> = if has_tmpl {
+                .Some(dom.create_fragment())
+            } else {
+                .None
+            }
+            alloc_node(
+                mut dom,
+                move NodeData.Element {
+                    tag: tag,
+                    tag_name: move cloned_tag_name,
+                    ns: ns,
+                    attrs: move cloned_attrs,
+                    id_attr: move cloned_id,
+                    classes: move cloned_classes,
+                    template_content: new_tmpl,
+                },
+            )
+        }
+        .Text { data } => {
+            let owned = own_str(data)
+            alloc_node(mut dom, move NodeData.Text { data: move owned })
+        }
+        .Comment { data } => {
+            let owned = own_str(data)
+            alloc_node(mut dom, move NodeData.Comment { data: move owned })
+        }
+        .ProcessingInstruction { target, data } => {
+            let t = own_str(target)
+            let d = own_str(data)
+            alloc_node(mut dom, move NodeData.ProcessingInstruction { target: move t, data: move d })
+        }
+        .DocumentFragment => {
+            dom.create_fragment()
+        }
+    }
+}
+
+/// Clones `id` (and its entire descendant subtree plus `<template>` contents if `deep` is `true`).
+/// Uses an explicit iterative worklist stack so arbitrarily deep DOM trees never overflow the call stack.
+pub fn DomArena.clone_node(mut dom: DomArena, id: NodeId, deep: bool) -> NodeId {
+    if !dom.is_valid(id) {
+        return dom.create_fragment()
+    }
+    let root_clone = clone_single_node(mut dom, id)
+    if !deep {
+        return root_clone
+    }
+
+    // Explicit worklist of (source_parent, target_parent) pairs to copy children from.
+    let src_stack: Vec<NodeId> = [id]
+    let dst_stack: Vec<NodeId> = [root_clone]
+    if dom.template_content(id) is .Some(src_tmpl) {
+        if dom.template_content(root_clone) is .Some(dst_tmpl) {
+            src_stack.push(src_tmpl)
+            dst_stack.push(dst_tmpl)
+        }
+    }
+
+    while src_stack.len() > 0 {
+        let sp = src_stack.pop() ?? id
+        let dp = dst_stack.pop() ?? root_clone
+        let child_opt = dom.nodes[sp.raw.to_u64()].first_child
+        while child_opt is .Some(ch) {
+            let next = dom.nodes[ch.raw.to_u64()].next_sibling
+            let ch_clone = clone_single_node(mut dom, ch)
+            link_single_before(mut dom, dp, ch_clone, .None)
+            dom.mark_dirty(ch_clone, DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT)
+            if dom.nodes[ch.raw.to_u64()].first_child is .Some(_) {
+                src_stack.push(ch)
+                dst_stack.push(ch_clone)
+            }
+            if dom.template_content(ch) is .Some(src_t) {
+                if dom.template_content(ch_clone) is .Some(dst_t) {
+                    if dom.nodes[src_t.raw.to_u64()].first_child is .Some(_) {
+                        src_stack.push(src_t)
+                        dst_stack.push(dst_t)
+                    }
+                }
+            }
+            child_opt = next
+        }
+    }
+    root_clone
+}
+
+/// Detaches and recycles a single node slot onto the free-list (never frees `dom.root`).
+pub fn DomArena.free_node(mut dom: DomArena, id: NodeId) {
+    if !dom.is_valid(id) || id == dom.root {
+        return
+    }
+    dom.detach(id)
+    let idx = id.raw.to_u64()
+    // Unlink any remaining children's parent pointer so they aren't left dangling.
+    let ch = dom.nodes[idx].first_child
+    while ch is .Some(c) {
+        let next = dom.nodes[c.raw.to_u64()].next_sibling
+        dom.nodes[c.raw.to_u64()].parent = .None
+        dom.nodes[c.raw.to_u64()].prev_sibling = .None
+        dom.nodes[c.raw.to_u64()].next_sibling = .None
+        ch = next
+    }
+    dom.nodes[idx].first_child = .None
+    dom.nodes[idx].last_child = .None
+    dom.nodes[idx].data = .DocumentFragment
+    dom.nodes[idx].alive = false
+    dom.nodes[idx].dirty_flags = 0
+    dom.free_list.push(id.raw)
+}
+
+/// Detaches and recycles `id` and all of its descendants (including `<template>` contents).
+pub fn DomArena.free_subtree(mut dom: DomArena, id: NodeId) {
+    if !dom.is_valid(id) || id == dom.root {
+        return
+    }
+    dom.detach(id)
+    let stack: Vec<NodeId> = [id]
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? id
+        if !dom.is_valid(cur) || cur == dom.root {
+            continue
+        }
+        let idx = cur.raw.to_u64()
+        let ch = dom.nodes[idx].first_child
+        while ch is .Some(c) {
+            let next = dom.nodes[c.raw.to_u64()].next_sibling
+            stack.push(c)
+            ch = next
+        }
+        if dom.template_content(cur) is .Some(tmpl) {
+            stack.push(tmpl)
+        }
+        dom.nodes[idx].parent = .None
+        dom.nodes[idx].first_child = .None
+        dom.nodes[idx].last_child = .None
+        dom.nodes[idx].prev_sibling = .None
+        dom.nodes[idx].next_sibling = .None
+        dom.nodes[idx].data = .DocumentFragment
+        dom.nodes[idx].alive = false
+        dom.nodes[idx].dirty_flags = 0
+        dom.free_list.push(cur.raw)
+    }
+}
+
+// ============================================================================
+// Attribute & ClassList APIs
+// ============================================================================
+
+@inline
+priv fn attr_name_matches(ns: Namespace, attr: Attr, query: str) -> bool {
+    if attr.ns is .Some(_) {
+        return false
+    }
+    if ns == .Html {
+        vein_core.ascii_eq_ignore_case(attr.local_name, query)
+    } else {
+        attr.local_name == query
+    }
+}
+
+/// Zero-copy lookup of attribute `name` on Element `id` (ASCII case-insensitive on HTML elements).
+pub fn DomArena.get_attr(dom: DomArena, id: NodeId, name: str) -> Option<view str> {
+    if !dom.is_valid(id) { return .None }
+    if dom.nodes[id.raw.to_u64()].data is .Element { ns, attrs, .. } {
+        for i in 0..attrs.len() {
+            if attr_name_matches(ns, attrs[i], name) {
+                return .Some(attrs[i].value)
+            }
+        }
+    }
+    .None
+}
+
+/// Fast O(1)-keyed lookup of a no-namespace attribute by interned `AtomId`.
+pub fn DomArena.get_attr_by_atom(dom: DomArena, id: NodeId, atom: vein_core.AtomId) -> Option<view str> {
+    if !dom.is_valid(id) { return .None }
+    if dom.nodes[id.raw.to_u64()].data is .Element { attrs, .. } {
+        for i in 0..attrs.len() {
+            if attrs[i].ns is .None && attrs[i].name == atom {
+                return .Some(attrs[i].value)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the number of attributes on Element `id` (or `0` for non-elements).
+@inline
+pub fn DomArena.attr_count(dom: DomArena, id: NodeId) -> u64 {
+    if !dom.is_valid(id) { return 0 }
+    if dom.nodes[id.raw.to_u64()].data is .Element { attrs, .. } {
+        attrs.len()
+    } else {
+        0
+    }
+}
+
+/// Zero-copy borrow of the `idx`-th attribute on Element `id`.
+@inline
+pub fn DomArena.attr_at(dom: DomArena, id: NodeId, idx: u64) -> Option<view Attr> {
+    if !dom.is_valid(id) { return .None }
+    if dom.nodes[id.raw.to_u64()].data is .Element { attrs, .. } {
+        if idx < attrs.len() {
+            return .Some(attrs[idx])
+        }
+    }
+    .None
+}
+
+/// Returns `true` if Element `id` has attribute `name`.
+pub fn DomArena.has_attr(dom: DomArena, id: NodeId, name: str) -> bool {
+    dom.get_attr(id, name) is .Some(_)
+}
+
+/// Sets or updates attribute `name` to `value` on Element `id` (ASCII-lowercased for HTML elements).
+/// Keeps `id_attr` and `classes` caches synchronized and marks the node dirty.
+pub fn DomArena.set_attr(mut dom: DomArena, id: NodeId, name: str, value: str) {
+    if !dom.is_valid(id) { return }
+    let idx = id.raw.to_u64()
+    if !dom.nodes[idx].is_element() { return }
+
+    let is_html = dom.nodes[idx].namespace() == .Some(.Html)
+    let norm_name = if is_html { vein_core.ascii_lower(name) } else { own_str(name) }
+    let atom = dom.atoms.intern(norm_name)
+    let owned_val = own_str(value)
+
+    let old = std.mem.replace(mut dom.nodes[idx].data, .DocumentFragment)
+    match move old {
+        .Element { tag, tag_name, ns, attrs, id_attr, classes, template_content } => {
+            let a_vec = move attrs
+            let new_id = move id_attr
+            let new_classes = move classes
+
+            let found = for i in 0..a_vec.len() {
+                if a_vec[i].ns is .None && a_vec[i].name == atom {
+                    a_vec[i].value = own_str(owned_val)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                a_vec.push(Attr {
+                    ns: .None,
+                    prefix: .None,
+                    name: atom,
+                    local_name: own_str(norm_name),
+                    value: own_str(owned_val),
+                })
+            }
+
+            if atom == vein_core.ATOM_ID {
+                new_id = .Some(own_str(owned_val))
+            } else if atom == vein_core.ATOM_CLASS {
+                new_classes = split_ascii_whitespace(owned_val)
+            }
+
+            dom.nodes[idx].data = .Element {
+                tag: tag,
+                tag_name: move tag_name,
+                ns: ns,
+                attrs: move a_vec,
+                id_attr: move new_id,
+                classes: move new_classes,
+                template_content: template_content,
+            }
+        }
+        other => {
+            dom.nodes[idx].data = move other
+            return
+        }
+    }
+    dom.mark_dirty(id, DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT)
+}
+
+/// Sets or updates a namespaced attribute (e.g. `xlink:href`, `xml:lang`, `xmlns:xlink`) on Element `id`.
+pub fn DomArena.set_attr_ns(
+    mut dom: DomArena,
+    id: NodeId,
+    ns_opt: Option<str>,
+    prefix_opt: Option<str>,
+    local_name: str,
+    value: str,
+) {
+    if !dom.is_valid(id) { return }
+    let idx = id.raw.to_u64()
+    if !dom.nodes[idx].is_element() { return }
+
+    let owned_ns = own_opt_str(ns_opt)
+    let owned_prefix = own_opt_str(prefix_opt)
+    let owned_local = own_str(local_name)
+    let atom = dom.atoms.intern(owned_local)
+    let owned_val = own_str(value)
+
+    let old = std.mem.replace(mut dom.nodes[idx].data, .DocumentFragment)
+    match move old {
+        .Element { tag, tag_name, ns, attrs, id_attr, classes, template_content } => {
+            let a_vec = move attrs
+            let new_id = move id_attr
+            let new_classes = move classes
+
+            let found = for i in 0..a_vec.len() {
+                if a_vec[i].ns == owned_ns && a_vec[i].local_name == owned_local {
+                    a_vec[i].value = own_str(owned_val)
+                    a_vec[i].prefix = own_opt_str(owned_prefix)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                a_vec.push(Attr {
+                    ns: own_opt_str(owned_ns),
+                    prefix: own_opt_str(owned_prefix),
+                    name: atom,
+                    local_name: own_str(owned_local),
+                    value: own_str(owned_val),
+                })
+            }
+
+            if owned_ns is .None {
+                if atom == vein_core.ATOM_ID {
+                    new_id = .Some(own_str(owned_val))
+                } else if atom == vein_core.ATOM_CLASS {
+                    new_classes = split_ascii_whitespace(owned_val)
+                }
+            }
+
+            dom.nodes[idx].data = .Element {
+                tag: tag,
+                tag_name: move tag_name,
+                ns: ns,
+                attrs: move a_vec,
+                id_attr: move new_id,
+                classes: move new_classes,
+                template_content: template_content,
+            }
+        }
+        other => {
+            dom.nodes[idx].data = move other
+            return
+        }
+    }
+    dom.mark_dirty(id, DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT)
+}
+
+/// Sets attribute `name` only if not already present (HTML5 first-wins merge rule).
+/// Returns `true` if inserted.
+pub fn DomArena.set_attr_if_absent(mut dom: DomArena, id: NodeId, name: str, value: str) -> bool {
+    if dom.has_attr(id, name) {
+        return false
+    }
+    dom.set_attr(id, name, value)
+    true
+}
+
+/// Removes attribute `name` from Element `id`. Returns `true` if an attribute was removed.
+pub fn DomArena.remove_attr(mut dom: DomArena, id: NodeId, name: str) -> bool {
+    if !dom.is_valid(id) { return false }
+    let idx = id.raw.to_u64()
+    if !dom.nodes[idx].is_element() { return false }
+
+    let query = own_str(name)
+    let removed = false
+    let old = std.mem.replace(mut dom.nodes[idx].data, .DocumentFragment)
+    match move old {
+        .Element { tag, tag_name, ns, attrs, id_attr, classes, template_content } => {
+            let a_vec = move attrs
+            let new_id = move id_attr
+            let new_classes = move classes
+
+            let rm_idx: Option<u64> = for i in 0..a_vec.len() {
+                if attr_name_matches(ns, a_vec[i], query) {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            if rm_idx is .Some(ri) {
+                match try a_vec.remove(ri) {
+                    .Ok(rm) => {
+                        removed = true
+                        if rm.name == vein_core.ATOM_ID {
+                            new_id = .None
+                        } else if rm.name == vein_core.ATOM_CLASS {
+                            new_classes = []
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+
+            dom.nodes[idx].data = .Element {
+                tag: tag,
+                tag_name: move tag_name,
+                ns: ns,
+                attrs: move a_vec,
+                id_attr: move new_id,
+                classes: move new_classes,
+                template_content: template_content,
+            }
+        }
+        other => {
+            dom.nodes[idx].data = move other
+            return false
+        }
+    }
+    if removed {
+        dom.mark_dirty(id, DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT)
+    }
+    removed
+}
+
+/// Returns the cached `id` attribute value of Element `id`, if present.
+@inline
+pub fn DomArena.get_id(dom: DomArena, id: NodeId) -> Option<view str> {
+    if !dom.is_valid(id) { return .None }
+    if dom.nodes[id.raw.to_u64()].data is .Element { id_attr, .. } {
+        if id_attr is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Returns `true` if Element `id` has class token `cls`.
+pub fn DomArena.has_class(dom: DomArena, id: NodeId, cls: str) -> bool {
+    if !dom.is_valid(id) || cls == "" { return false }
+    if dom.nodes[id.raw.to_u64()].data is .Element { classes, .. } {
+        for i in 0..classes.len() {
+            if classes[i] == cls {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns the number of cached class tokens on Element `id`.
+@inline
+pub fn DomArena.class_count(dom: DomArena, id: NodeId) -> u64 {
+    if !dom.is_valid(id) { return 0 }
+    if dom.nodes[id.raw.to_u64()].data is .Element { classes, .. } {
+        classes.len()
+    } else {
+        0
+    }
+}
+
+/// Zero-copy borrow of the `idx`-th class token on Element `id`.
+@inline
+pub fn DomArena.class_at(dom: DomArena, id: NodeId, idx: u64) -> Option<view str> {
+    if !dom.is_valid(id) { return .None }
+    if dom.nodes[id.raw.to_u64()].data is .Element { classes, .. } {
+        if idx < classes.len() {
+            return .Some(classes[idx])
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `token` is a valid non-empty classList token (contains no ASCII whitespace).
+priv fn is_valid_class_token(token: str) -> bool {
+    let bytes: [u8] = token
+    if bytes.len() == 0 { return false }
+    for i in 0..bytes.len() {
+        if is_ascii_whitespace_byte(bytes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Adds `cls` to Element `id`'s classList (no-op if invalid or already present).
+/// Returns `true` if added.
+pub fn DomArena.class_list_add(mut dom: DomArena, id: NodeId, cls: str) -> bool {
+    if !dom.is_valid(id) || !is_valid_class_token(cls) { return false }
+    if !dom.nodes[id.raw.to_u64()].is_element() { return false }
+    if dom.has_class(id, cls) {
+        return false
+    }
+    let idx = id.raw.to_u64()
+    let owned_cls = own_str(cls)
+    let updated_str = ""
+    let old = std.mem.replace(mut dom.nodes[idx].data, .DocumentFragment)
+    match move old {
+        .Element { tag, tag_name, ns, attrs, id_attr, classes, template_content } => {
+            let c_vec = move classes
+            c_vec.push(move owned_cls)
+            updated_str = join_tokens_with_space(c_vec)
+            dom.nodes[idx].data = .Element {
+                tag: tag,
+                tag_name: move tag_name,
+                ns: ns,
+                attrs: move attrs,
+                id_attr: move id_attr,
+                classes: move c_vec,
+                template_content: template_content,
+            }
+        }
+        other => {
+            dom.nodes[idx].data = move other
+            return false
+        }
+    }
+    dom.set_attr(id, "class", updated_str)
+    true
+}
+
+/// Removes `cls` from Element `id`'s classList. Returns `true` if removed.
+pub fn DomArena.class_list_remove(mut dom: DomArena, id: NodeId, cls: str) -> bool {
+    if !dom.is_valid(id) || !is_valid_class_token(cls) { return false }
+    if !dom.has_class(id, cls) {
+        return false
+    }
+    let idx = id.raw.to_u64()
+    let owned_cls = own_str(cls)
+    let updated_str = ""
+    let old = std.mem.replace(mut dom.nodes[idx].data, .DocumentFragment)
+    match move old {
+        .Element { tag, tag_name, ns, attrs, id_attr, classes, template_content } => {
+            let kept: Vec<str> = []
+            for i in 0..classes.len() {
+                if classes[i] != owned_cls {
+                    kept.push(own_str(classes[i]))
+                }
+            }
+            updated_str = join_tokens_with_space(kept)
+            dom.nodes[idx].data = .Element {
+                tag: tag,
+                tag_name: move tag_name,
+                ns: ns,
+                attrs: move attrs,
+                id_attr: move id_attr,
+                classes: move kept,
+                template_content: template_content,
+            }
+        }
+        other => {
+            dom.nodes[idx].data = move other
+            return false
+        }
+    }
+    dom.set_attr(id, "class", updated_str)
+    true
+}
+
+/// Toggles `cls` on Element `id`'s classList. Returns `true` if `cls` is now present.
+pub fn DomArena.class_list_toggle(mut dom: DomArena, id: NodeId, cls: str) -> bool {
+    if !dom.is_valid(id) || !is_valid_class_token(cls) { return false }
+    if dom.has_class(id, cls) {
+        dom.class_list_remove(id, cls)
+        false
+    } else {
+        dom.class_list_add(id, cls)
+        true
+    }
+}
+
+/// Returns the Element's inline `style` attribute value, if present.
+@inline
+pub fn DomArena.inline_style(dom: DomArena, id: NodeId) -> Option<view str> {
+    dom.get_attr_by_atom(id, vein_core.ATOM_ATTR_STYLE)
+}
+
+// ============================================================================
+// Query, Traversal & Dirty-Flag Propagation APIs
+// ============================================================================
+
+/// Returns all direct children of `id` in tree order.
+pub fn DomArena.children(dom: DomArena, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    if !dom.is_valid(id) { return out }
+    let cur = dom.nodes[id.raw.to_u64()].first_child
+    while cur is .Some(ch) {
+        out.push(ch)
+        cur = dom.nodes[ch.raw.to_u64()].next_sibling
+    }
+    out
+}
+
+/// Returns all direct Element children of `id` in tree order.
+pub fn DomArena.element_children(dom: DomArena, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    if !dom.is_valid(id) { return out }
+    let cur = dom.nodes[id.raw.to_u64()].first_child
+    while cur is .Some(ch) {
+        if dom.nodes[ch.raw.to_u64()].is_element() {
+            out.push(ch)
+        }
+        cur = dom.nodes[ch.raw.to_u64()].next_sibling
+    }
+    out
+}
+
+/// Computes WHATWG DOM `Node.textContent` iteratively (zero recursion).
+pub fn DomArena.text_content(dom: DomArena, id: NodeId) -> str {
+    if !dom.is_valid(id) { return "" }
+    match dom.nodes[id.raw.to_u64()].data {
+        .Text { data } => return own_str(data)
+        .Comment { data } => return own_str(data)
+        .ProcessingInstruction { data, .. } => return own_str(data)
+        .Document { .. } => return ""
+        .DocumentType { .. } => return ""
+        _ => {}
+    }
+
+    let buf = std.bytes.Bytes.new()
+    // Pre-order DFS stack: push children in reverse sibling order so first_child pops first.
+    let stack: Vec<NodeId> = []
+    let ch = dom.nodes[id.raw.to_u64()].last_child
+    while ch is .Some(c) {
+        stack.push(c)
+        ch = dom.nodes[c.raw.to_u64()].prev_sibling
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? id
+        let idx = cur.raw.to_u64()
+        if dom.nodes[idx].data is .Text { data } {
+            buf.push_str(data)
+        } else {
+            let sub = dom.nodes[idx].last_child
+            while sub is .Some(s) {
+                stack.push(s)
+                sub = dom.nodes[s.raw.to_u64()].prev_sibling
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move buf) ?? ""
+}
+
+/// Implements WHATWG DOM `Node.textContent = text`.
+pub fn DomArena.set_text_content(mut dom: DomArena, id: NodeId, text: str) {
+    if !dom.is_valid(id) { return }
+    let owned = own_str(text)
+    let idx = id.raw.to_u64()
+    if dom.nodes[idx].is_text() || dom.nodes[idx].is_comment() || dom.nodes[idx].is_processing_instruction() {
+        dom.set_text_data(id, owned)
+        return
+    }
+    if dom.nodes[idx].is_document() || dom.nodes[idx].is_doctype() {
+        return
+    }
+    // Element or DocumentFragment: remove all existing children.
+    let cur = dom.nodes[idx].first_child
+    while cur is .Some(ch) {
+        let next = dom.nodes[ch.raw.to_u64()].next_sibling
+        dom.detach(ch)
+        cur = next
+    }
+    if owned != "" {
+        let txt = dom.create_text(owned)
+        let _ = dom.append_child(id, txt)
+    } else {
+        dom.mark_dirty(id, DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT)
+    }
+}
+
+/// Iterative pre-order search for the first descendant Element of `scope` matching `id_str`.
+pub fn DomArena.get_element_by_id_in(dom: DomArena, scope: NodeId, id_str: str) -> Option<NodeId> {
+    if !dom.is_valid(scope) || id_str == "" { return .None }
+    let stack: Vec<NodeId> = []
+    let ch = dom.nodes[scope.raw.to_u64()].last_child
+    while ch is .Some(c) {
+        stack.push(c)
+        ch = dom.nodes[c.raw.to_u64()].prev_sibling
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? scope
+        let idx = cur.raw.to_u64()
+        if dom.nodes[idx].data is .Element { id_attr, .. } {
+            if id_attr is .Some(v) && v == id_str {
+                return .Some(cur)
+            }
+        }
+        let sub = dom.nodes[idx].last_child
+        while sub is .Some(s) {
+            stack.push(s)
+            sub = dom.nodes[s.raw.to_u64()].prev_sibling
+        }
+    }
+    .None
+}
+
+/// Document-wide `getElementById`.
+pub fn DomArena.get_element_by_id(dom: DomArena, id_str: str) -> Option<NodeId> {
+    dom.get_element_by_id_in(dom.root, id_str)
+}
+
+/// Iterative pre-order search for all descendant Elements of `scope` matching `tag`
+/// (supports `"*"` wildcard; ASCII case-insensitive for HTML elements).
+pub fn DomArena.get_elements_by_tag_name_in(dom: DomArena, scope: NodeId, tag: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    if !dom.is_valid(scope) { return out }
+    let wildcard = tag == "*"
+    let stack: Vec<NodeId> = []
+    let ch = dom.nodes[scope.raw.to_u64()].last_child
+    while ch is .Some(c) {
+        stack.push(c)
+        ch = dom.nodes[c.raw.to_u64()].prev_sibling
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? scope
+        let idx = cur.raw.to_u64()
+        if dom.nodes[idx].data is .Element { tag_name, ns, .. } {
+            let matched = if wildcard {
+                true
+            } else if ns == .Html {
+                vein_core.ascii_eq_ignore_case(tag_name, tag)
+            } else {
+                tag_name == tag
+            }
+            if matched {
+                out.push(cur)
+            }
+        }
+        let sub = dom.nodes[idx].last_child
+        while sub is .Some(s) {
+            stack.push(s)
+            sub = dom.nodes[s.raw.to_u64()].prev_sibling
+        }
+    }
+    out
+}
+
+/// Document-wide `getElementsByTagName`.
+pub fn DomArena.get_elements_by_tag_name(dom: DomArena, tag: str) -> Vec<NodeId> {
+    dom.get_elements_by_tag_name_in(dom.root, tag)
+}
+
+/// Iterative pre-order search for all descendant Elements of `scope` possessing ALL
+/// whitespace-separated class tokens in `cls`.
+pub fn DomArena.get_elements_by_class_name_in(dom: DomArena, scope: NodeId, cls: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    if !dom.is_valid(scope) { return out }
+    let wanted = split_ascii_whitespace(cls)
+    if wanted.len() == 0 { return out }
+
+    let stack: Vec<NodeId> = []
+    let ch = dom.nodes[scope.raw.to_u64()].last_child
+    while ch is .Some(c) {
+        stack.push(c)
+        ch = dom.nodes[c.raw.to_u64()].prev_sibling
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? scope
+        let idx = cur.raw.to_u64()
+        if dom.nodes[idx].is_element() {
+            let all_match = for wi in 0..wanted.len() {
+                if !dom.has_class(cur, wanted[wi]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_match {
+                out.push(cur)
+            }
+        }
+        let sub = dom.nodes[idx].last_child
+        while sub is .Some(s) {
+            stack.push(s)
+            sub = dom.nodes[s.raw.to_u64()].prev_sibling
+        }
+    }
+    out
+}
+
+/// Document-wide `getElementsByClassName`.
+pub fn DomArena.get_elements_by_class_name(dom: DomArena, cls: str) -> Vec<NodeId> {
+    dom.get_elements_by_class_name_in(dom.root, cls)
+}
+
+/// Returns `true` iff `ancestor` is `descendant` or an ancestor of `descendant` (O(depth)).
+pub fn DomArena.contains(dom: DomArena, ancestor: NodeId, descendant: NodeId) -> bool {
+    if !dom.is_valid(ancestor) || !dom.is_valid(descendant) {
+        return false
+    }
+    let cur: Option<NodeId> = .Some(descendant)
+    while cur is .Some(n) {
+        if n == ancestor {
+            return true
+        }
+        cur = dom.nodes[n.raw.to_u64()].parent
+    }
+    false
+}
+
+/// Marks `id` with `flags` and propagates subtree dirty bits up to the root,
+/// short-circuiting as soon as an ancestor already carries all propagated bits.
+pub fn DomArena.mark_dirty(mut dom: DomArena, id: NodeId, flags: u8) {
+    if !dom.is_valid(id) || flags == 0 { return }
+    let idx = id.raw.to_u64()
+    dom.nodes[idx].dirty_flags |= flags
+
+    let prop: u8 = 0
+    if (flags & (DIRTY_STYLE | DIRTY_SUBTREE_STYLE)) != 0 {
+        prop |= DIRTY_SUBTREE_STYLE
+    }
+    if (flags & (DIRTY_LAYOUT | DIRTY_SUBTREE_LAYOUT)) != 0 {
+        prop |= DIRTY_SUBTREE_LAYOUT
+    }
+    if (flags & DIRTY_PAINT) != 0 {
+        prop |= DIRTY_PAINT
+    }
+    if prop == 0 { return }
+
+    let cur = dom.nodes[idx].parent
+    while cur is .Some(anc) {
+        let a_idx = anc.raw.to_u64()
+        let prev = dom.nodes[a_idx].dirty_flags
+        let next = prev | prop
+        if next == prev {
+            break
+        }
+        dom.nodes[a_idx].dirty_flags = next
+        cur = dom.nodes[a_idx].parent
+    }
+}
+
+/// Returns the current dirty bitmask on `id` (or `0` if invalid).
+@inline
+pub fn DomArena.dirty_flags(dom: DomArena, id: NodeId) -> u8 {
+    if !dom.is_valid(id) { return 0 }
+    dom.nodes[id.raw.to_u64()].dirty_flags
+}
+
+/// Returns `true` if any bit in `flags` is currently set on `id`.
+@inline
+pub fn DomArena.is_dirty(dom: DomArena, id: NodeId, flags: u8) -> bool {
+    (dom.dirty_flags(id) & flags) != 0
+}
+
+/// Clears all dirty flags across every node in the arena.
+pub fn DomArena.clear_dirty(mut dom: DomArena) {
+    for i in 0..dom.nodes.len() {
+        dom.nodes[i].dirty_flags = 0
+    }
+}
+
+/// Clears specific dirty bits on a single node `id`.
+pub fn DomArena.clear_node_dirty(mut dom: DomArena, id: NodeId, flags: u8) {
+    if !dom.is_valid(id) { return }
+    let idx = id.raw.to_u64()
+    dom.nodes[idx].dirty_flags &= (255u8 ^ flags)
+}

@@ -1,0 +1,510 @@
+/// Foreign content handling (SVG and MathML namespace switching, tag/attribute
+/// case and namespace adjustments, integration points), main tree-construction
+/// dispatch loop, and public HTML5 parsing entry points.
+namespace vein_html
+
+// ============================================================================
+// Foreign Tag & Attribute Adjustments
+// ============================================================================
+
+/// Normalizes lowercased SVG filter-effect element names (`fe*`) to camelCase.
+priv fn normalize_svg_filter_tag(name: str) -> Option<str> {
+    match name {
+        "feblend" => .Some("feBlend")
+        "fecolormatrix" => .Some("feColorMatrix")
+        "fecomponenttransfer" => .Some("feComponentTransfer")
+        "fecomposite" => .Some("feComposite")
+        "feconvolvematrix" => .Some("feConvolveMatrix")
+        "fediffuselighting" => .Some("feDiffuseLighting")
+        "fedisplacementmap" => .Some("feDisplacementMap")
+        "fedistantlight" => .Some("feDistantLight")
+        "fedropshadow" => .Some("feDropShadow")
+        "feflood" => .Some("feFlood")
+        "fefunca" => .Some("feFuncA")
+        "fefuncb" => .Some("feFuncB")
+        "fefuncg" => .Some("feFuncG")
+        "fefuncr" => .Some("feFuncR")
+        "fegaussianblur" => .Some("feGaussianBlur")
+        "feimage" => .Some("feImage")
+        "femerge" => .Some("feMerge")
+        "femergenode" => .Some("feMergeNode")
+        "femorphology" => .Some("feMorphology")
+        "feoffset" => .Some("feOffset")
+        "fepointlight" => .Some("fePointLight")
+        "fespecularlighting" => .Some("feSpecularLighting")
+        "fespotlight" => .Some("feSpotLight")
+        "fetile" => .Some("feTile")
+        "feturbulence" => .Some("feTurbulence")
+        _ => .None
+    }
+}
+
+/// Restores canonical camelCase for SVG element local names.
+priv fn normalize_svg_tag_name(name: str) -> str {
+    if normalize_svg_filter_tag(name) is .Some(mapped) {
+        return clone_str_owned(mapped)
+    }
+    match name {
+        "altglyph" => "altGlyph"
+        "altglyphdef" => "altGlyphDef"
+        "altglyphitem" => "altGlyphItem"
+        "animatecolor" => "animateColor"
+        "animatemotion" => "animateMotion"
+        "animatetransform" => "animateTransform"
+        "clippath" => "clipPath"
+        "foreignobject" => "foreignObject"
+        "glyphref" => "glyphRef"
+        "lineargradient" => "linearGradient"
+        "radialgradient" => "radialGradient"
+        "textpath" => "textPath"
+        _ => clone_str_owned(name)
+    }
+}
+
+priv fn normalize_svg_attr_anim_and_paint(name: str) -> Option<str> {
+    match name {
+        "attributename" => .Some("attributeName")
+        "attributetype" => .Some("attributeType")
+        "baseprofile" => .Some("baseProfile")
+        "calcmode" => .Some("calcMode")
+        "clippathunits" => .Some("clipPathUnits")
+        "gradienttransform" => .Some("gradientTransform")
+        "gradientunits" => .Some("gradientUnits")
+        "keypoints" => .Some("keyPoints")
+        "keysplines" => .Some("keySplines")
+        "keytimes" => .Some("keyTimes")
+        "markerheight" => .Some("markerHeight")
+        "markerunits" => .Some("markerUnits")
+        "markerwidth" => .Some("markerWidth")
+        "maskcontentunits" => .Some("maskContentUnits")
+        "maskunits" => .Some("maskUnits")
+        "patterncontentunits" => .Some("patternContentUnits")
+        "patterntransform" => .Some("patternTransform")
+        "patternunits" => .Some("patternUnits")
+        "repeatcount" => .Some("repeatCount")
+        "repeatdur" => .Some("repeatDur")
+        "spreadmethod" => .Some("spreadMethod")
+        _ => .None
+    }
+}
+
+priv fn normalize_svg_attr_filter_and_geom(name: str) -> Option<str> {
+    match name {
+        "basefrequency" => .Some("baseFrequency")
+        "diffuseconstant" => .Some("diffuseConstant")
+        "edgemode" => .Some("edgeMode")
+        "filterunits" => .Some("filterUnits")
+        "glyphref" => .Some("glyphRef")
+        "kernelmatrix" => .Some("kernelMatrix")
+        "kernelunitlength" => .Some("kernelUnitLength")
+        "lengthadjust" => .Some("lengthAdjust")
+        "limitingconeangle" => .Some("limitingConeAngle")
+        "numoctaves" => .Some("numOctaves")
+        "pathlength" => .Some("pathLength")
+        "pointsatx" => .Some("pointsAtX")
+        "pointsaty" => .Some("pointsAtY")
+        "pointsatz" => .Some("pointsAtZ")
+        "preservealpha" => .Some("preserveAlpha")
+        "preserveaspectratio" => .Some("preserveAspectRatio")
+        "primitiveunits" => .Some("primitiveUnits")
+        "refx" => .Some("refX")
+        "refy" => .Some("refY")
+        "requiredextensions" => .Some("requiredExtensions")
+        "requiredfeatures" => .Some("requiredFeatures")
+        "specularconstant" => .Some("specularConstant")
+        "specularexponent" => .Some("specularExponent")
+        "startoffset" => .Some("startOffset")
+        "stddeviation" => .Some("stdDeviation")
+        "stitchtiles" => .Some("stitchTiles")
+        "surfacescale" => .Some("surfaceScale")
+        "systemlanguage" => .Some("systemLanguage")
+        "tablevalues" => .Some("tableValues")
+        "targetx" => .Some("targetX")
+        "targety" => .Some("targetY")
+        "textlength" => .Some("textLength")
+        "viewbox" => .Some("viewBox")
+        "viewtarget" => .Some("viewTarget")
+        "xchannelselector" => .Some("xChannelSelector")
+        "ychannelselector" => .Some("yChannelSelector")
+        "zoomandpan" => .Some("zoomAndPan")
+        _ => .None
+    }
+}
+
+priv fn normalize_svg_attr_name(name: str) -> str {
+    if normalize_svg_attr_anim_and_paint(name) is .Some(mapped) {
+        return clone_str_owned(mapped)
+    }
+    if normalize_svg_attr_filter_and_geom(name) is .Some(mapped) {
+        return clone_str_owned(mapped)
+    }
+    clone_str_owned(name)
+}
+
+priv fn normalize_mathml_attr_name(name: str) -> str {
+    if name == "definitionurl" {
+        "definitionURL"
+    } else {
+        clone_str_owned(name)
+    }
+}
+
+/// Maps foreign attribute names in the `xlink`, `xml`, and `xmlns` namespaces into
+/// `(ns_uri, prefix, local_name)`.
+priv fn resolve_foreign_attr_ns(name: str) -> (Option<str>, Option<str>, str) {
+    match name {
+        "xlink:actuate" => (.Some(vein_dom.NS_XLINK), .Some("xlink"), "actuate")
+        "xlink:arcrole" => (.Some(vein_dom.NS_XLINK), .Some("xlink"), "arcrole")
+        "xlink:href" => (.Some(vein_dom.NS_XLINK), .Some("xlink"), "href")
+        "xlink:role" => (.Some(vein_dom.NS_XLINK), .Some("xlink"), "role")
+        "xlink:show" => (.Some(vein_dom.NS_XLINK), .Some("xlink"), "show")
+        "xlink:title" => (.Some(vein_dom.NS_XLINK), .Some("xlink"), "title")
+        "xlink:type" => (.Some(vein_dom.NS_XLINK), .Some("xlink"), "type")
+        "xml:lang" => (.Some(vein_dom.NS_XML), .Some("xml"), "lang")
+        "xml:space" => (.Some(vein_dom.NS_XML), .Some("xml"), "space")
+        "xmlns" => (.Some(vein_dom.NS_XMLNS), .None, "xmlns")
+        "xmlns:xlink" => (.Some(vein_dom.NS_XMLNS), .Some("xmlns"), "xlink")
+        _ => (.None, .None, clone_str_owned(name))
+    }
+}
+
+priv fn adjust_svg_and_foreign_attrs(
+    mut dom: vein_dom.DomArena,
+    attrs: Vec<TokenAttribute>,
+) -> Vec<vein_dom.Attr> {
+    let s = attrs.view_of()
+    let out: Vec<vein_dom.Attr> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let adj = normalize_svg_attr_name(s[i].name)
+        let (ns_opt, pfx_opt, local) = resolve_foreign_attr_ns(adj)
+        let atom = dom.atoms.intern(local)
+        out.push(vein_dom.Attr.with_ns(ns_opt, pfx_opt, atom, local, s[i].value))
+    }
+    out
+}
+
+priv fn adjust_mathml_and_foreign_attrs(
+    mut dom: vein_dom.DomArena,
+    attrs: Vec<TokenAttribute>,
+) -> Vec<vein_dom.Attr> {
+    let s = attrs.view_of()
+    let out: Vec<vein_dom.Attr> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let adj = normalize_mathml_attr_name(s[i].name)
+        let (ns_opt, pfx_opt, local) = resolve_foreign_attr_ns(adj)
+        let atom = dom.atoms.intern(local)
+        out.push(vein_dom.Attr.with_ns(ns_opt, pfx_opt, atom, local, s[i].value))
+    }
+    out
+}
+
+// ============================================================================
+// Foreign Content Rules & HTML/Foreign Dispatch
+// ============================================================================
+
+priv fn is_foreign_breakout_tag(name: str, attrs: Vec<TokenAttribute>) -> bool {
+    if name == "font" {
+        return token_has_attr(attrs, "color")
+            || token_has_attr(attrs, "face")
+            || token_has_attr(attrs, "size")
+    }
+    match name {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div"
+        | "dl" | "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head"
+        | "hr" | "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p"
+        | "pre" | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup"
+        | "table" | "tt" | "u" | "ul" | "var" => true
+        _ => false
+    }
+}
+
+priv fn should_use_html_rules(tb: TreeBuilder, tok: Token) -> bool {
+    if tb.force_html_rules_once { return true }
+    if tb.open_elements.is_empty() { return true }
+    if tok is .Eof { return true }
+    let .Some(adj) = adjusted_current_node(tb) else { return true }
+    let ns = node_ns(tb.dom, adj)
+    if ns == .Html { return true }
+
+    if is_mathml_text_integration_point(tb.dom, adj) {
+        match tok {
+            .Character { .. } => return true
+            .StartTag { name, .. } => {
+                if name != "mglyph" && name != "malignmark" {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if is_node_ns_tag(tb.dom, adj, .MathMl, "annotation-xml") {
+        if tok is .StartTag { name, .. } {
+            if name == "svg" { return true }
+        }
+    }
+
+    if is_html_integration_point(tb.dom, adj) {
+        if tok is .StartTag { .. } || tok is .Character { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn process_in_foreign_content(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match move tok {
+        .Character { data } => {
+            let (cleaned, has_non_ws) = replace_nuls_for_foreign(data)
+            if cleaned != "" {
+                insert_character_str(mut tb, cleaned)
+            }
+            if has_non_ws {
+                tb.frameset_ok = false
+            }
+            .Done
+        }
+        .Comment { data } => {
+            insert_comment(mut tb, data, .None)
+            .Done
+        }
+        .Doctype { .. } => .Done
+        .ProcessingInstruction { target, data } => {
+            insert_processing_instruction(mut tb, target, data, .None)
+            .Done
+        }
+        .StartTag { name, attrs, self_closing } => {
+            if is_foreign_breakout_tag(name, attrs) {
+                if !tb.is_fragment {
+                    while tb.open_elements.len() > 1 {
+                        let _ = pop_open_element(mut tb)
+                        let stop = match current_node(tb) {
+                            .Some(cur) => node_ns(tb.dom, cur) == .Html
+                                || is_mathml_text_integration_point(tb.dom, cur)
+                                || is_html_integration_point(tb.dom, cur)
+                            .None => true
+                        }
+                        if stop { break }
+                    }
+                } else {
+                    while tb.open_elements.len() > 1 {
+                        let _ = pop_open_element(mut tb)
+                        let stop = match current_node(tb) {
+                            .Some(cur) => node_ns(tb.dom, cur) == .Html
+                                || is_mathml_text_integration_point(tb.dom, cur)
+                                || is_html_integration_point(tb.dom, cur)
+                            .None => true
+                        }
+                        if stop { break }
+                    }
+                }
+                return .ReprocessHtml { tok: .StartTag { name: move name, attrs: move attrs, self_closing: self_closing } }
+            }
+
+            let cur_ns: vein_dom.Namespace = match adjusted_current_node(tb) {
+                .Some(adj) => node_ns(tb.dom, adj)
+                .None => .Html
+            }
+            let (final_tag, dom_attrs) = match cur_ns {
+                .MathMl => {
+                    let da = adjust_mathml_and_foreign_attrs(mut tb.dom, attrs)
+                    (clone_str_owned(name), move da)
+                }
+                .Svg => {
+                    let da = adjust_svg_and_foreign_attrs(mut tb.dom, attrs)
+                    (normalize_svg_tag_name(name), move da)
+                }
+                .Html => {
+                    let da = adjust_mathml_and_foreign_attrs(mut tb.dom, attrs)
+                    (clone_str_owned(name), move da)
+                }
+            }
+            let _ = insert_foreign_element(mut tb, final_tag, cur_ns, move dom_attrs, self_closing)
+            if self_closing { tb.ack_self_closing = true }
+            .Done
+        }
+        .EndTag { name } => {
+            if name == "br" || name == "p" {
+                while tb.open_elements.len() > 1 {
+                    let _ = pop_open_element(mut tb)
+                    let stop = match current_node(tb) {
+                        .Some(cur) => node_ns(tb.dom, cur) == .Html
+                            || is_mathml_text_integration_point(tb.dom, cur)
+                            || is_html_integration_point(tb.dom, cur)
+                        .None => true
+                    }
+                    if stop { break }
+                }
+                return .ReprocessHtml { tok: .EndTag { name: move name } }
+            }
+
+            let n = tb.open_elements.len()
+            if n == 0 { return .Done }
+            let idx = n - 1
+            let top = tb.open_elements[idx]
+            if is_node_ns_tag(tb.dom, top, .Svg, "script") && name == "script" {
+                let _ = pop_open_element(mut tb)
+                return .Done
+            }
+
+            loop {
+                let node = tb.open_elements[idx]
+                if idx == 0 {
+                    return .Done
+                }
+                if node_ns(tb.dom, node) == .Html {
+                    return .ReprocessHtml { tok: .EndTag { name: move name } }
+                }
+                let matches = match tb.dom.tag_name(node) {
+                    .Some(tname) => vein_core.ascii_eq_ignore_case(tname, name)
+                    .None => false
+                }
+                if matches {
+                    while tb.open_elements.len() > idx {
+                        let _ = pop_open_element(mut tb)
+                    }
+                    return .Done
+                }
+                idx -= 1
+            }
+        }
+        .Eof => .Done
+    }
+}
+
+// ============================================================================
+// Main Tree-Construction Dispatch Loop & Public Entry Points
+// ============================================================================
+
+priv fn dispatch_html_mode(mut tb: TreeBuilder, move tok: Token) -> ProcessOutcome {
+    match tb.insertion_mode {
+        .Initial => process_initial(mut tb, move tok)
+        .BeforeHtml => process_before_html(mut tb, move tok)
+        .BeforeHead => process_before_head(mut tb, move tok)
+        .InHead => process_in_head(mut tb, move tok)
+        .InHeadNoscript => process_in_head_noscript(mut tb, move tok)
+        .AfterHead => process_after_head(mut tb, move tok)
+        .InBody => process_in_body(mut tb, move tok)
+        .Text => process_text(mut tb, move tok)
+        .InTable => process_in_table(mut tb, move tok)
+        .InTableText => process_in_table_text(mut tb, move tok)
+        .InCaption => process_in_caption(mut tb, move tok)
+        .InColumnGroup => process_in_column_group(mut tb, move tok)
+        .InTableBody => process_in_table_body(mut tb, move tok)
+        .InRow => process_in_row(mut tb, move tok)
+        .InCell => process_in_cell(mut tb, move tok)
+        .InSelect => process_in_select(mut tb, move tok)
+        .InSelectInTable => process_in_select_in_table(mut tb, move tok)
+        .InTemplate => process_in_template(mut tb, move tok)
+        .AfterBody => process_after_body(mut tb, move tok)
+        .InFrameset => process_in_frameset(mut tb, move tok)
+        .AfterFrameset => process_after_frameset(mut tb, move tok)
+        .AfterAfterBody => process_after_after_body(mut tb, move tok)
+        .AfterAfterFrameset => process_after_after_frameset(mut tb, move tok)
+    }
+}
+
+/// Strips a single leading U+000A LF byte from `s` if present (used after `<pre>`, `<listing>`, `<textarea>`).
+priv fn strip_single_leading_lf(s: str) -> str {
+    let bs: [u8] = s
+    if bs.len() > 0 && bs[0] == 0x0A {
+        if bs.len() == 1 { return "" }
+        let tail: view str = s[1..bs.len()]
+        return clone_str_owned(tail)
+    }
+    clone_str_owned(s)
+}
+
+priv fn process_token(mut tb: TreeBuilder, move initial_tok: Token) {
+    let tok = move initial_tok
+    if tb.ignore_lf {
+        tb.ignore_lf = false
+        if tok is .Character { data } {
+            let trimmed = strip_single_leading_lf(data)
+            if trimmed == "" { return }
+            tok = .Character { data: move trimmed }
+        }
+    }
+
+    loop {
+        tb.ack_self_closing = false
+        let use_html = should_use_html_rules(tb, tok)
+        tb.force_html_rules_once = false
+        let outcome = if use_html {
+            dispatch_html_mode(mut tb, move tok)
+        } else {
+            process_in_foreign_content(mut tb, move tok)
+        }
+        match move outcome {
+            .Done => break
+            .Reprocess { tok: next_tok } => {
+                tok = move next_tok
+            }
+            .ReprocessHtml { tok: next_tok } => {
+                tb.force_html_rules_once = true
+                tok = move next_tok
+            }
+        }
+    }
+}
+
+priv fn run_tree_builder(mut tb: TreeBuilder) {
+    while !tb.stop_parsing {
+        let tok = tb.tokenizer.next_token()
+        let is_eof = tok is .Eof
+        process_token(mut tb, move tok)
+        if is_eof {
+            break
+        }
+    }
+    finalize_open_selects(mut tb)
+}
+
+/// Parses a complete HTML5 document string into a `vein_dom.DomArena` following
+/// the full WHATWG HTML5 tokenization and tree-construction specification.
+pub fn parse_document(html: str, script_enabled: bool) -> vein_dom.DomArena {
+    let tb = TreeBuilder.new(html, script_enabled)
+    run_tree_builder(mut tb)
+    move tb.dom
+}
+
+/// Convenience entry point equivalent to `parse_document(html, true)`.
+pub fn parse_html(html: str) -> vein_dom.DomArena {
+    parse_document(html, true)
+}
+
+/// Parses an HTML5 fragment in the context of `(context_tag, context_ns)` per
+/// WHATWG §13.4, allocating nodes directly in `dom` and returning the detached
+/// top-level child `NodeId`s in document order.
+pub fn parse_fragment(
+    mut dom: vein_dom.DomArena,
+    context_tag: str,
+    context_ns: vein_dom.Namespace,
+    html: str,
+    script_enabled: bool,
+) -> Vec<vein_dom.NodeId> {
+    let taken_dom = std.mem.replace(mut dom, vein_dom.DomArena.new())
+    let (tb, temp_doc, ctx_el, root_html) = tree_builder_for_fragment(
+        move taken_dom,
+        context_tag,
+        context_ns,
+        html,
+        script_enabled,
+    )
+    run_tree_builder(mut tb)
+
+    let out_dom = move tb.dom
+    let result: Vec<vein_dom.NodeId> = Vec.new()
+    let cur = out_dom.first_child(root_html)
+    while cur is .Some(ch) {
+        let next = out_dom.next_sibling(ch)
+        let _ = out_dom.detach(ch)
+        result.push(ch)
+        cur = next
+    }
+    out_dom.free_node(root_html)
+    out_dom.free_node(ctx_el)
+    out_dom.free_node(temp_doc)
+    dom = move out_dom
+    result
+}

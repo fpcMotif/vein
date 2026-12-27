@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>overflow:hidden clips paint without altering child layout box</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .clip { width: 200px; height: 100px; overflow: hidden; padding: 10px; box-sizing: border-box; }
+        .big { width: 350px; height: 250px; }
+        .after { width: 200px; height: 40px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="clip" data-t="clip"><div class="big" data-t="big"></div></div>
+        <div class="after" data-t="after"></div>
+        
+</body>
+</html>

@@ -1,0 +1,914 @@
+/// CSS Syntax Level 3 Tokenizer (§4).
+///
+/// Pure, zero-unsafe tokenizer supporting full CSS input preprocessing,
+/// escape sequences (`\HHHHHH`), comments, strings, unquoted URLs, numbers
+/// (including scientific notation), dimensions, percentages, CDO/CDC, hashes,
+/// functions, at-keywords, and `css-parsing-tests` JSON serialization.
+namespace vein_css
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HashType {
+    Id
+    Unrestricted
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum NumberKind {
+    Integer
+    Number
+}
+
+@derive(Eq, Show)
+pub enum Token {
+    Ident(str)
+    Function(str)
+    AtKeyword(str)
+    Hash { value: str, kind: HashType }
+    Str(str)
+    BadString
+    Url(str)
+    BadUrl
+    Delim(u32)
+    Number { repr: str, value: f64, kind: NumberKind }
+    Percentage { repr: str, value: f64, kind: NumberKind }
+    Dimension { repr: str, value: f64, kind: NumberKind, unit: str }
+    Whitespace
+    Cdo
+    Cdc
+    Colon
+    Semicolon
+    Comma
+    LBracket
+    RBracket
+    LParen
+    RParen
+    LBrace
+    RBrace
+    Eof
+}
+
+// ASCII byte constants
+priv const B_TAB: u8 = 9
+priv const B_LF: u8 = 10
+priv const B_FF: u8 = 12
+priv const B_CR: u8 = 13
+priv const B_SPACE: u8 = 32
+priv const B_BANG: u8 = 33
+priv const B_DQUOTE: u8 = 34
+priv const B_HASH: u8 = 35
+priv const B_PERCENT: u8 = 37
+priv const B_SQUOTE: u8 = 39
+priv const B_LPAREN: u8 = 40
+priv const B_RPAREN: u8 = 41
+priv const B_STAR: u8 = 42
+priv const B_PLUS: u8 = 43
+priv const B_COMMA: u8 = 44
+priv const B_MINUS: u8 = 45
+priv const B_DOT: u8 = 46
+priv const B_SLASH: u8 = 47
+priv const B_0: u8 = 48
+priv const B_9: u8 = 57
+priv const B_COLON: u8 = 58
+priv const B_SEMI: u8 = 59
+priv const B_LT: u8 = 60
+priv const B_GT: u8 = 62
+priv const B_AT: u8 = 64
+priv const B_A: u8 = 65
+priv const B_E: u8 = 69
+priv const B_F: u8 = 70
+priv const B_Z: u8 = 90
+priv const B_LBRACKET: u8 = 91
+priv const B_BACKSLASH: u8 = 92
+priv const B_RBRACKET: u8 = 93
+priv const B_UNDERSCORE: u8 = 95
+priv const B_LOWER_A: u8 = 97
+priv const B_LOWER_E: u8 = 101
+priv const B_LOWER_F: u8 = 102
+priv const B_LOWER_Z: u8 = 122
+priv const B_LBRACE: u8 = 123
+priv const B_RBRACE: u8 = 125
+priv const B_DEL: u8 = 127
+
+/// Preprocesses CSS input stream per CSS Syntax Level 3 §3.3:
+/// - Replaces `\r\n`, `\r`, and `\f` with `\n`.
+/// - Replaces U+0000 with U+FFFD.
+pub fn preprocess_css(input: str) -> str from {} {
+    let bytes: [u8] = input
+    let len = bytes.len()
+    let needs_work = for i in 0..len {
+        let b = bytes[i]
+        if b == 0 || b == B_CR || b == B_FF {
+            break true
+        }
+    } else { false }
+    if !needs_work {
+        return std.text.from_utf8_slice(bytes) ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        let b = bytes[i]
+        if b == B_CR {
+            out.push_byte(B_LF)
+            if i + 1 < len && bytes[i + 1] == B_LF {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if b == B_FF {
+            out.push_byte(B_LF)
+            i += 1
+        } else if b == 0 {
+            out.push_scalar(0xFFFD)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+@inline
+priv fn is_ws(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_LF
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool {
+    b >= B_0 && b <= B_9
+}
+
+@inline
+priv fn hex_val(b: u8) -> i32 {
+    if b >= B_0 && b <= B_9 {
+        return (b - B_0).to_i32()
+    }
+    if b >= B_A && b <= B_F {
+        return (b - B_A + 10).to_i32()
+    }
+    if b >= B_LOWER_A && b <= B_LOWER_F {
+        return (b - B_LOWER_A + 10).to_i32()
+    }
+    -1
+}
+
+@inline
+priv fn is_non_printable(b: u8) -> bool {
+    (b <= 8) || (b == 11) || (b >= 14 && b <= 31) || (b == B_DEL)
+}
+
+@inline
+priv fn is_ident_start_byte(b: u8) -> bool {
+    (b >= B_A && b <= B_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z) || b == B_UNDERSCORE || b >= 0x80
+}
+
+@inline
+priv fn is_ident_byte(b: u8) -> bool {
+    is_ident_start_byte(b) || is_digit(b) || b == B_MINUS
+}
+
+@inline
+priv fn starts_valid_escape(bytes: [u8], pos: u64) -> bool {
+    let len = bytes.len()
+    if pos >= len || bytes[pos] != B_BACKSLASH {
+        return false
+    }
+    if pos + 1 < len && bytes[pos + 1] == B_LF {
+        return false
+    }
+    true
+}
+
+priv fn would_start_ident(bytes: [u8], pos: u64) -> bool {
+    let len = bytes.len()
+    if pos >= len {
+        return false
+    }
+    let b0 = bytes[pos]
+    if b0 == B_MINUS {
+        if pos + 1 >= len {
+            return false
+        }
+        let b1 = bytes[pos + 1]
+        if is_ident_start_byte(b1) || b1 == B_MINUS {
+            return true
+        }
+        return starts_valid_escape(bytes, pos + 1)
+    }
+    if is_ident_start_byte(b0) {
+        return true
+    }
+    if b0 == B_BACKSLASH {
+        return starts_valid_escape(bytes, pos)
+    }
+    false
+}
+
+priv fn would_start_number(bytes: [u8], pos: u64) -> bool {
+    let len = bytes.len()
+    if pos >= len {
+        return false
+    }
+    let b0 = bytes[pos]
+    if b0 == B_PLUS || b0 == B_MINUS {
+        if pos + 1 < len && is_digit(bytes[pos + 1]) {
+            return true
+        }
+        if pos + 2 < len && bytes[pos + 1] == B_DOT && is_digit(bytes[pos + 2]) {
+            return true
+        }
+        return false
+    }
+    if b0 == B_DOT {
+        return pos + 1 < len && is_digit(bytes[pos + 1])
+    }
+    is_digit(b0)
+}
+
+/// Decodes one UTF-8 scalar from `bytes` starting at `pos` and advances `pos`.
+priv fn decode_utf8_at(bytes: [u8], mut pos: u64) -> u32 {
+    let len = bytes.len()
+    if pos >= len {
+        return 0
+    }
+    let b0 = bytes[pos]
+    if b0 < 0x80 {
+        pos += 1
+        return b0.to_u32()
+    }
+    if (b0 & 0xE0) == 0xC0 && pos + 1 < len {
+        let b1 = bytes[pos + 1]
+        pos += 2
+        return ((b0 & 0x1F).to_u32() << 6) | (b1 & 0x3F).to_u32()
+    }
+    if (b0 & 0xF0) == 0xE0 && pos + 2 < len {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        pos += 3
+        return ((b0 & 0x0F).to_u32() << 12) | ((b1 & 0x3F).to_u32() << 6) | (b2 & 0x3F).to_u32()
+    }
+    if (b0 & 0xF8) == 0xF0 && pos + 3 < len {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        let b3 = bytes[pos + 3]
+        pos += 4
+        return ((b0 & 0x07).to_u32() << 18)
+            | ((b1 & 0x3F).to_u32() << 12)
+            | ((b2 & 0x3F).to_u32() << 6)
+            | (b3 & 0x3F).to_u32()
+    }
+    pos += 1
+    0xFFFD
+}
+
+/// Consumes an escaped code point (assuming the leading `\` was already consumed).
+priv fn consume_escaped_cp(bytes: [u8], mut pos: u64) -> u32 {
+    let len = bytes.len()
+    if pos >= len {
+        return 0xFFFD
+    }
+    let hv = hex_val(bytes[pos])
+    if hv >= 0 {
+        let cp: u32 = 0
+        let count: u64 = 0
+        while pos < len && count < 6 {
+            let d = hex_val(bytes[pos])
+            if d < 0 {
+                break
+            }
+            cp = (cp << 4) | d.to_u32()
+            pos += 1
+            count += 1
+        }
+        // Consume optional single trailing whitespace.
+        if pos < len && is_ws(bytes[pos]) {
+            pos += 1
+        }
+        if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+            return 0xFFFD
+        }
+        return cp
+    }
+    decode_utf8_at(bytes, mut pos)
+}
+
+priv fn consume_ident_seq(bytes: [u8], mut pos: u64) -> str from {} {
+    let len = bytes.len()
+    let out = std.bytes.Bytes.new()
+    while pos < len {
+        let b = bytes[pos]
+        if is_ident_byte(b) {
+            out.push_byte(b)
+            pos += 1
+        } else if starts_valid_escape(bytes, pos) {
+            pos += 1
+            let cp = consume_escaped_cp(bytes, mut pos)
+            out.push_scalar(cp)
+        } else {
+            break
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn parse_css_number_val(repr: str) -> f64 {
+    let bytes: [u8] = repr
+    if bytes.len() == 0 {
+        return 0.0
+    }
+    // Strip leading '+' since std.num.parse_f64 may reject leading '+'.
+    let start: u64 = if bytes[0] == B_PLUS { 1 } else { 0 }
+    let slice: view str = repr[start..bytes.len()]
+    let parsed: Option<f64> = try std.num.parse_f64(slice)
+    if parsed is .Some(v) {
+        return v
+    }
+    // Fallback manual parse for edge cases like `.5` or `1e+500`
+    let neg = bytes[0] == B_MINUS
+    let idx: u64 = if bytes[0] == B_PLUS || bytes[0] == B_MINUS { 1 } else { 0 }
+    let int_part: f64 = 0.0
+    while idx < bytes.len() && is_digit(bytes[idx]) {
+        int_part = int_part * 10.0 + (bytes[idx] - B_0).to_f64()
+        idx += 1
+    }
+    let frac_part: f64 = 0.0
+    let frac_div: f64 = 1.0
+    if idx < bytes.len() && bytes[idx] == B_DOT {
+        idx += 1
+        while idx < bytes.len() && is_digit(bytes[idx]) {
+            frac_part = frac_part * 10.0 + (bytes[idx] - B_0).to_f64()
+            frac_div = frac_div * 10.0
+            idx += 1
+        }
+    }
+    let val = int_part + frac_part / frac_div
+    if idx < bytes.len() && (bytes[idx] == B_E || bytes[idx] == B_LOWER_E) {
+        idx += 1
+        let exp_neg = false
+        if idx < bytes.len() && bytes[idx] == B_MINUS {
+            exp_neg = true
+            idx += 1
+        } else if idx < bytes.len() && bytes[idx] == B_PLUS {
+            idx += 1
+        }
+        let exp_val: i32 = 0
+        while idx < bytes.len() && is_digit(bytes[idx]) {
+            if exp_val < 10000 {
+                exp_val = exp_val * 10 + (bytes[idx] - B_0).to_i32()
+            }
+            idx += 1
+        }
+        let signed_exp = if exp_neg { -exp_val } else { exp_val }
+        val = val * std.f64.pow(10.0, signed_exp.to_f64())
+    }
+    if neg { -val } else { val }
+}
+
+priv fn consume_numeric(bytes: [u8], mut pos: u64) -> Token {
+    let len = bytes.len()
+    let start = pos
+    let kind = NumberKind.Integer
+
+    if pos < len && (bytes[pos] == B_PLUS || bytes[pos] == B_MINUS) {
+        pos += 1
+    }
+    while pos < len && is_digit(bytes[pos]) {
+        pos += 1
+    }
+    if pos + 1 < len && bytes[pos] == B_DOT && is_digit(bytes[pos + 1]) {
+        kind = NumberKind.Number
+        pos += 2
+        while pos < len && is_digit(bytes[pos]) {
+            pos += 1
+        }
+    }
+    if pos < len && (bytes[pos] == B_E || bytes[pos] == B_LOWER_E) {
+        let ep = pos + 1
+        if ep < len && (bytes[ep] == B_PLUS || bytes[ep] == B_MINUS) {
+            ep += 1
+        }
+        if ep < len && is_digit(bytes[ep]) {
+            kind = NumberKind.Number
+            pos = ep + 1
+            while pos < len && is_digit(bytes[pos]) {
+                pos += 1
+            }
+        }
+    }
+
+    let repr_buf = std.bytes.Bytes.with_capacity(pos - start)
+    repr_buf.push_bytes(bytes[start..pos])
+    let repr = std.bytes.Bytes.into_str_lossy(move repr_buf)
+    let value = parse_css_number_val(repr)
+
+    if would_start_ident(bytes, pos) {
+        let unit = consume_ident_seq(bytes, mut pos)
+        return Token.Dimension { repr, value, kind, unit }
+    }
+    if pos < len && bytes[pos] == B_PERCENT {
+        pos += 1
+        return Token.Percentage { repr, value, kind }
+    }
+    Token.Number { repr, value, kind }
+}
+
+priv fn consume_string(bytes: [u8], mut pos: u64, quote: u8) -> Token {
+    let len = bytes.len()
+    let out = std.bytes.Bytes.new()
+    while pos < len {
+        let b = bytes[pos]
+        if b == quote {
+            pos += 1
+            return Token.Str(std.bytes.Bytes.into_str_lossy(move out))
+        }
+        if b == B_LF {
+            // Reconsume newline; return bad-string.
+            return Token.BadString
+        }
+        if b == B_BACKSLASH {
+            pos += 1
+            if pos >= len {
+                // EOF after backslash inside string: do nothing (finish string).
+                return Token.Str(std.bytes.Bytes.into_str_lossy(move out))
+            }
+            if bytes[pos] == B_LF {
+                // Escaped newline: consume newline and continue.
+                pos += 1
+            } else {
+                let cp = consume_escaped_cp(bytes, mut pos)
+                out.push_scalar(cp)
+            }
+        } else {
+            out.push_byte(b)
+            pos += 1
+        }
+    }
+    Token.Str(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn consume_bad_url_remnants(bytes: [u8], mut pos: u64) {
+    let len = bytes.len()
+    while pos < len {
+        let b = bytes[pos]
+        if b == B_RPAREN {
+            pos += 1
+            return
+        }
+        if starts_valid_escape(bytes, pos) {
+            pos += 1
+            let _ = consume_escaped_cp(bytes, mut pos)
+        } else {
+            pos += 1
+        }
+    }
+}
+
+priv fn consume_url(bytes: [u8], mut pos: u64) -> Token {
+    let len = bytes.len()
+    while pos < len && is_ws(bytes[pos]) {
+        pos += 1
+    }
+    let out = std.bytes.Bytes.new()
+    while pos < len {
+        let b = bytes[pos]
+        if b == B_RPAREN {
+            pos += 1
+            return Token.Url(std.bytes.Bytes.into_str_lossy(move out))
+        }
+        if is_ws(b) {
+            while pos < len && is_ws(bytes[pos]) {
+                pos += 1
+            }
+            if pos >= len {
+                return Token.Url(std.bytes.Bytes.into_str_lossy(move out))
+            }
+            if bytes[pos] == B_RPAREN {
+                pos += 1
+                return Token.Url(std.bytes.Bytes.into_str_lossy(move out))
+            }
+            consume_bad_url_remnants(bytes, mut pos)
+            return Token.BadUrl
+        }
+        if b == B_DQUOTE || b == B_SQUOTE || b == B_LPAREN || is_non_printable(b) {
+            pos += 1
+            consume_bad_url_remnants(bytes, mut pos)
+            return Token.BadUrl
+        }
+        if b == B_BACKSLASH {
+            if starts_valid_escape(bytes, pos) {
+                pos += 1
+                let cp = consume_escaped_cp(bytes, mut pos)
+                out.push_scalar(cp)
+            } else {
+                pos += 1
+                consume_bad_url_remnants(bytes, mut pos)
+                return Token.BadUrl
+            }
+        } else {
+            out.push_byte(b)
+            pos += 1
+        }
+    }
+    Token.Url(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn consume_ident_like(bytes: [u8], mut pos: u64) -> Token {
+    let len = bytes.len()
+    let name = consume_ident_seq(bytes, mut pos)
+    if vein_core.ascii_eq_ignore_case(name, "url") && pos < len && bytes[pos] == B_LPAREN {
+        pos += 1
+        // CSS Syntax L3 §4.3.4: skip pairs of whitespace, peek for quote.
+        let look = pos
+        while look < len && is_ws(bytes[look]) {
+            look += 1
+        }
+        if look < len && (bytes[look] == B_DQUOTE || bytes[look] == B_SQUOTE) {
+            // Leave at most one whitespace if present (per spec "while next two are ws").
+            if look > pos {
+                pos = look - 1
+            }
+            return Token.Function(name)
+        }
+        return consume_url(bytes, mut pos)
+    }
+    if pos < len && bytes[pos] == B_LPAREN {
+        pos += 1
+        return Token.Function(name)
+    }
+    Token.Ident(name)
+}
+
+/// Streaming CSS Syntax Level 3 tokenizer.
+pub struct CssTokenizer {
+    priv src: str
+    priv pos: u64
+}
+
+pub fn CssTokenizer.new(input: str) -> CssTokenizer {
+    CssTokenizer {
+        src: preprocess_css(input)
+        pos: 0
+    }
+}
+
+pub fn CssTokenizer.is_eof(t: CssTokenizer) -> bool {
+    t.pos >= t.src.len()
+}
+
+pub fn CssTokenizer.next_token(mut t: CssTokenizer) -> Token {
+    let bytes: [u8] = t.src
+    let len = bytes.len()
+    let pos = t.pos
+
+    // Consume any leading CSS comments (`/* ... */`).
+    while pos + 1 < len && bytes[pos] == B_SLASH && bytes[pos + 1] == B_STAR {
+        pos += 2
+        let closed = false
+        while pos + 1 < len {
+            if bytes[pos] == B_STAR && bytes[pos + 1] == B_SLASH {
+                pos += 2
+                closed = true
+                break
+            }
+            pos += 1
+        }
+        if !closed {
+            // Unclosed comment reaches EOF.
+            pos = len
+        }
+    }
+
+    if pos >= len {
+        t.pos = pos
+        return Token.Eof
+    }
+
+    let b = bytes[pos]
+
+    // Whitespace
+    if is_ws(b) {
+        pos += 1
+        while pos < len && is_ws(bytes[pos]) {
+            pos += 1
+        }
+        t.pos = pos
+        return Token.Whitespace
+    }
+
+    // Strings
+    if b == B_DQUOTE || b == B_SQUOTE {
+        pos += 1
+        let tok = consume_string(bytes, mut pos, b)
+        t.pos = pos
+        return tok
+    }
+
+    // Hash
+    if b == B_HASH {
+        pos += 1
+        if pos < len && (is_ident_byte(bytes[pos]) || starts_valid_escape(bytes, pos)) {
+            let kind = if would_start_ident(bytes, pos) {
+                HashType.Id
+            } else {
+                HashType.Unrestricted
+            }
+            let val = consume_ident_seq(bytes, mut pos)
+            t.pos = pos
+            return Token.Hash { value: val, kind }
+        }
+        t.pos = pos
+        return Token.Delim(B_HASH.to_u32())
+    }
+
+    // Simple single-char punctuation tokens
+    if b == B_LPAREN { t.pos = pos + 1; return Token.LParen }
+    if b == B_RPAREN { t.pos = pos + 1; return Token.RParen }
+    if b == B_COMMA { t.pos = pos + 1; return Token.Comma }
+    if b == B_COLON { t.pos = pos + 1; return Token.Colon }
+    if b == B_SEMI { t.pos = pos + 1; return Token.Semicolon }
+    if b == B_LBRACKET { t.pos = pos + 1; return Token.LBracket }
+    if b == B_RBRACKET { t.pos = pos + 1; return Token.RBracket }
+    if b == B_LBRACE { t.pos = pos + 1; return Token.LBrace }
+    if b == B_RBRACE { t.pos = pos + 1; return Token.RBrace }
+
+    // '+'
+    if b == B_PLUS {
+        if would_start_number(bytes, pos) {
+            let tok = consume_numeric(bytes, mut pos)
+            t.pos = pos
+            return tok
+        }
+        t.pos = pos + 1
+        return Token.Delim(B_PLUS.to_u32())
+    }
+
+    // '-'
+    if b == B_MINUS {
+        if would_start_number(bytes, pos) {
+            let tok = consume_numeric(bytes, mut pos)
+            t.pos = pos
+            return tok
+        }
+        if pos + 2 < len && bytes[pos + 1] == B_MINUS && bytes[pos + 2] == B_GT {
+            t.pos = pos + 3
+            return Token.Cdc
+        }
+        if would_start_ident(bytes, pos) {
+            let tok = consume_ident_like(bytes, mut pos)
+            t.pos = pos
+            return tok
+        }
+        t.pos = pos + 1
+        return Token.Delim(B_MINUS.to_u32())
+    }
+
+    // '.'
+    if b == B_DOT {
+        if would_start_number(bytes, pos) {
+            let tok = consume_numeric(bytes, mut pos)
+            t.pos = pos
+            return tok
+        }
+        t.pos = pos + 1
+        return Token.Delim(B_DOT.to_u32())
+    }
+
+    // '<' (check CDO `<!--`)
+    if b == B_LT {
+        if pos + 3 < len
+            && bytes[pos + 1] == B_BANG
+            && bytes[pos + 2] == B_MINUS
+            && bytes[pos + 3] == B_MINUS
+        {
+            t.pos = pos + 4
+            return Token.Cdo
+        }
+        t.pos = pos + 1
+        return Token.Delim(B_LT.to_u32())
+    }
+
+    // '@'
+    if b == B_AT {
+        pos += 1
+        if would_start_ident(bytes, pos) {
+            let name = consume_ident_seq(bytes, mut pos)
+            t.pos = pos
+            return Token.AtKeyword(name)
+        }
+        t.pos = pos
+        return Token.Delim(B_AT.to_u32())
+    }
+
+    // '\'
+    if b == B_BACKSLASH {
+        if starts_valid_escape(bytes, pos) {
+            let tok = consume_ident_like(bytes, mut pos)
+            t.pos = pos
+            return tok
+        }
+        t.pos = pos + 1
+        return Token.Delim(B_BACKSLASH.to_u32())
+    }
+
+    // Digits
+    if is_digit(b) {
+        let tok = consume_numeric(bytes, mut pos)
+        t.pos = pos
+        return tok
+    }
+
+    // Ident-start
+    if is_ident_start_byte(b) {
+        let tok = consume_ident_like(bytes, mut pos)
+        t.pos = pos
+        return tok
+    }
+
+    // Any other code point -> Delim
+    let cp = decode_utf8_at(bytes, mut pos)
+    t.pos = pos
+    Token.Delim(cp)
+}
+
+/// Tokenizes an entire CSS input string into a `Vec<Token>` (excluding trailing `Eof`).
+pub fn tokenize(input: str) -> Vec<Token> {
+    let tok = CssTokenizer.new(input)
+    let out: Vec<Token> = Vec.new()
+    loop {
+        let next = tok.next_token()
+        if next is .Eof {
+            break
+        }
+        out.push(move next)
+    }
+    out
+}
+
+/// Formats a `Token` into a `css-parsing-tests` JSON string representation.
+pub fn token_to_test_json(tok: Token) -> str {
+    match tok {
+        Token.Ident(v) => {
+            let s = "[\"ident\","
+            s.push(json_escape_str(v))
+            s.push("]")
+            s
+        }
+        Token.Function(v) => {
+            let s = "[\"function\","
+            s.push(json_escape_str(v))
+            s.push("]")
+            s
+        }
+        Token.AtKeyword(v) => {
+            let s = "[\"at-keyword\","
+            s.push(json_escape_str(v))
+            s.push("]")
+            s
+        }
+        Token.Hash { value, kind } => {
+            let k = match kind {
+                HashType.Id => "\"id\""
+                HashType.Unrestricted => "\"unrestricted\""
+            }
+            let s = "[\"hash\","
+            s.push(json_escape_str(value))
+            s.push(",")
+            s.push(k)
+            s.push("]")
+            s
+        }
+        Token.Str(v) => {
+            let s = "[\"string\","
+            s.push(json_escape_str(v))
+            s.push("]")
+            s
+        }
+        Token.BadString => "[\"error\",\"bad-string\"]"
+        Token.Url(v) => {
+            let s = "[\"url\","
+            s.push(json_escape_str(v))
+            s.push("]")
+            s
+        }
+        Token.BadUrl => "[\"error\",\"bad-url\"]"
+        Token.Delim(cp) => {
+            let b = std.bytes.Bytes.new()
+            b.push_scalar(cp)
+            json_escape_str(std.bytes.Bytes.into_str_lossy(move b))
+        }
+        Token.Number { repr, value, kind } => {
+            let k = match kind {
+                NumberKind.Integer => "\"integer\""
+                NumberKind.Number => "\"number\""
+            }
+            let s = "[\"number\","
+            s.push(json_escape_str(repr))
+            s.push(",")
+            s.push(fmt_json_num(value, kind))
+            s.push(",")
+            s.push(k)
+            s.push("]")
+            s
+        }
+        Token.Percentage { repr, value, kind } => {
+            let k = match kind {
+                NumberKind.Integer => "\"integer\""
+                NumberKind.Number => "\"number\""
+            }
+            let s = "[\"percentage\","
+            s.push(json_escape_str(repr))
+            s.push(",")
+            s.push(fmt_json_num(value, kind))
+            s.push(",")
+            s.push(k)
+            s.push("]")
+            s
+        }
+        Token.Dimension { repr, value, kind, unit } => {
+            let k = match kind {
+                NumberKind.Integer => "\"integer\""
+                NumberKind.Number => "\"number\""
+            }
+            let s = "[\"dimension\","
+            s.push(json_escape_str(repr))
+            s.push(",")
+            s.push(fmt_json_num(value, kind))
+            s.push(",")
+            s.push(k)
+            s.push(",")
+            s.push(json_escape_str(unit))
+            s.push("]")
+            s
+        }
+        Token.Whitespace => "\" \""
+        Token.Cdo => "\"<!--\""
+        Token.Cdc => "\"-->\""
+        Token.Colon => "\":\""
+        Token.Semicolon => "\";\""
+        Token.Comma => "\",\""
+        Token.LBracket => "\"[\""
+        Token.RBracket => "[\"error\",\"]\"]"
+        Token.LParen => "\"(\""
+        Token.RParen => "[\"error\",\")\"]"
+        Token.LBrace => "\"{\""
+        Token.RBrace => "[\"error\",\"}\"]"
+        Token.Eof => "null"
+    }
+}
+
+priv fn fmt_json_num(v: f64, kind: NumberKind) -> str {
+    if kind is .Integer {
+        let i = v.to_i64()
+        if i.to_f64() == v {
+            let s = ""
+            std.text.push_i64(mut s, i)
+            return s
+        }
+    }
+    let s = ""
+    std.text.push_f64_shortest(mut s, v)
+    s
+}
+
+/// JSON string escaping helper shared with `parser.blood` test serialization.
+priv fn json_escape_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+    out.push_byte(B_DQUOTE)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == B_DQUOTE {
+            out.push_str("\\\"")
+            i += 1
+        } else if b == B_BACKSLASH {
+            out.push_str("\\\\")
+            i += 1
+        } else if b == 8 {
+            out.push_str("\\b")
+            i += 1
+        } else if b == B_FF {
+            out.push_str("\\f")
+            i += 1
+        } else if b == B_LF {
+            out.push_str("\\n")
+            i += 1
+        } else if b == B_CR {
+            out.push_str("\\r")
+            i += 1
+        } else if b == B_TAB {
+            out.push_str("\\t")
+            i += 1
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, std.enc.Case.Lower)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.push_byte(B_DQUOTE)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

@@ -1,0 +1,775 @@
+/// Selectors Level 4 AST, parser, and Specificity `(a, b, c)` calculator.
+namespace vein_css
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Specificity {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+pub fn Specificity.zero() -> Specificity {
+    Specificity { a: 0, b: 0, c: 0 }
+}
+
+pub fn Specificity.new(a: u32, b: u32, c: u32) -> Specificity {
+    Specificity { a, b, c }
+}
+
+pub fn Specificity.add(lhs: Specificity, rhs: Specificity) -> Specificity {
+    Specificity {
+        a: lhs.a + rhs.a
+        b: lhs.b + rhs.b
+        c: lhs.c + rhs.c
+    }
+}
+
+pub fn Specificity.cmp(lhs: Specificity, rhs: Specificity) -> Ordering {
+    if lhs.a != rhs.a {
+        return if lhs.a < rhs.a { Ordering.Less } else { Ordering.Greater }
+    }
+    if lhs.b != rhs.b {
+        return if lhs.b < rhs.b { Ordering.Less } else { Ordering.Greater }
+    }
+    if lhs.c != rhs.c {
+        return if lhs.c < rhs.c { Ordering.Less } else { Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+pub fn Specificity.max(lhs: Specificity, rhs: Specificity) -> Specificity {
+    if Specificity.cmp(lhs, rhs) is .Less { rhs } else { lhs }
+}
+
+impl std.Ord for Specificity {
+    fn cmp(lhs: Specificity, rhs: Specificity) -> Ordering {
+        Specificity.cmp(lhs, rhs)
+    }
+    fn unordered(_s: Specificity) -> bool {
+        false
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AttrOp {
+    Exists
+    Exact
+    Includes
+    DashMatch
+    Prefix
+    Suffix
+    Substring
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AttrCase {
+    Default
+    CaseInsensitive
+    CaseSensitive
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PseudoElement {
+    Before
+    After
+    FirstLine
+    FirstLetter
+    Marker
+    Selection
+    Placeholder
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Combinator {
+    Descendant
+    Child
+    NextSibling
+    SubsequentSibling
+}
+
+@derive(Eq, Show)
+pub enum PseudoClass {
+    FirstChild
+    LastChild
+    OnlyChild
+    FirstOfType
+    LastOfType
+    OnlyOfType
+    Empty
+    Root
+    NthChild { anb: AnPlusB, of_list: Vec<ComplexSelector> }
+    NthLastChild { anb: AnPlusB, of_list: Vec<ComplexSelector> }
+    NthOfType(AnPlusB)
+    NthLastOfType(AnPlusB)
+    Not(Vec<ComplexSelector>)
+    Is(Vec<ComplexSelector>)
+    Where(Vec<ComplexSelector>)
+    Has(Vec<RelativeSelector>)
+    Hover
+    Focus
+    FocusVisible
+    FocusWithin
+    Active
+    Visited
+    Link
+    AnyLink
+    Checked
+    Indeterminate
+    Disabled
+    Enabled
+    ReadOnly
+    ReadWrite
+    Required
+    Optional
+    Target
+    Lang(str)
+}
+
+@derive(Eq, Show)
+pub enum SimpleSelector {
+    Universal
+    Type(str)
+    Id(str)
+    Class(str)
+    Attr { name: str, op: AttrOp, value: str, case_mode: AttrCase }
+    PseudoClass(PseudoClass)
+    PseudoElement(PseudoElement)
+}
+
+@derive(Eq, Show)
+pub struct CompoundSelector {
+    pub simple: Vec<SimpleSelector>
+}
+
+/// A sequence of compound selectors joined by combinators, stored left-to-right.
+/// Invariant: `compounds.len() >= 1` and `combinators.len() + 1 == compounds.len()`.
+@derive(Eq, Show)
+pub struct ComplexSelector {
+    pub compounds: Vec<CompoundSelector>
+    pub combinators: Vec<Combinator>
+}
+
+/// A relative selector used inside `:has(...)` (e.g., `> .child`, `+ p`, `.desc`).
+@derive(Eq, Show)
+pub struct RelativeSelector {
+    pub leading: Combinator
+    pub selector: ComplexSelector
+}
+
+@derive(Eq, Show)
+pub struct SelectorList {
+    pub selectors: Vec<ComplexSelector>
+}
+
+// ============================================================================
+// Specificity Calculation (Selectors Level 4 §16)
+// ============================================================================
+
+priv fn max_selector_list_specificity(list: [ComplexSelector]) -> Specificity {
+    let best = Specificity.zero()
+    for i in 0..list.len() {
+        best = Specificity.max(best, list[i].specificity())
+    }
+    best
+}
+
+priv fn pseudo_class_specificity(pc: PseudoClass) -> Specificity {
+    match pc {
+        PseudoClass.Where(_) => Specificity.zero()
+        PseudoClass.Not(list) => max_selector_list_specificity(list.view_of())
+        PseudoClass.Is(list) => max_selector_list_specificity(list.view_of())
+        PseudoClass.Has(rels) => {
+            let best = Specificity.zero()
+            for i in 0..rels.len() {
+                best = Specificity.max(best, rels[i].selector.specificity())
+            }
+            best
+        }
+        PseudoClass.NthChild { anb: _, of_list } => {
+            let base = Specificity.new(0, 1, 0)
+            if of_list.len() > 0 {
+                return Specificity.add(base, max_selector_list_specificity(of_list.view_of()))
+            }
+            base
+        }
+        PseudoClass.NthLastChild { anb: _, of_list } => {
+            let base = Specificity.new(0, 1, 0)
+            if of_list.len() > 0 {
+                return Specificity.add(base, max_selector_list_specificity(of_list.view_of()))
+            }
+            base
+        }
+        _ => Specificity.new(0, 1, 0)
+    }
+}
+
+pub fn CompoundSelector.specificity(cs: CompoundSelector) -> Specificity {
+    let total = Specificity.zero()
+    for i in 0..cs.simple.len() {
+        let s = match cs.simple[i] {
+            SimpleSelector.Universal => Specificity.zero()
+            SimpleSelector.Type(_) => Specificity.new(0, 0, 1)
+            SimpleSelector.Id(_) => Specificity.new(1, 0, 0)
+            SimpleSelector.Class(_) => Specificity.new(0, 1, 0)
+            SimpleSelector.Attr { name: _, op: _, value: _, case_mode: _ } => Specificity.new(0, 1, 0)
+            SimpleSelector.PseudoClass(pc) => pseudo_class_specificity(pc)
+            SimpleSelector.PseudoElement(_) => Specificity.new(0, 0, 1)
+        }
+        total = Specificity.add(total, s)
+    }
+    total
+}
+
+pub fn ComplexSelector.specificity(sel: ComplexSelector) -> Specificity {
+    let total = Specificity.zero()
+    for i in 0..sel.compounds.len() {
+        total = Specificity.add(total, sel.compounds[i].specificity())
+    }
+    total
+}
+
+/// Returns the trailing pseudo-element (`::before`/`::after`/etc.) if present.
+pub fn ComplexSelector.pseudo_element(sel: ComplexSelector) -> Option<PseudoElement> {
+    if sel.compounds.len() == 0 {
+        return .None
+    }
+    let last_idx = sel.compounds.len() - 1
+    let simple = sel.compounds[last_idx].simple.view_of()
+    for i in 0..simple.len() {
+        if simple[i] is .PseudoElement(pe) {
+            return .Some(pe)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Selectors Level 4 Parser
+// ============================================================================
+
+priv const MAX_SEL_DEPTH: u32 = 32
+
+priv fn skip_cv_ws(cvs: [ComponentValue], mut pos: u64) {
+    while pos < cvs.len() && cv_is_ws(cvs[pos]) {
+        pos += 1
+    }
+}
+
+priv fn parse_pseudo_element_name(name: str) -> Option<PseudoElement> {
+    let n = vein_core.ascii_lower(name)
+    if n == "before" { return .Some(PseudoElement.Before) }
+    if n == "after" { return .Some(PseudoElement.After) }
+    if n == "first-line" { return .Some(PseudoElement.FirstLine) }
+    if n == "first-letter" { return .Some(PseudoElement.FirstLetter) }
+    if n == "marker" { return .Some(PseudoElement.Marker) }
+    if n == "selection" { return .Some(PseudoElement.Selection) }
+    if n == "placeholder" { return .Some(PseudoElement.Placeholder) }
+    .None
+}
+
+/// Parses `[attr]` or `[attr op val (i|s)?]` from the inside of a `Bracket` block.
+priv fn parse_attr_selector(inner: [ComponentValue]) -> Option<SimpleSelector> {
+    let pos: u64 = 0
+    skip_cv_ws(inner, mut pos)
+    if pos >= inner.len() {
+        return .None
+    }
+    // Optional namespace prefix `ns|attr` or `*|attr` or `|attr` -> skip to attr name.
+    // Guard against confusing `|=` (AttrOp.DashMatch) with a namespace prefix!
+    if cv_is_delim(inner[pos], 124) && !(pos + 1 < inner.len() && cv_is_delim(inner[pos + 1], 61)) {
+        pos += 1
+    } else if pos + 2 < inner.len() && cv_is_delim(inner[pos + 1], 124) && !cv_is_delim(inner[pos + 2], 61) {
+        pos += 2
+    }
+    if pos >= inner.len() {
+        return .None
+    }
+    let attr_name = match inner[pos] {
+        ComponentValue.Preserved(Token.Ident(s)) => vein_core.ascii_lower(s)
+        _ => return .None
+    }
+    pos += 1
+    skip_cv_ws(inner, mut pos)
+    if pos >= inner.len() {
+        return .Some(SimpleSelector.Attr {
+            name: attr_name
+            op: AttrOp.Exists
+            value: ""
+            case_mode: AttrCase.Default
+        })
+    }
+
+    // Parse operator: `=`, `~=`, `|=`, `^=`, `$=`, `*=`
+    let op = AttrOp.Exact
+    if cv_is_delim(inner[pos], 61) {
+        op = AttrOp.Exact
+        pos += 1
+    } else if pos + 1 < inner.len() && cv_is_delim(inner[pos + 1], 61) {
+        let d = match inner[pos] {
+            ComponentValue.Preserved(Token.Delim(ch)) => ch
+            _ => return .None
+        }
+        if d == 126 { op = AttrOp.Includes }
+        else if d == 124 { op = AttrOp.DashMatch }
+        else if d == 94 { op = AttrOp.Prefix }
+        else if d == 36 { op = AttrOp.Suffix }
+        else if d == 42 { op = AttrOp.Substring }
+        else { return .None }
+        pos += 2
+    } else {
+        return .None
+    }
+
+    skip_cv_ws(inner, mut pos)
+    if pos >= inner.len() {
+        return .None
+    }
+    let val = match inner[pos] {
+        ComponentValue.Preserved(Token.Ident(s)) => s.clone()
+        ComponentValue.Preserved(Token.Str(s)) => s.clone()
+        _ => return .None
+    }
+    pos += 1
+    skip_cv_ws(inner, mut pos)
+
+    let case_mode = AttrCase.Default
+    if pos < inner.len() {
+        match inner[pos] {
+            ComponentValue.Preserved(Token.Ident(flag)) => {
+                if vein_core.ascii_eq_ignore_case(flag, "i") {
+                    case_mode = AttrCase.CaseInsensitive
+                } else if vein_core.ascii_eq_ignore_case(flag, "s") {
+                    case_mode = AttrCase.CaseSensitive
+                } else {
+                    return .None
+                }
+                pos += 1
+            }
+            _ => return .None
+        }
+        skip_cv_ws(inner, mut pos)
+    }
+    if pos != inner.len() {
+        return .None
+    }
+    .Some(SimpleSelector.Attr { name: attr_name, op, value: val, case_mode })
+}
+
+/// Parses `:nth-child(An+B [of S])` or `:nth-last-child(An+B [of S])` arguments.
+priv fn parse_nth_child_args(args: [ComponentValue], depth: u32) -> Option<(AnPlusB, Vec<ComplexSelector>)> {
+    // Find optional `of` ident separating An+B from selector list.
+    let of_idx: Option<u64> = .None
+    for i in 0..args.len() {
+        if cv_is_ident_ci(args[i], "of") {
+            of_idx = .Some(i)
+            break
+        }
+    }
+    if of_idx is .Some(oi) {
+        let .Some(anb) = parse_an_plus_b_cvs(args[0..oi]) else { return .None }
+        let .Some(sel_list) = parse_selector_list_inner(args[oi + 1..args.len()], depth + 1, false) else {
+            return .None
+        }
+        return .Some((anb, sel_list.selectors))
+    }
+    let .Some(anb) = parse_an_plus_b_cvs(args) else { return .None }
+    .Some((anb, Vec.new()))
+}
+
+/// Parses relative selector list inside `:has(...)`.
+priv fn parse_relative_selector_list(args: [ComponentValue], depth: u32) -> Option<Vec<RelativeSelector>> {
+    if depth >= MAX_SEL_DEPTH {
+        return .None
+    }
+    let out: Vec<RelativeSelector> = Vec.new()
+    let pos: u64 = 0
+    loop {
+        skip_cv_ws(args, mut pos)
+        if pos >= args.len() {
+            break
+        }
+        let leading = Combinator.Descendant
+        if cv_is_delim(args[pos], 62) {
+            leading = Combinator.Child
+            pos += 1
+            skip_cv_ws(args, mut pos)
+        } else if cv_is_delim(args[pos], 43) {
+            leading = Combinator.NextSibling
+            pos += 1
+            skip_cv_ws(args, mut pos)
+        } else if cv_is_delim(args[pos], 126) {
+            leading = Combinator.SubsequentSibling
+            pos += 1
+            skip_cv_ws(args, mut pos)
+        }
+        // Slice up to next top-level comma.
+        let start = pos
+        while pos < args.len() && !(args[pos] is .Preserved(Token.Comma)) {
+            pos += 1
+        }
+        let sel_opt = parse_complex_selector(args[start..pos], depth + 1)
+        if sel_opt is .Some(cs) {
+            out.push(RelativeSelector { leading, selector: cs })
+        }
+        if pos < args.len() && (args[pos] is .Preserved(Token.Comma)) {
+            pos += 1
+        }
+    }
+    if out.len() == 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn parse_functional_pseudo_class(name: str, args: [ComponentValue], depth: u32) -> Option<SimpleSelector> {
+    if depth >= MAX_SEL_DEPTH {
+        return .None
+    }
+    let n = vein_core.ascii_lower(name)
+    if n == "nth-child" {
+        let .Some((anb, of_list)) = parse_nth_child_args(args, depth) else { return .None }
+        return .Some(SimpleSelector.PseudoClass(PseudoClass.NthChild { anb, of_list }))
+    }
+    if n == "nth-last-child" {
+        let .Some((anb, of_list)) = parse_nth_child_args(args, depth) else { return .None }
+        return .Some(SimpleSelector.PseudoClass(PseudoClass.NthLastChild { anb, of_list }))
+    }
+    if n == "nth-of-type" {
+        let .Some(anb) = parse_an_plus_b_cvs(args) else { return .None }
+        return .Some(SimpleSelector.PseudoClass(PseudoClass.NthOfType(anb)))
+    }
+    if n == "nth-last-of-type" {
+        let .Some(anb) = parse_an_plus_b_cvs(args) else { return .None }
+        return .Some(SimpleSelector.PseudoClass(PseudoClass.NthLastOfType(anb)))
+    }
+    if n == "not" {
+        let .Some(sl) = parse_selector_list_inner(args, depth + 1, false) else { return .None }
+        return .Some(SimpleSelector.PseudoClass(PseudoClass.Not(sl.selectors)))
+    }
+    if n == "is" {
+        // `:is()` uses forgiving selector list parsing per Selectors L4.
+        let sl_opt = parse_selector_list_inner(args, depth + 1, true)
+        let sels = if sl_opt is .Some(sl) { sl.selectors } else { Vec.new() }
+        return .Some(SimpleSelector.PseudoClass(PseudoClass.Is(sels)))
+    }
+    if n == "where" {
+        // `:where()` uses forgiving selector list parsing per Selectors L4.
+        let sl_opt = parse_selector_list_inner(args, depth + 1, true)
+        let sels = if sl_opt is .Some(sl) { sl.selectors } else { Vec.new() }
+        return .Some(SimpleSelector.PseudoClass(PseudoClass.Where(sels)))
+    }
+    if n == "has" {
+        let .Some(rels) = parse_relative_selector_list(args, depth + 1) else { return .None }
+        return .Some(SimpleSelector.PseudoClass(PseudoClass.Has(rels)))
+    }
+    if n == "lang" {
+        let pos: u64 = 0
+        skip_cv_ws(args, mut pos)
+        if pos < args.len() {
+            match args[pos] {
+                ComponentValue.Preserved(Token.Ident(s)) => {
+                    return .Some(SimpleSelector.PseudoClass(PseudoClass.Lang(vein_core.ascii_lower(s))))
+                }
+                ComponentValue.Preserved(Token.Str(s)) => {
+                    return .Some(SimpleSelector.PseudoClass(PseudoClass.Lang(vein_core.ascii_lower(s))))
+                }
+                _ => {}
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_simple_pseudo_class(name: str) -> Option<SimpleSelector> {
+    let n = vein_core.ascii_lower(name)
+    // Legacy CSS2 single-colon pseudo-elements
+    if n == "before" { return .Some(SimpleSelector.PseudoElement(PseudoElement.Before)) }
+    if n == "after" { return .Some(SimpleSelector.PseudoElement(PseudoElement.After)) }
+    if n == "first-line" { return .Some(SimpleSelector.PseudoElement(PseudoElement.FirstLine)) }
+    if n == "first-letter" { return .Some(SimpleSelector.PseudoElement(PseudoElement.FirstLetter)) }
+
+    let pc_opt: Option<PseudoClass> = match n {
+        "first-child" => .Some(PseudoClass.FirstChild)
+        "last-child" => .Some(PseudoClass.LastChild)
+        "only-child" => .Some(PseudoClass.OnlyChild)
+        "first-of-type" => .Some(PseudoClass.FirstOfType)
+        "last-of-type" => .Some(PseudoClass.LastOfType)
+        "only-of-type" => .Some(PseudoClass.OnlyOfType)
+        "empty" => .Some(PseudoClass.Empty)
+        "root" => .Some(PseudoClass.Root)
+        "hover" => .Some(PseudoClass.Hover)
+        "focus" => .Some(PseudoClass.Focus)
+        "focus-visible" => .Some(PseudoClass.FocusVisible)
+        "focus-within" => .Some(PseudoClass.FocusWithin)
+        "active" => .Some(PseudoClass.Active)
+        "visited" => .Some(PseudoClass.Visited)
+        "link" => .Some(PseudoClass.Link)
+        "any-link" => .Some(PseudoClass.AnyLink)
+        "checked" => .Some(PseudoClass.Checked)
+        "indeterminate" => .Some(PseudoClass.Indeterminate)
+        "disabled" => .Some(PseudoClass.Disabled)
+        "enabled" => .Some(PseudoClass.Enabled)
+        "read-only" => .Some(PseudoClass.ReadOnly)
+        "read-write" => .Some(PseudoClass.ReadWrite)
+        "required" => .Some(PseudoClass.Required)
+        "optional" => .Some(PseudoClass.Optional)
+        "target" => .Some(PseudoClass.Target)
+        _ => .None
+    }
+    if pc_opt is .Some(pc) {
+        return .Some(SimpleSelector.PseudoClass(move pc))
+    }
+    .None
+}
+
+/// Parses one compound selector starting at `pos` (advances `pos` past all simple selectors).
+priv fn parse_compound_selector(cvs: [ComponentValue], mut pos: u64, depth: u32) -> Option<CompoundSelector> {
+    let simple: Vec<SimpleSelector> = Vec.new()
+
+    // Optional leading type or universal selector (must appear first in compound).
+    if pos < cvs.len() {
+        match cvs[pos] {
+            ComponentValue.Preserved(Token.Ident(tag)) => {
+                // Handle optional namespace prefix `ns|tag`
+                if pos + 2 < cvs.len() && cv_is_delim(cvs[pos + 1], 124) {
+                    pos += 2
+                    match cvs[pos] {
+                        ComponentValue.Preserved(Token.Ident(t2)) => {
+                            simple.push(SimpleSelector.Type(vein_core.ascii_lower(t2)))
+                            pos += 1
+                        }
+                        ComponentValue.Preserved(Token.Delim(42)) => {
+                            simple.push(SimpleSelector.Universal)
+                            pos += 1
+                        }
+                        _ => return .None
+                    }
+                } else {
+                    simple.push(SimpleSelector.Type(vein_core.ascii_lower(tag)))
+                    pos += 1
+                }
+            }
+            ComponentValue.Preserved(Token.Delim(42)) => {
+                // '*' or '*|tag'
+                if pos + 2 < cvs.len() && cv_is_delim(cvs[pos + 1], 124) {
+                    pos += 2
+                    match cvs[pos] {
+                        ComponentValue.Preserved(Token.Ident(t2)) => {
+                            simple.push(SimpleSelector.Type(vein_core.ascii_lower(t2)))
+                            pos += 1
+                        }
+                        ComponentValue.Preserved(Token.Delim(42)) => {
+                            simple.push(SimpleSelector.Universal)
+                            pos += 1
+                        }
+                        _ => return .None
+                    }
+                } else {
+                    simple.push(SimpleSelector.Universal)
+                    pos += 1
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Zero or more subclass selectors (`#id`, `.class`, `[attr]`, `:pseudo`, `::pseudo`).
+    while pos < cvs.len() {
+        if cv_is_ws(cvs[pos]) {
+            break
+        }
+        // Stop on explicit combinator delimiters (`>`, `+`, `~`).
+        if cv_is_delim(cvs[pos], 62) || cv_is_delim(cvs[pos], 43) || cv_is_delim(cvs[pos], 126) {
+            break
+        }
+        match cvs[pos] {
+            ComponentValue.Preserved(Token.Hash { value, kind }) => {
+                if !(kind is .Id) {
+                    return .None
+                }
+                simple.push(SimpleSelector.Id(value.clone()))
+                pos += 1
+            }
+            ComponentValue.Preserved(Token.Delim(46)) => {
+                // '.' followed immediately by Ident
+                pos += 1
+                if pos >= cvs.len() {
+                    return .None
+                }
+                match cvs[pos] {
+                    ComponentValue.Preserved(Token.Ident(cls)) => {
+                        simple.push(SimpleSelector.Class(cls.clone()))
+                        pos += 1
+                    }
+                    _ => return .None
+                }
+            }
+            ComponentValue.SimpleBlock { kind: BlockKind.Bracket, value } => {
+                let .Some(attr_sel) = parse_attr_selector(value.view_of()) else {
+                    return .None
+                }
+                simple.push(move attr_sel)
+                pos += 1
+            }
+            ComponentValue.Preserved(Token.Colon) => {
+                pos += 1
+                if pos >= cvs.len() {
+                    return .None
+                }
+                if cvs[pos] is .Preserved(Token.Colon) {
+                    // `::pseudo-element`
+                    pos += 1
+                    if pos >= cvs.len() {
+                        return .None
+                    }
+                    match cvs[pos] {
+                        ComponentValue.Preserved(Token.Ident(pe_name)) => {
+                            let .Some(pe) = parse_pseudo_element_name(pe_name) else {
+                                return .None
+                            }
+                            simple.push(SimpleSelector.PseudoElement(pe))
+                            pos += 1
+                        }
+                        _ => return .None
+                    }
+                } else {
+                    // `:pseudo-class` or `:fn(...)`
+                    match cvs[pos] {
+                        ComponentValue.Preserved(Token.Ident(pc_name)) => {
+                            let .Some(s) = parse_simple_pseudo_class(pc_name) else {
+                                return .None
+                            }
+                            simple.push(move s)
+                            pos += 1
+                        }
+                        ComponentValue.Func { name, value } => {
+                            let .Some(s) = parse_functional_pseudo_class(name, value.view_of(), depth) else {
+                                return .None
+                            }
+                            simple.push(move s)
+                            pos += 1
+                        }
+                        _ => return .None
+                    }
+                }
+            }
+            _ => return .None
+        }
+    }
+
+    if simple.len() == 0 {
+        return .None
+    }
+    .Some(CompoundSelector { simple })
+}
+
+/// Parses a single complex selector from a trimmed `ComponentValue` slice (no commas).
+priv fn parse_complex_selector(cvs: [ComponentValue], depth: u32) -> Option<ComplexSelector> {
+    if depth >= MAX_SEL_DEPTH {
+        return .None
+    }
+    let pos: u64 = 0
+    skip_cv_ws(cvs, mut pos)
+    if pos >= cvs.len() {
+        return .None
+    }
+
+    let compounds: Vec<CompoundSelector> = Vec.new()
+    let combinators: Vec<Combinator> = Vec.new()
+
+    let .Some(first) = parse_compound_selector(cvs, mut pos, depth) else {
+        return .None
+    }
+    compounds.push(move first)
+
+    while pos < cvs.len() {
+        let saw_ws = false
+        while pos < cvs.len() && cv_is_ws(cvs[pos]) {
+            saw_ws = true
+            pos += 1
+        }
+        if pos >= cvs.len() {
+            break
+        }
+        let comb = Combinator.Descendant
+        let explicit = false
+        if cv_is_delim(cvs[pos], 62) {
+            comb = Combinator.Child
+            explicit = true
+            pos += 1
+        } else if cv_is_delim(cvs[pos], 43) {
+            comb = Combinator.NextSibling
+            explicit = true
+            pos += 1
+        } else if cv_is_delim(cvs[pos], 126) {
+            comb = Combinator.SubsequentSibling
+            explicit = true
+            pos += 1
+        } else if !saw_ws {
+            return .None
+        }
+        if explicit {
+            skip_cv_ws(cvs, mut pos)
+            if pos >= cvs.len() {
+                return .None
+            }
+        }
+        let .Some(next_compound) = parse_compound_selector(cvs, mut pos, depth) else {
+            return .None
+        }
+        combinators.push(comb)
+        compounds.push(move next_compound)
+    }
+
+    .Some(ComplexSelector { compounds, combinators })
+}
+
+priv fn parse_selector_list_inner(
+    cvs: [ComponentValue],
+    depth: u32,
+    forgiving: bool
+) -> Option<SelectorList> {
+    if depth >= MAX_SEL_DEPTH {
+        return .None
+    }
+    let selectors: Vec<ComplexSelector> = Vec.new()
+    let start: u64 = 0
+    let count: u64 = 0
+    for i in 0..cvs.len() {
+        if cvs[i] is .Preserved(Token.Comma) {
+            count += 1
+            let parsed = parse_complex_selector(cvs[start..i], depth)
+            if parsed is .Some(cs) {
+                selectors.push(move cs)
+            } else if !forgiving {
+                return .None
+            }
+            start = i + 1
+        }
+    }
+    // Parse final segment (even if empty, unless forgiving and input was completely empty).
+    if start < cvs.len() || count > 0 {
+        let parsed = parse_complex_selector(cvs[start..cvs.len()], depth)
+        if parsed is .Some(cs) {
+            selectors.push(move cs)
+        } else if !forgiving {
+            return .None
+        }
+    }
+    if selectors.len() == 0 && !forgiving {
+        return .None
+    }
+    .Some(SelectorList { selectors })
+}
+
+/// Parses a comma-separated Selectors Level 4 selector list from component values.
+pub fn parse_selector_list_cvs(cvs: [ComponentValue]) -> Option<SelectorList> {
+    parse_selector_list_inner(cvs, 0, false)
+}
+
+/// Parses a comma-separated Selectors Level 4 selector list from a CSS string.
+pub fn parse_selector_list(input: str) -> Option<SelectorList> {
+    let cvs = parse_component_value_list(input)
+    parse_selector_list_inner(cvs.view_of(), 0, false)
+}

@@ -1,0 +1,301 @@
+/// CSS Table Layout (`table`, `table-row`, `table-cell`, row groups,
+/// column width distribution, row height alignment, and `border-spacing`).
+namespace vein_layout
+
+/// Collects all `TableRow` boxes inside a `Table` (descending through anonymous/group wrappers).
+priv fn collect_table_rows(tree: LayoutTree, box_id: BoxId, mut out: Vec<BoxId>) {
+    let idx = box_id.raw.to_u64()
+    for i in 0..tree.boxes[idx].children.len() {
+        let cid = tree.boxes[idx].children[i]
+        let ck = tree.boxes[cid.raw.to_u64()].kind
+        if ck is .TableRow {
+            out.push(cid)
+        } else if !(ck is .Table | .TableCell) {
+            collect_table_rows(tree, cid, mut out)
+        }
+    }
+}
+
+/// Runs CSS Table layout on `box_id` and returns its `BlockOutcome`.
+priv fn layout_table_container(
+    mut tree: LayoutTree,
+    box_id: BoxId,
+    ctx: LayoutCtx,
+    mut parent_abs: Vec<PendingAbsPos>,
+) -> BlockOutcome {
+    let idx = box_id.raw.to_u64()
+    let css = tree.boxes[idx].style.css.clone()
+    let spacing = if tree.boxes[idx].style.border_collapse { 0.0 } else { f32_max(0.0, tree.boxes[idx].style.border_spacing) }
+    let pad = resolve_padding_edges(css.padding, ctx.cb_w)
+    let border = resolve_border_edges(css)
+    let margin = resolve_margin_edges(css.margin, ctx.cb_w)
+
+    let rows: Vec<BoxId> = []
+    collect_table_rows(tree, box_id, mut rows)
+
+    // Determine maximum number of columns across all rows.
+    let num_cols: u64 = 0
+    for ri in 0..rows.len() {
+        let r_idx = rows[ri].raw.to_u64()
+        let c_cnt: u64 = 0
+        for ci in 0..tree.boxes[r_idx].children.len() {
+            let cell_id = tree.boxes[r_idx].children[ci]
+            if tree.boxes[cell_id.raw.to_u64()].kind is .TableCell {
+                c_cnt += 1
+            }
+        }
+        if c_cnt > num_cols {
+            num_cols = c_cnt
+        }
+    }
+
+    // Resolve table width (explicit or sum of column widths).
+    let spec_table_w: Option<f32> = if ctx.forced_content_w is .Some(fw) {
+        .Some(f32_max(0.0, fw))
+    } else if resolve_len_checked(css.width, ctx.cb_w, true) is .Some(sw) {
+        .Some(clamp_content_width(specified_to_content_w(sw, css.box_sizing, pad, border), css, ctx.cb_w, pad, border))
+    } else {
+        .None
+    }
+
+    // Gather per-column explicit & intrinsic border-box widths.
+    let col_explicit: Vec<Option<f32>> = Vec.with_capacity(num_cols)
+    let col_intr: Vec<f32> = Vec.with_capacity(num_cols)
+    for _ in 0..num_cols {
+        col_explicit.push(.None)
+        col_intr.push(0.0)
+    }
+
+    let ref_w = spec_table_w ?? ctx.cb_w
+    for ri in 0..rows.len() {
+        let r_idx = rows[ri].raw.to_u64()
+        let col: u64 = 0
+        for ci in 0..tree.boxes[r_idx].children.len() {
+            let cell_id = tree.boxes[r_idx].children[ci]
+            let cell_idx = cell_id.raw.to_u64()
+            if !(tree.boxes[cell_idx].kind is .TableCell) {
+                continue
+            }
+            let ccss = tree.boxes[cell_idx].style.css.clone()
+            let cpad = resolve_padding_edges(ccss.padding, ref_w)
+            let cbor = resolve_border_edges(ccss)
+            if resolve_len_checked(ccss.width, ref_w, true) is .Some(cw) {
+                let b_w = if ccss.box_sizing is .BorderBox {
+                    cw
+                } else {
+                    cw + cpad.horizontal() + cbor.horizontal()
+                }
+                if col_explicit[col] is .Some(prev) {
+                    if b_w > prev { col_explicit[col] = .Some(b_w) }
+                } else {
+                    col_explicit[col] = .Some(b_w)
+                }
+            }
+            let intr = measure_intrinsic_width(tree, cell_id, ref_w)
+            if intr.1 > col_intr[col] {
+                col_intr[col] = intr.1
+            }
+            col += 1
+        }
+    }
+
+    // Distribute column widths.
+    let total_h_spacing = spacing * (num_cols + 1).to_f32()
+    let col_widths: Vec<f32> = Vec.with_capacity(num_cols)
+    let fixed_sum: f32 = 0.0
+    let auto_cols: u64 = 0
+    for c in 0..num_cols {
+        if col_explicit[c] is .Some(ew) {
+            col_widths.push(ew)
+            fixed_sum += ew
+        } else {
+            col_widths.push(col_intr[c])
+            fixed_sum += col_intr[c]
+            auto_cols += 1
+        }
+    }
+
+    let content_w: f32 = if spec_table_w is .Some(tw) {
+        let avail_cols = f32_max(0.0, tw - total_h_spacing)
+        if num_cols > 0 {
+            if auto_cols > 0 && avail_cols > fixed_sum {
+                let extra = (avail_cols - fixed_sum) / auto_cols.to_f32()
+                for c in 0..num_cols {
+                    if col_explicit[c] is .None {
+                        col_widths[c] += extra
+                    }
+                }
+            } else if fixed_sum > 0.0 && avail_cols != fixed_sum {
+                let scale = avail_cols / fixed_sum
+                for c in 0..num_cols {
+                    col_widths[c] *= scale
+                }
+            } else if fixed_sum == 0.0 {
+                let each = avail_cols / num_cols.to_f32()
+                for c in 0..num_cols { col_widths[c] = each }
+            }
+        }
+        tw
+    } else {
+        let sum: f32 = total_h_spacing
+        for c in 0..num_cols { sum += col_widths[c] }
+        clamp_content_width(sum, css, ctx.cb_w, pad, border)
+    }
+
+    // CSS 2.2 §17.6.2: in `border-collapse: collapse`, half of the outer cell border
+    // extends outside the table grid (e.g. 2px cell border -> 1px outer table border per side).
+    if tree.boxes[idx].style.border_collapse && rows.len() > 0 {
+        let cb_top: f32 = 0.0
+        let cb_right: f32 = 0.0
+        let cb_bottom: f32 = 0.0
+        let cb_left: f32 = 0.0
+        for ri in 0..rows.len() {
+            let r_idx = rows[ri].raw.to_u64()
+            let col: u64 = 0
+            for ci in 0..tree.boxes[r_idx].children.len() {
+                let cell_id = tree.boxes[r_idx].children[ci]
+                let cell_idx = cell_id.raw.to_u64()
+                if !(tree.boxes[cell_idx].kind is .TableCell) { continue }
+                let cbor = resolve_border_edges(tree.boxes[cell_idx].style.css)
+                if ri == 0 && cbor.top * 0.5 > cb_top { cb_top = cbor.top * 0.5 }
+                if ri + 1 == rows.len() && cbor.bottom * 0.5 > cb_bottom { cb_bottom = cbor.bottom * 0.5 }
+                if col == 0 && cbor.left * 0.5 > cb_left { cb_left = cbor.left * 0.5 }
+                if col + 1 == num_cols && cbor.right * 0.5 > cb_right { cb_right = cbor.right * 0.5 }
+                col += 1
+            }
+        }
+        border = vein_core.Edges.new(
+            f32_max(border.top, cb_top),
+            f32_max(border.right, cb_right),
+            f32_max(border.bottom, cb_bottom),
+            f32_max(border.left, cb_left),
+        )
+    }
+
+    // Auto horizontal margin centering for table.
+    let ml_auto = css.margin.left.is_auto()
+    let mr_auto = css.margin.right.is_auto()
+    if !ctx.shrink_to_fit {
+        let rem = ctx.cb_w - (content_w + pad.horizontal() + border.horizontal() + margin.horizontal())
+        if rem > 0.0 {
+            if ml_auto && mr_auto {
+                margin.left = rem * 0.5
+                margin.right = rem * 0.5
+            } else if ml_auto {
+                margin.left = rem
+            } else if mr_auto {
+                margin.right = rem
+            }
+        }
+    }
+
+    let border_x = ctx.origin_x + margin.left
+    let border_y = ctx.origin_y
+    let content_x = border_x + border.left + pad.left
+    let content_y = border_y + border.top + pad.top
+
+    tree.boxes[idx].padding = pad
+    tree.boxes[idx].border = border
+    tree.boxes[idx].margin = margin
+    tree.boxes[idx].content_rect = vein_core.Rect.new(content_x, content_y, content_w, 0.0)
+
+    let is_pos_cb = !(css.position is .Static)
+    let my_pos_cb = if is_pos_cb {
+        vein_core.Rect.new(border_x + border.left, border_y + border.top, content_w + pad.horizontal(), pad.vertical())
+    } else {
+        ctx.pos_cb
+    }
+
+    // Lay out each row and align cells to the row's maximum height.
+    let y = content_y + spacing
+    for ri in 0..rows.len() {
+        let row_id = rows[ri]
+        let r_idx = row_id.raw.to_u64()
+        let row_css = tree.boxes[r_idx].style.css.clone()
+        let row_min_h = resolve_len_checked(row_css.height, ctx.cb_h, ctx.cb_h_definite) ?? 0.0
+        let row_h = row_min_h
+
+        let cell_ids: Vec<BoxId> = []
+        let x = content_x + spacing
+        let col: u64 = 0
+        let r_children = tree.boxes[r_idx].children.clone()
+
+        for ci in 0..r_children.len() {
+            let cell_id = r_children[ci]
+            let cell_idx = cell_id.raw.to_u64()
+            if !(tree.boxes[cell_idx].kind is .TableCell) {
+                continue
+            }
+            let cw_outer = if col < col_widths.len() { col_widths[col] } else { 0.0 }
+            let ccss = tree.boxes[cell_idx].style.css.clone()
+            let cpad = resolve_padding_edges(ccss.padding, cw_outer)
+            let cbor = resolve_border_edges(ccss)
+            let inner_cw = f32_max(0.0, cw_outer - cpad.horizontal() - cbor.horizontal())
+
+            let cell_ctx = LayoutCtx {
+                cb_w: cw_outer,
+                cb_h: ctx.cb_h,
+                cb_h_definite: ctx.cb_h_definite,
+                origin_x: x,
+                origin_y: y,
+                pos_cb: my_pos_cb,
+                fixed_cb: ctx.fixed_cb,
+                forced_content_w: .Some(inner_cw),
+                forced_content_h: .None,
+                shrink_to_fit: false,
+                suppress_parent_margin_collapse: true,
+            }
+            let dummy_f = FloatContext.new()
+            let _ = layout_block_child(mut tree, cell_id, cell_ctx, mut dummy_f, mut parent_abs)
+            // Table cells have zero outer margins.
+            tree.boxes[cell_idx].margin = vein_core.Edges.zero()
+            let cbb = tree.boxes[cell_idx].border_box()
+            shift_subtree(mut tree, cell_id, x - cbb.x, y - cbb.y)
+            if cbb.h > row_h {
+                row_h = cbb.h
+            }
+            cell_ids.push(cell_id)
+            x += cw_outer + spacing
+            col += 1
+        }
+
+        // Equalize all cells in the row to `row_h`.
+        for ci in 0..cell_ids.len() {
+            let cell_id = cell_ids[ci]
+            let cell_idx = cell_id.raw.to_u64()
+            let cbb = tree.boxes[cell_idx].border_box()
+            if row_h > cbb.h {
+                let extra = row_h - cbb.h
+                tree.boxes[cell_idx].content_rect.h += extra
+            }
+        }
+
+        tree.boxes[r_idx].content_rect = vein_core.Rect.new(content_x + spacing, y, f32_max(0.0, content_w - 2.0 * spacing), row_h)
+        tree.boxes[r_idx].padding = vein_core.Edges.zero()
+        tree.boxes[r_idx].border = vein_core.Edges.zero()
+        tree.boxes[r_idx].margin = vein_core.Edges.zero()
+        y += row_h + spacing
+    }
+
+    let natural_h = f32_max(0.0, y - content_y)
+    let final_h = if ctx.forced_content_h is .Some(fh) {
+        fh
+    } else if resolve_len_checked(css.height, ctx.cb_h, ctx.cb_h_definite) is .Some(sh) {
+        let target = clamp_content_height(specified_to_content_h(sh, css.box_sizing, pad, border), css, ctx.cb_h, ctx.cb_h_definite, pad, border)
+        f32_max(target, natural_h)
+    } else {
+        clamp_content_height(natural_h, css, ctx.cb_h, ctx.cb_h_definite, pad, border)
+    }
+    tree.boxes[idx].content_rect.h = final_h
+
+    if css.position is .Relative | .Sticky {
+        tree.boxes[idx].rel_dx = resolve_relative_dx(css, ctx.cb_w)
+        tree.boxes[idx].rel_dy = resolve_relative_dy(css, ctx.cb_h, ctx.cb_h_definite)
+    }
+
+    BlockOutcome {
+        top_margin: mc_from(margin.top),
+        bottom_margin: mc_from(margin.bottom),
+        self_collapsed: false,
+    }
+}

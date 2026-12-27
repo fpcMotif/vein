@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Basic HTML table layout with explicit widths</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        table { border-collapse: collapse; width: 400px; table-layout: fixed; }
+        td { padding: 8px; border: 2px solid #000; height: 40px; box-sizing: border-box; }
+        .c1 { width: 120px; }
+        .c2 { width: 280px; }
+        
+</style>
+</head>
+<body>
+
+        <table data-t="tbl">
+          <tr><td class="c1" data-t="r1c1"></td><td class="c2" data-t="r1c2"></td></tr>
+          <tr><td data-t="r2c1"></td><td data-t="r2c2"></td></tr>
+        </table>
+        
+</body>
+</html>

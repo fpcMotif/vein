@@ -1,0 +1,498 @@
+/// URL parsing, relative resolution, `file://`, `data:`, and query-parameter utilities.
+namespace vein_core
+
+@derive(Copy, Eq, Show)
+pub enum UrlError {
+    Empty
+    InvalidScheme
+    InvalidPort
+    InvalidDataUrl
+}
+
+@derive(Eq, Show)
+pub struct QueryParam {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct DataUrl {
+    pub mime_type: str
+    pub is_base64: bool
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct Url {
+    pub scheme: str
+    pub host: str
+    pub port: Option<u16>
+    pub path: str
+    pub query: Option<str>
+    pub fragment: Option<str>
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+}
+
+/// Finds index of `:` if `s` starts with a valid RFC 3986 scheme, else `.None`.
+priv fn find_scheme_colon(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    if bytes.len() == 0 || !is_ascii_alpha(bytes[0]) {
+        return .None
+    }
+    for i in 1..bytes.len() {
+        let b = bytes[i]
+        if b == 58 {
+            return .Some(i)
+        }
+        if !is_scheme_char(b) {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn find_byte_opt(bytes: [u8], from: u64, to: u64, needle: u8) -> Option<u64> {
+    let at = std.bytes.find_byte(bytes, from, to, needle)
+    if at < to { .Some(at) } else { .None }
+}
+
+priv fn parse_authority(auth: str) -> (str, Option<u16>) fails { UrlError } {
+    let bytes: [u8] = auth
+    if bytes.len() == 0 {
+        return ("", .None)
+    }
+    // Strip optional userinfo (`user:pass@`).
+    let host_start: u64 = 0
+    if find_byte_opt(bytes, 0, bytes.len(), 64) is .Some(at_pos) {
+        host_start = at_pos + 1
+    }
+    if host_start >= bytes.len() {
+        return ("", .None)
+    }
+    // IPv6 bracketed literal `[::1]` or `[::1]:8080`.
+    if bytes[host_start] == 91 {
+        let close = find_byte_opt(bytes, host_start + 1, bytes.len(), 93)
+        let .Some(close_pos) = close else { fail .InvalidPort }
+        let host_slice: view str = auth[host_start..(close_pos + 1)]
+        let host = ascii_lower(host_slice)
+        if close_pos + 1 == bytes.len() {
+            return (host, .None)
+        }
+        if bytes[close_pos + 1] != 58 {
+            fail .InvalidPort
+        }
+        let port_slice: view str = auth[(close_pos + 2)..bytes.len()]
+        let port = parse_port_str(port_slice)?
+        return (host, port)
+    }
+    // Regular host[:port].
+    if find_byte_opt(bytes, host_start, bytes.len(), 58) is .Some(colon_pos) {
+        let host_slice: view str = auth[host_start..colon_pos]
+        let port_slice: view str = auth[(colon_pos + 1)..bytes.len()]
+        let port = parse_port_str(port_slice)?
+        return (ascii_lower(host_slice), port)
+    }
+    let host_slice: view str = auth[host_start..bytes.len()]
+    (ascii_lower(host_slice), .None)
+}
+
+priv fn parse_port_str(s: str) -> Option<u16> fails { UrlError } {
+    if s.len() == 0 {
+        return .None
+    }
+    let v: Option<u64> = try std.num.parse_u64(s)
+    match v {
+        .Some(n) if n <= 65535 => .Some(n.to_u16())
+        _ => fail .InvalidPort
+    }
+}
+
+/// Normalizes `.` and `..` segments in a hierarchical URL path.
+pub fn normalize_url_path(path: str) -> str {
+    let bytes: [u8] = path
+    if bytes.len() == 0 {
+        return ""
+    }
+    let leading_slash = bytes[0] == 47
+    let trailing_slash = bytes[bytes.len() - 1] == 47
+    let segs: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == 47 {
+            i += 1
+        }
+        let start = i
+        while i < bytes.len() && bytes[i] != 47 {
+            i += 1
+        }
+        if i > start {
+            let seg: view str = path[start..i]
+            if seg == "." {
+                if i == bytes.len() {
+                    trailing_slash = true
+                }
+            } else if seg == ".." {
+                if segs.len() > 0 {
+                    segs.truncate(segs.len() - 1)
+                }
+                if i == bytes.len() {
+                    trailing_slash = true
+                }
+            } else {
+                segs.push(seg.to_owned())
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 1)
+    if leading_slash {
+        out.push_byte(47)
+    }
+    for j in 0..segs.len() {
+        if j > 0 {
+            out.push_byte(47)
+        }
+        out.push_str(segs[j])
+    }
+    if trailing_slash && (out.len() == 0 || out.view_of()[out.len() - 1] != 47) {
+        out.push_byte(47)
+    }
+    std.bytes.Bytes.into_str(move out) ?? "/"
+}
+
+priv fn is_hierarchical_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "file" || scheme == "ftp"
+}
+
+/// Parses an absolute URL string.
+pub fn Url.parse(raw: str) -> Url fails { UrlError } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 {
+        fail .Empty
+    }
+    let .Some(colon) = find_scheme_colon(trimmed) else {
+        fail .InvalidScheme
+    }
+    let scheme_slice: view str = trimmed[0..colon]
+    let scheme = ascii_lower(scheme_slice)
+    let rest_start = colon + 1
+    let bytes: [u8] = trimmed
+
+    // Split optional fragment `#...` (for non-data URLs; data URLs can also carry fragments).
+    let end_before_frag = bytes.len()
+    let fragment: Option<str> = .None
+    if find_byte_opt(bytes, rest_start, bytes.len(), 35) is .Some(hash_pos) {
+        end_before_frag = hash_pos
+        let f: view str = trimmed[(hash_pos + 1)..bytes.len()]
+        fragment = .Some(f.to_owned())
+    }
+
+    // Opaque schemes (`data:`, `about:`, `javascript:`, etc.) without `//` authority.
+    let has_authority = rest_start + 1 < end_before_frag
+        && bytes[rest_start] == 47
+        && bytes[rest_start + 1] == 47
+
+    if !has_authority && !is_hierarchical_scheme(scheme) {
+        let body: view str = trimmed[rest_start..end_before_frag]
+        return Url {
+            scheme
+            host: ""
+            port: .None
+            path: body.to_owned()
+            query: .None
+            fragment
+        }
+    }
+
+    // Split optional query `?...`.
+    let end_before_query = end_before_frag
+    let query: Option<str> = .None
+    if find_byte_opt(bytes, rest_start, end_before_frag, 63) is .Some(q_pos) {
+        end_before_query = q_pos
+        let q: view str = trimmed[(q_pos + 1)..end_before_frag]
+        query = .Some(q.to_owned())
+    }
+
+    let host: str = ""
+    let port: Option<u16> = .None
+    let path_start = rest_start
+    if has_authority {
+        let auth_start = rest_start + 2
+        let auth_end = match find_byte_opt(bytes, auth_start, end_before_query, 47) {
+            .Some(slash_pos) => slash_pos
+            .None => end_before_query
+        }
+        let auth_slice: view str = trimmed[auth_start..auth_end]
+        let (h, p) = parse_authority(auth_slice)?
+        host = h
+        port = p
+        path_start = auth_end
+    }
+
+    let raw_path: view str = trimmed[path_start..end_before_query]
+    let path = if raw_path.len() == 0 {
+        if has_authority { "/" } else { "" }
+    } else {
+        normalize_url_path(raw_path)
+    }
+
+    Url { scheme, host, port, path, query, fragment }
+}
+
+/// Resolves a relative or absolute reference `rel` against `base` (RFC 3986).
+pub fn Url.resolve_relative(base: Url, rel: str) -> Url fails { UrlError } {
+    let trimmed = rel.trim()
+    if trimmed.len() == 0 {
+        return Url {
+            scheme: base.scheme.clone()
+            host: base.host.clone()
+            port: base.port
+            path: base.path.clone()
+            query: base.query.clone()
+            fragment: .None
+        }
+    }
+    // Absolute URL with scheme
+    if find_scheme_colon(trimmed) is .Some(_) {
+        return Url.parse(trimmed)?
+    }
+    let bytes: [u8] = trimmed
+    // Scheme-relative `//host/path`
+    if bytes.len() >= 2 && bytes[0] == 47 && bytes[1] == 47 {
+        let combined = "${base.scheme}:$trimmed"
+        return Url.parse(combined)?
+    }
+    // Fragment-only `#frag`
+    if bytes[0] == 35 {
+        let f: view str = trimmed[1..bytes.len()]
+        return Url {
+            scheme: base.scheme.clone()
+            host: base.host.clone()
+            port: base.port
+            path: base.path.clone()
+            query: base.query.clone()
+            fragment: .Some(f.to_owned())
+        }
+    }
+    // Split fragment and query from `trimmed`
+    let end_before_frag = bytes.len()
+    let fragment: Option<str> = .None
+    if find_byte_opt(bytes, 0, bytes.len(), 35) is .Some(hash_pos) {
+        end_before_frag = hash_pos
+        let f: view str = trimmed[(hash_pos + 1)..bytes.len()]
+        fragment = .Some(f.to_owned())
+    }
+    let end_before_query = end_before_frag
+    let query: Option<str> = .None
+    if find_byte_opt(bytes, 0, end_before_frag, 63) is .Some(q_pos) {
+        end_before_query = q_pos
+        let q: view str = trimmed[(q_pos + 1)..end_before_frag]
+        query = .Some(q.to_owned())
+    }
+    // Query-only `?query`
+    if end_before_query == 0 {
+        return Url {
+            scheme: base.scheme.clone()
+            host: base.host.clone()
+            port: base.port
+            path: base.path.clone()
+            query
+            fragment
+        }
+    }
+    let rel_path: view str = trimmed[0..end_before_query]
+    let resolved_path = if bytes[0] == 47 {
+        normalize_url_path(rel_path)
+    } else {
+        // Merge with directory portion of `base.path`
+        let bbytes: [u8] = base.path
+        let last_slash: Option<u64> = .None
+        for i in 0..bbytes.len() {
+            if bbytes[i] == 47 {
+                last_slash = .Some(i)
+            }
+        }
+        let merged = match last_slash {
+            .Some(pos) => {
+                let prefix: view str = base.path[0..(pos + 1)]
+                "$prefix$rel_path"
+            }
+            .None => "/$rel_path"
+        }
+        normalize_url_path(merged)
+    }
+    Url {
+        scheme: base.scheme.clone()
+        host: base.host.clone()
+        port: base.port
+        path: resolved_path
+        query
+        fragment
+    }
+}
+
+/// Serializes `u` back to a canonical URL string.
+pub fn Url.to_str(u: Url) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str(u.scheme)
+    out.push_byte(58) // ':'
+    let use_authority = is_hierarchical_scheme(u.scheme) || u.host.len() > 0 || u.port is .Some(_)
+    if use_authority {
+        out.push_str("//")
+        out.push_str(u.host)
+        if u.port is .Some(p) {
+            out.push_byte(58)
+            out.push_u64(p.to_u64())
+        }
+    }
+    out.push_str(u.path)
+    if u.query is .Some(q) {
+        out.push_byte(63) // '?'
+        out.push_str(q)
+    }
+    if u.fragment is .Some(f) {
+        out.push_byte(35) // '#'
+        out.push_str(f)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+@inline
+pub fn Url.is_file(u: Url) -> bool {
+    u.scheme == "file"
+}
+
+@inline
+pub fn Url.is_http(u: Url) -> bool {
+    u.scheme == "http" || u.scheme == "https"
+}
+
+@inline
+pub fn Url.is_data(u: Url) -> bool {
+    u.scheme == "data"
+}
+
+/// Returns the percent-decoded filesystem path for a `file://` URL, or `.None`.
+pub fn Url.file_path(u: Url) -> Option<str> {
+    if !u.is_file() {
+        return .None
+    }
+    .Some(percent_decode_str(u.path))
+}
+
+/// Parses a `data:[<mediatype>][;base64],<data>` URL.
+pub fn Url.parse_data_url(u: Url) -> DataUrl fails { UrlError } {
+    if !u.is_data() {
+        fail .InvalidDataUrl
+    }
+    let raw = u.path
+    let bytes: [u8] = raw
+    let .Some(comma) = find_byte_opt(bytes, 0, bytes.len(), 44) else {
+        fail .InvalidDataUrl
+    }
+    let meta: view str = raw[0..comma]
+    let payload: view str = raw[(comma + 1)..bytes.len()]
+
+    let is_base64 = false
+    let mime_raw: view str = meta
+    if meta.len() >= 7 {
+        let tail: view str = meta[(meta.len() - 7)..meta.len()]
+        if ascii_eq_ignore_case(tail, ";base64") {
+            is_base64 = true
+            mime_raw = meta[0..(meta.len() - 7)]
+        }
+    }
+    let mime_type = if mime_raw.len() == 0 {
+        "text/plain;charset=US-ASCII"
+    } else {
+        mime_raw.to_owned()
+    }
+    let data = if is_base64 {
+        let decoded = try base64_decode(payload)
+        match decoded {
+            .Ok(v) => v
+            .Err(_) => fail .InvalidDataUrl
+        }
+    } else {
+        percent_decode(payload)
+    }
+    DataUrl { mime_type, is_base64, data }
+}
+
+priv fn decode_query_component(s: str) -> str {
+    let bytes: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 43 {
+            // '+' -> space in application/x-www-form-urlencoded
+            out.push(32)
+            i += 1
+        } else if b == 37 && i + 2 < bytes.len() {
+            let hi = hex_digit_value(bytes[i + 1])
+            let lo = hex_digit_value(bytes[i + 2])
+            if hi != 255 && lo != 255 {
+                out.push((hi << 4) | lo)
+                i += 3
+            } else {
+                out.push(b)
+                i += 1
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses `u.query` (`a=1&b=hello+world%21`) into decoded `(key, value)` pairs.
+pub fn Url.parse_query_params(u: Url) -> Vec<QueryParam> {
+    let .Some(q) = u.query else {
+        return []
+    }
+    let bytes: [u8] = q
+    if bytes.len() == 0 {
+        return []
+    }
+    let out: Vec<QueryParam> = []
+    let i: u64 = 0
+    while i <= bytes.len() {
+        let amp = match find_byte_opt(bytes, i, bytes.len(), 38) {
+            .Some(p) => p
+            .None => bytes.len()
+        }
+        if amp > i {
+            let eq = find_byte_opt(bytes, i, amp, 61)
+            match eq {
+                .Some(eq_pos) => {
+                    let k: view str = q[i..eq_pos]
+                    let v: view str = q[(eq_pos + 1)..amp]
+                    out.push(QueryParam {
+                        key: decode_query_component(k)
+                        value: decode_query_component(v)
+                    })
+                }
+                .None => {
+                    let k: view str = q[i..amp]
+                    out.push(QueryParam {
+                        key: decode_query_component(k)
+                        value: ""
+                    })
+                }
+            }
+        }
+        if amp == bytes.len() {
+            break
+        }
+        i = amp + 1
+    }
+    out
+}

@@ -1,0 +1,5 @@
+namespace vein_css
+
+pub fn version() -> str {
+    "0.1.0"
+}

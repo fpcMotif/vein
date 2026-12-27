@@ -1,0 +1,1375 @@
+/// ES2024 `ArrayBuffer`, `DataView`, and all 11 `TypedArray` constructors & prototype methods.
+namespace vein_js_vm
+
+// ============================================================================
+// TypedArrayKind Metadata & Byte-Level Encoding Helpers
+// ============================================================================
+
+pub fn typed_array_elem_size(kind: TypedArrayKind) -> u32 {
+    match kind {
+        .Int8 | .Uint8 | .Uint8Clamped => 1
+        .Int16 | .Uint16 => 2
+        .Int32 | .Uint32 | .Float32 => 4
+        .Float64 | .BigInt64 | .BigUint64 => 8
+    }
+}
+
+pub fn typed_array_is_bigint(kind: TypedArrayKind) -> bool {
+    kind is .BigInt64 || kind is .BigUint64
+}
+
+priv fn typed_array_name(kind: TypedArrayKind) -> str {
+    match kind {
+        .Int8 => "Int8Array"
+        .Uint8 => "Uint8Array"
+        .Uint8Clamped => "Uint8ClampedArray"
+        .Int16 => "Int16Array"
+        .Uint16 => "Uint16Array"
+        .Int32 => "Int32Array"
+        .Uint32 => "Uint32Array"
+        .Float32 => "Float32Array"
+        .Float64 => "Float64Array"
+        .BigInt64 => "BigInt64Array"
+        .BigUint64 => "BigUint64Array"
+    }
+}
+
+priv fn typed_array_ctor_id(kind: TypedArrayKind) -> u32 {
+    match kind {
+        .Int8 => FN_TA_INT8_CTOR
+        .Uint8 => FN_TA_UINT8_CTOR
+        .Uint8Clamped => FN_TA_UINT8_CLAMPED_CTOR
+        .Int16 => FN_TA_INT16_CTOR
+        .Uint16 => FN_TA_UINT16_CTOR
+        .Int32 => FN_TA_INT32_CTOR
+        .Uint32 => FN_TA_UINT32_CTOR
+        .Float32 => FN_TA_FLOAT32_CTOR
+        .Float64 => FN_TA_FLOAT64_CTOR
+        .BigInt64 => FN_TA_BIGINT64_CTOR
+        .BigUint64 => FN_TA_BIGUINT64_CTOR
+    }
+}
+
+priv fn typed_array_kind_from_ctor(fn_id: u32) -> Option<TypedArrayKind> {
+    match fn_id {
+        FN_TA_INT8_CTOR => .Some(.Int8)
+        FN_TA_UINT8_CTOR => .Some(.Uint8)
+        FN_TA_UINT8_CLAMPED_CTOR => .Some(.Uint8Clamped)
+        FN_TA_INT16_CTOR => .Some(.Int16)
+        FN_TA_UINT16_CTOR => .Some(.Uint16)
+        FN_TA_INT32_CTOR => .Some(.Int32)
+        FN_TA_UINT32_CTOR => .Some(.Uint32)
+        FN_TA_FLOAT32_CTOR => .Some(.Float32)
+        FN_TA_FLOAT64_CTOR => .Some(.Float64)
+        FN_TA_BIGINT64_CTOR => .Some(.BigInt64)
+        FN_TA_BIGUINT64_CTOR => .Some(.BigUint64)
+        _ => .None
+    }
+}
+
+priv fn read_u16_bytes(bytes: [u8], off: u64, le: bool) -> u16 {
+    let b0 = bytes[off].to_u16()
+    let b1 = bytes[off + 1].to_u16()
+    if le { b0 | (b1 << 8) } else { (b0 << 8) | b1 }
+}
+
+priv fn write_u16_bytes(mut bytes: Vec<u8>, off: u64, val: u16, le: bool) {
+    let lo = (val & 0xffu16).to_u8()
+    let hi = ((val >> 8) & 0xffu16).to_u8()
+    if le {
+        bytes[off] = lo
+        bytes[off + 1] = hi
+    } else {
+        bytes[off] = hi
+        bytes[off + 1] = lo
+    }
+}
+
+priv fn read_u32_bytes(bytes: [u8], off: u64, le: bool) -> u32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1].to_u32()
+    let b2 = bytes[off + 2].to_u32()
+    let b3 = bytes[off + 3].to_u32()
+    if le {
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    } else {
+        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+}
+
+priv fn write_u32_bytes(mut bytes: Vec<u8>, off: u64, val: u32, le: bool) {
+    let b0 = (val & 0xffu32).to_u8()
+    let b1 = ((val >> 8) & 0xffu32).to_u8()
+    let b2 = ((val >> 16) & 0xffu32).to_u8()
+    let b3 = ((val >> 24) & 0xffu32).to_u8()
+    if le {
+        bytes[off] = b0
+        bytes[off + 1] = b1
+        bytes[off + 2] = b2
+        bytes[off + 3] = b3
+    } else {
+        bytes[off] = b3
+        bytes[off + 1] = b2
+        bytes[off + 2] = b1
+        bytes[off + 3] = b0
+    }
+}
+
+priv fn read_u64_bytes(bytes: [u8], off: u64, le: bool) -> u64 {
+    if le {
+        let lo = read_u32_bytes(bytes, off, true).to_u64()
+        let hi = read_u32_bytes(bytes, off + 4, true).to_u64()
+        lo | (hi << 32)
+    } else {
+        let hi = read_u32_bytes(bytes, off, false).to_u64()
+        let lo = read_u32_bytes(bytes, off + 4, false).to_u64()
+        (hi << 32) | lo
+    }
+}
+
+priv fn write_u64_bytes(mut bytes: Vec<u8>, off: u64, val: u64, le: bool) {
+    let lo = (val & 0xffff_ffffu64).to_u32()
+    let hi = (val >> 32).to_u32()
+    if le {
+        write_u32_bytes(mut bytes, off, lo, true)
+        write_u32_bytes(mut bytes, off + 4, hi, true)
+    } else {
+        write_u32_bytes(mut bytes, off, hi, false)
+        write_u32_bytes(mut bytes, off + 4, lo, false)
+    }
+}
+
+/// Exact ECMA-262 §7.1.12 `ToUint8Clamp` (ties to even).
+priv fn f64_to_uint8_clamp(x: f64) -> u8 {
+    if x.is_nan() || x <= 0.0 { return 0u8 }
+    if x >= 255.0 { return 255u8 }
+    let f = x.floor()
+    let diff = x - f
+    if diff < 0.5 { return f.to_u8() }
+    if diff > 0.5 { return (f + 1.0).to_u8() }
+    let fi = f.to_u32()
+    if (fi & 1u32) == 1u32 { (fi + 1u32).to_u8() } else { fi.to_u8() }
+}
+
+// ============================================================================
+// Initialization & Dispatch
+// ============================================================================
+
+priv fn init_typedarray_builtins(mut vm: Vm) {
+    // --- ArrayBuffer ---
+    let ab_proto = vm.array_buffer_proto
+    ext_define_getter(mut vm, ab_proto, "byteLength", FN_AB_BYTE_LENGTH)
+    ext_define_method_len(mut vm, ab_proto, "slice", FN_AB_SLICE, 2)
+    ext_define_method_len(mut vm, ab_proto, "detach", FN_AB_DETACH, 0)
+    let ab_ctor = vm.alloc_native_fn(FN_AB_CTOR)
+    ext_set_ctor_meta(mut vm, ab_ctor, "ArrayBuffer", 1)
+    vm.define_prop(ab_ctor, vein_core.ATOM_PROTOTYPE, JsValue.from_obj(ab_proto), ATTR_READONLY)
+    vm.define_prop(ab_proto, vein_core.ATOM_CONSTRUCTOR, JsValue.from_obj(ab_ctor), ATTR_METHOD)
+    ext_define_method_len(mut vm, ab_ctor, "isView", FN_AB_IS_VIEW, 1)
+    ext_define_species_getter(mut vm, ab_ctor)
+    ext_set_global_builtin(mut vm, "ArrayBuffer", JsValue.from_obj(ab_ctor))
+
+    // --- DataView ---
+    let dv_proto = vm.data_view_proto
+    ext_define_getter(mut vm, dv_proto, "buffer", FN_DV_BUFFER)
+    ext_define_getter(mut vm, dv_proto, "byteOffset", FN_DV_BYTE_OFFSET)
+    ext_define_getter(mut vm, dv_proto, "byteLength", FN_DV_BYTE_LENGTH)
+    ext_define_method_len(mut vm, dv_proto, "getInt8", FN_DV_GET_INT8, 1)
+    ext_define_method_len(mut vm, dv_proto, "setInt8", FN_DV_SET_INT8, 2)
+    ext_define_method_len(mut vm, dv_proto, "getUint8", FN_DV_GET_UINT8, 1)
+    ext_define_method_len(mut vm, dv_proto, "setUint8", FN_DV_SET_UINT8, 2)
+    ext_define_method_len(mut vm, dv_proto, "getInt16", FN_DV_GET_INT16, 1)
+    ext_define_method_len(mut vm, dv_proto, "setInt16", FN_DV_SET_INT16, 2)
+    ext_define_method_len(mut vm, dv_proto, "getUint16", FN_DV_GET_UINT16, 1)
+    ext_define_method_len(mut vm, dv_proto, "setUint16", FN_DV_SET_UINT16, 2)
+    ext_define_method_len(mut vm, dv_proto, "getInt32", FN_DV_GET_INT32, 1)
+    ext_define_method_len(mut vm, dv_proto, "setInt32", FN_DV_SET_INT32, 2)
+    ext_define_method_len(mut vm, dv_proto, "getUint32", FN_DV_GET_UINT32, 1)
+    ext_define_method_len(mut vm, dv_proto, "setUint32", FN_DV_SET_UINT32, 2)
+    ext_define_method_len(mut vm, dv_proto, "getFloat32", FN_DV_GET_FLOAT32, 1)
+    ext_define_method_len(mut vm, dv_proto, "setFloat32", FN_DV_SET_FLOAT32, 2)
+    ext_define_method_len(mut vm, dv_proto, "getFloat64", FN_DV_GET_FLOAT64, 1)
+    ext_define_method_len(mut vm, dv_proto, "setFloat64", FN_DV_SET_FLOAT64, 2)
+    ext_define_method_len(mut vm, dv_proto, "getBigInt64", FN_DV_GET_BIGINT64, 1)
+    ext_define_method_len(mut vm, dv_proto, "setBigInt64", FN_DV_SET_BIGINT64, 2)
+    ext_define_method_len(mut vm, dv_proto, "getBigUint64", FN_DV_GET_BIGUINT64, 1)
+    ext_define_method_len(mut vm, dv_proto, "setBigUint64", FN_DV_SET_BIGUINT64, 2)
+
+    let dv_ctor = vm.alloc_native_fn(FN_DV_CTOR)
+    ext_set_ctor_meta(mut vm, dv_ctor, "DataView", 1)
+    let tag_sym_key = ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "toStringTag")))
+    let tag_atom = vm.atoms.intern(tag_sym_key)
+    vm.define_prop(ab_proto, tag_atom, JsValue.from_str(vm.alloc_string("ArrayBuffer")), ATTR_CONFIGURABLE)
+    vm.define_prop(dv_proto, tag_atom, JsValue.from_str(vm.alloc_string("DataView")), ATTR_CONFIGURABLE)
+    vm.define_prop(dv_ctor, vein_core.ATOM_PROTOTYPE, JsValue.from_obj(dv_proto), ATTR_READONLY)
+    vm.define_prop(dv_proto, vein_core.ATOM_CONSTRUCTOR, JsValue.from_obj(dv_ctor), ATTR_METHOD)
+    ext_set_global_builtin(mut vm, "DataView", JsValue.from_obj(dv_ctor))
+
+    // --- %TypedArray% & %TypedArray%.prototype ---
+    let ta_proto = vm.typed_array_proto
+    let iter_sym_key = ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "iterator")))
+    ext_define_getter(mut vm, ta_proto, "buffer", FN_TA_BUFFER)
+    ext_define_getter(mut vm, ta_proto, "byteOffset", FN_TA_BYTE_OFFSET)
+    ext_define_getter(mut vm, ta_proto, "byteLength", FN_TA_BYTE_LENGTH)
+    ext_define_getter(mut vm, ta_proto, "length", FN_TA_LENGTH)
+    // %TypedArray%.prototype[Symbol.toStringTag] getter
+    let ta_tag_fn = vm.alloc_native_fn(FN_TA_TO_STRING_TAG)
+    vm.define_prop(ta_tag_fn, vein_core.ATOM_LENGTH, JsValue.from_i32(0), ATTR_CONFIGURABLE)
+    vm.define_prop(ta_tag_fn, vein_core.ATOM_NAME, JsValue.from_str(vm.alloc_string("get [Symbol.toStringTag]")), ATTR_CONFIGURABLE)
+    vm.heap.define_accessor(ta_proto, tag_atom, JsValue.from_obj(ta_tag_fn), JS_UNDEFINED, ATTR_CONFIGURABLE)
+
+    ext_define_method_len(mut vm, ta_proto, "subarray", FN_TA_SUBARRAY, 2)
+    ext_define_method_len(mut vm, ta_proto, "set", FN_TA_SET, 1)
+    ext_define_method_len(mut vm, ta_proto, "slice", FN_TA_SLICE, 2)
+    ext_define_method_len(mut vm, ta_proto, "fill", FN_TA_FILL, 1)
+    ext_define_method_len(mut vm, ta_proto, "map", FN_TA_MAP, 1)
+    ext_define_method_len(mut vm, ta_proto, "filter", FN_TA_FILTER, 1)
+    ext_define_method_len(mut vm, ta_proto, "reduce", FN_TA_REDUCE, 1)
+    ext_define_method_len(mut vm, ta_proto, "reduceRight", FN_TA_REDUCE_RIGHT, 1)
+    ext_define_method_len(mut vm, ta_proto, "forEach", FN_TA_FOR_EACH, 1)
+    ext_define_method_len(mut vm, ta_proto, "indexOf", FN_TA_INDEX_OF, 1)
+    ext_define_method_len(mut vm, ta_proto, "lastIndexOf", FN_TA_LAST_INDEX_OF, 1)
+    ext_define_method_len(mut vm, ta_proto, "includes", FN_TA_INCLUDES, 1)
+    ext_define_method_len(mut vm, ta_proto, "join", FN_TA_JOIN, 1)
+    ext_define_method_len(mut vm, ta_proto, "reverse", FN_TA_REVERSE, 0)
+    ext_define_method_len(mut vm, ta_proto, "sort", FN_TA_SORT, 1)
+    ext_define_method_len(mut vm, ta_proto, "at", FN_TA_AT, 1)
+    ext_define_method_len(mut vm, ta_proto, "every", FN_TA_EVERY, 1)
+    ext_define_method_len(mut vm, ta_proto, "some", FN_TA_SOME, 1)
+    ext_define_method_len(mut vm, ta_proto, "find", FN_TA_FIND, 1)
+    ext_define_method_len(mut vm, ta_proto, "findIndex", FN_TA_FIND_INDEX, 1)
+    ext_define_method_len(mut vm, ta_proto, "toString", FN_TA_TO_STRING, 0)
+    ext_define_method_len(mut vm, ta_proto, "keys", FN_TA_ITER_KEYS, 0)
+    ext_define_method_len(mut vm, ta_proto, "values", FN_TA_ITER_VALUES, 0)
+    ext_define_method_len(mut vm, ta_proto, "entries", FN_TA_ITER_ENTRIES, 0)
+    let ta_values_fn = vm.get_prop_readonly(ta_proto, vm.atoms.intern("values"))
+    vm.define_prop(ta_proto, vm.atoms.intern(iter_sym_key), ta_values_fn, ATTR_METHOD)
+
+    let ta_base_ctor = vm.alloc_native_fn(FN_TA_BASE_CTOR)
+    vm.heap.objects[ta_base_ctor.raw.to_u64()].obj.is_proto = true
+    ext_set_ctor_meta(mut vm, ta_base_ctor, "TypedArray", 0)
+    vm.define_prop(ta_base_ctor, vein_core.ATOM_PROTOTYPE, JsValue.from_obj(ta_proto), ATTR_READONLY)
+    vm.define_prop(ta_proto, vein_core.ATOM_CONSTRUCTOR, JsValue.from_obj(ta_base_ctor), ATTR_METHOD)
+    ext_define_method_len(mut vm, ta_base_ctor, "from", FN_TA_FROM, 1)
+    ext_define_method_len(mut vm, ta_base_ctor, "of", FN_TA_OF, 0)
+    ext_define_species_getter(mut vm, ta_base_ctor)
+    ext_set_intrinsic(mut vm, "%TypedArray%", JsValue.from_obj(ta_base_ctor))
+
+    let ta_iter_proto = vm.alloc_object()
+    vm.heap.objects[ta_iter_proto.raw.to_u64()].obj.is_proto = true
+    ext_define_method_len(mut vm, ta_iter_proto, "next", FN_TA_ITER_NEXT, 0)
+    ext_set_intrinsic(mut vm, "TypedArrayIterator.prototype", JsValue.from_obj(ta_iter_proto))
+
+    // Register all 11 concrete TypedArray constructors & prototypes (inheriting from %TypedArray%)
+    let all_kinds: [TypedArrayKind; 11] = [
+        .Int8, .Uint8, .Uint8Clamped, .Int16, .Uint16,
+        .Int32, .Uint32, .Float32, .Float64, .BigInt64, .BigUint64,
+    ]
+    let a_bpe = vm.atoms.intern("BYTES_PER_ELEMENT")
+    let a_kind_tag = vm.atoms.intern("__ta_kind_ctor__")
+    for i in 0..11 {
+        let kind = all_kinds[i]
+        let name = typed_array_name(kind)
+        let bpe = typed_array_elem_size(kind)
+        let ctor_fn_id = typed_array_ctor_id(kind)
+        let sub_proto = vm.alloc_object_with_proto(.Some(ta_proto))
+        vm.heap.objects[sub_proto.raw.to_u64()].obj.is_proto = true
+        vm.define_prop(sub_proto, a_bpe, JsValue.from_i32(bpe.to_i32()), ATTR_READONLY)
+        let ctor = vm.alloc_native_fn(ctor_fn_id)
+        vm.heap.objects[ctor.raw.to_u64()].obj.proto = .Some(ta_base_ctor)
+        ext_set_ctor_meta(mut vm, ctor, name, 3)
+        vm.define_prop(ctor, vein_core.ATOM_PROTOTYPE, JsValue.from_obj(sub_proto), ATTR_READONLY)
+        vm.define_prop(ctor, a_bpe, JsValue.from_i32(bpe.to_i32()), ATTR_READONLY)
+        vm.define_prop(ctor, a_kind_tag, JsValue.from_i32(ctor_fn_id.to_i32()), ATTR_READONLY)
+        vm.define_prop(sub_proto, vein_core.ATOM_CONSTRUCTOR, JsValue.from_obj(ctor), ATTR_METHOD)
+        ext_set_intrinsic(mut vm, "$name.prototype", JsValue.from_obj(sub_proto))
+        ext_set_global_builtin(mut vm, name, JsValue.from_obj(ctor))
+    }
+}
+
+priv fn dispatch_typedarray_builtin(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if typed_array_kind_from_ctor(fn_id) is .Some(kind) {
+        return typed_array_ctor(mut vm, kind, this_val, args)
+    }
+    match fn_id {
+        FN_TA_BASE_CTOR => ext_type_err(mut vm, "Abstract class TypedArray not directly constructable")
+        FN_TA_TO_STRING_TAG => {
+            if !this_val.is_obj() { return .Ok(JS_UNDEFINED) }
+            if vm.heap.objects[this_val.as_obj().raw.to_u64()].obj.kind is .TypedArray(ti) {
+                let name = typed_array_name(vm.heap.typed_arrays[ti.to_u64()].kind)
+                return .Ok(JsValue.from_str(vm.alloc_string(name)))
+            }
+            .Ok(JS_UNDEFINED)
+        }
+        FN_AB_CTOR => array_buffer_ctor(mut vm, args)
+        FN_AB_BYTE_LENGTH => array_buffer_byte_length(mut vm, this_val)
+        FN_AB_SLICE => array_buffer_slice(mut vm, this_val, args)
+        FN_AB_IS_VIEW => array_buffer_is_view(vm, args)
+        FN_AB_DETACH => array_buffer_detach_builtin(mut vm, this_val)
+
+        FN_DV_CTOR => data_view_ctor(mut vm, args)
+        FN_DV_BUFFER => dv_get_prop(mut vm, this_val, 0)
+        FN_DV_BYTE_OFFSET => dv_get_prop(mut vm, this_val, 1)
+        FN_DV_BYTE_LENGTH => dv_get_prop(mut vm, this_val, 2)
+        FN_DV_GET_INT8 => dv_get_num(mut vm, this_val, args, .Int8)
+        FN_DV_SET_INT8 => dv_set_num(mut vm, this_val, args, .Int8)
+        FN_DV_GET_UINT8 => dv_get_num(mut vm, this_val, args, .Uint8)
+        FN_DV_SET_UINT8 => dv_set_num(mut vm, this_val, args, .Uint8)
+        FN_DV_GET_INT16 => dv_get_num(mut vm, this_val, args, .Int16)
+        FN_DV_SET_INT16 => dv_set_num(mut vm, this_val, args, .Int16)
+        FN_DV_GET_UINT16 => dv_get_num(mut vm, this_val, args, .Uint16)
+        FN_DV_SET_UINT16 => dv_set_num(mut vm, this_val, args, .Uint16)
+        FN_DV_GET_INT32 => dv_get_num(mut vm, this_val, args, .Int32)
+        FN_DV_SET_INT32 => dv_set_num(mut vm, this_val, args, .Int32)
+        FN_DV_GET_UINT32 => dv_get_num(mut vm, this_val, args, .Uint32)
+        FN_DV_SET_UINT32 => dv_set_num(mut vm, this_val, args, .Uint32)
+        FN_DV_GET_FLOAT32 => dv_get_num(mut vm, this_val, args, .Float32)
+        FN_DV_SET_FLOAT32 => dv_set_num(mut vm, this_val, args, .Float32)
+        FN_DV_GET_FLOAT64 => dv_get_num(mut vm, this_val, args, .Float64)
+        FN_DV_SET_FLOAT64 => dv_set_num(mut vm, this_val, args, .Float64)
+        FN_DV_GET_BIGINT64 => dv_get_num(mut vm, this_val, args, .BigInt64)
+        FN_DV_SET_BIGINT64 => dv_set_num(mut vm, this_val, args, .BigInt64)
+        FN_DV_GET_BIGUINT64 => dv_get_num(mut vm, this_val, args, .BigUint64)
+        FN_DV_SET_BIGUINT64 => dv_set_num(mut vm, this_val, args, .BigUint64)
+
+        FN_TA_BUFFER => ta_get_meta(mut vm, this_val, 0)
+        FN_TA_BYTE_OFFSET => ta_get_meta(mut vm, this_val, 1)
+        FN_TA_BYTE_LENGTH => ta_get_meta(mut vm, this_val, 2)
+        FN_TA_LENGTH => ta_get_meta(mut vm, this_val, 3)
+        FN_TA_SUBARRAY => ta_subarray(mut vm, this_val, args)
+        FN_TA_SET => ta_set(mut vm, this_val, args)
+        FN_TA_SLICE => ta_slice(mut vm, this_val, args)
+        FN_TA_FILL => ta_fill(mut vm, this_val, args)
+        FN_TA_MAP => ta_map(mut vm, this_val, args)
+        FN_TA_FILTER => ta_filter(mut vm, this_val, args)
+        FN_TA_REDUCE => ta_reduce(mut vm, this_val, args, false)
+        FN_TA_REDUCE_RIGHT => ta_reduce(mut vm, this_val, args, true)
+        FN_TA_FOR_EACH => ta_for_each(mut vm, this_val, args)
+        FN_TA_INDEX_OF => ta_index_of(mut vm, this_val, args, false)
+        FN_TA_LAST_INDEX_OF => ta_index_of(mut vm, this_val, args, true)
+        FN_TA_INCLUDES => ta_includes(mut vm, this_val, args)
+        FN_TA_JOIN => ta_join(mut vm, this_val, args)
+        FN_TA_TO_STRING => ta_join(mut vm, this_val, [])
+        FN_TA_REVERSE => ta_reverse(mut vm, this_val)
+        FN_TA_SORT => ta_sort(mut vm, this_val, args)
+        FN_TA_AT => ta_at(mut vm, this_val, args)
+        FN_TA_EVERY => ta_every_some(mut vm, this_val, args, true)
+        FN_TA_SOME => ta_every_some(mut vm, this_val, args, false)
+        FN_TA_FIND => ta_find(mut vm, this_val, args, false)
+        FN_TA_FIND_INDEX => ta_find(mut vm, this_val, args, true)
+        FN_TA_FROM => ta_from(mut vm, this_val, args)
+        FN_TA_OF => ta_of(mut vm, this_val, args)
+        FN_TA_ITER_KEYS => ta_make_iter(mut vm, this_val, 0)
+        FN_TA_ITER_VALUES => ta_make_iter(mut vm, this_val, 1)
+        FN_TA_ITER_ENTRIES => ta_make_iter(mut vm, this_val, 2)
+        FN_TA_ITER_NEXT => ta_iter_next(mut vm, this_val)
+        _ => ext_type_err(mut vm, "Unknown TypedArray/ArrayBuffer/DataView builtin")
+    }
+}
+
+// ============================================================================
+// 1. ArrayBuffer
+// ============================================================================
+
+priv fn alloc_array_buffer_obj(mut vm: Vm, byte_len: u64) -> ObjId {
+    let bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for _i in 0..byte_len { bytes.push(0u8) }
+    let data = ArrayBufferData { bytes: move bytes, detached: false }
+    let bi = if vm.heap.free_buffers.len() > 0 {
+        let last = vm.heap.free_buffers.len() - 1
+        let i = vm.heap.free_buffers[last]
+        vm.heap.free_buffers.truncate(last)
+        vm.heap.buffers[i.to_u64()] = move data
+        i
+    } else {
+        let i = vm.heap.buffers.len().to_u32()
+        vm.heap.buffers.push(move data)
+        i
+    }
+    let obj = vm.heap.alloc_obj(.ArrayBuffer(bi), .Some(vm.array_buffer_proto))
+    vm.define_prop(obj, vm.atoms.intern("byteLength"), JsValue.from_number(byte_len.to_f64()), ATTR_CONFIGURABLE)
+    obj
+}
+
+/// Detaches an `ArrayBuffer` (used by `ArrayBuffer.prototype.detach` and `$262.detachArrayBuffer`).
+pub fn detach_array_buffer(mut vm: Vm, buf_obj: ObjId) -> Result<(), JsValue> {
+    if vm.heap.objects[buf_obj.raw.to_u64()].obj.kind is .ArrayBuffer(bi) {
+        vm.heap.buffers[bi.to_u64()].bytes.clear()
+        vm.heap.buffers[bi.to_u64()].detached = true
+        vm.define_prop(buf_obj, vm.atoms.intern("byteLength"), JS_ZERO, ATTR_CONFIGURABLE)
+        return .Ok(())
+    }
+    let err = vm.alloc_error("TypeError", "Object is not an ArrayBuffer")
+    .Err(JsValue.from_obj(err))
+}
+
+priv fn array_buffer_ctor(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let raw = if args.len() > 0 { vm.to_number(args[0]) } else { 0.0 }
+    let byte_len: u64 = if raw.is_nan() || raw == 0.0 {
+        0
+    } else if !raw.is_finite() || raw < 0.0 || raw > 268_435_456.0 {
+        return ext_range_err(mut vm, "Invalid array buffer length")
+    } else {
+        raw.trunc().to_u64()
+    }
+    let obj = alloc_array_buffer_obj(mut vm, byte_len)
+    .Ok(JsValue.from_obj(obj))
+}
+
+priv fn array_buffer_require(mut vm: Vm, val: JsValue) -> Result<(ObjId, u32), JsValue> {
+    if !val.is_obj() {
+        let err = vm.alloc_error("TypeError", "Receiver is not an ArrayBuffer")
+        return .Err(JsValue.from_obj(err))
+    }
+    let oid = val.as_obj()
+    if vm.heap.objects[oid.raw.to_u64()].obj.kind is .ArrayBuffer(bi) {
+        return .Ok((oid, bi))
+    }
+    let err = vm.alloc_error("TypeError", "Receiver is not an ArrayBuffer")
+    .Err(JsValue.from_obj(err))
+}
+
+priv fn array_buffer_byte_length(mut vm: Vm, this_val: JsValue) -> Result<JsValue, JsValue> {
+    let (_, bi) = match array_buffer_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if vm.heap.buffers[bi.to_u64()].detached { return .Ok(JS_ZERO) }
+    .Ok(JsValue.from_number(vm.heap.buffers[bi.to_u64()].bytes.len().to_f64()))
+}
+
+priv fn clamp_slice_index(vm: Vm, arg: JsValue, len: i64, default_val: i64) -> u64 {
+    if arg.is_undefined() { return default_val.to_u64() }
+    let n = vm.to_number(arg)
+    if n.is_nan() { return 0 }
+    if n.is_infinite() {
+        return if n < 0.0 { 0 } else { len.to_u64() }
+    }
+    let i = n.trunc().to_i64()
+    let resolved = if i < 0 { len + i } else { i }
+    if resolved < 0 { 0 } else if resolved > len { len.to_u64() } else { resolved.to_u64() }
+}
+
+priv fn array_buffer_slice(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, bi) = match array_buffer_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if vm.heap.buffers[bi.to_u64()].detached {
+        return ext_type_err(mut vm, "Cannot slice a detached ArrayBuffer")
+    }
+    let len = vm.heap.buffers[bi.to_u64()].bytes.len().to_i64()
+    let start = clamp_slice_index(vm, if args.len() > 0 { args[0] } else { JS_UNDEFINED }, len, 0)
+    let end = clamp_slice_index(vm, if args.len() > 1 { args[1] } else { JS_UNDEFINED }, len, len)
+    let new_len = if end > start { end - start } else { 0 }
+    let out_obj = alloc_array_buffer_obj(mut vm, new_len)
+    if vm.heap.objects[out_obj.raw.to_u64()].obj.kind is .ArrayBuffer(obi) {
+        for i in 0..new_len {
+            let b = vm.heap.buffers[bi.to_u64()].bytes[start + i]
+            vm.heap.buffers[obi.to_u64()].bytes[i] = b
+        }
+    }
+    .Ok(JsValue.from_obj(out_obj))
+}
+
+priv fn array_buffer_is_view(vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if args.len() == 0 || !args[0].is_obj() { return .Ok(JS_FALSE) }
+    let kind = vm.heap.objects[args[0].as_obj().raw.to_u64()].obj.kind
+    .Ok(JsValue.from_bool(kind is .TypedArray(_) || kind is .DataView(_)))
+}
+
+priv fn array_buffer_detach_builtin(mut vm: Vm, this_val: JsValue) -> Result<JsValue, JsValue> {
+    let (oid, _) = match array_buffer_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match detach_array_buffer(mut vm, oid) {
+        .Ok(_) => .Ok(JS_UNDEFINED)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ============================================================================
+// 2. DataView (All 20 LE/BE Getters & Setters)
+// ============================================================================
+
+priv fn data_view_ctor(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let buf_val = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let (buf_oid, bi) = match array_buffer_require(mut vm, buf_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if vm.heap.buffers[bi.to_u64()].detached {
+        return ext_type_err(mut vm, "Cannot create DataView on detached ArrayBuffer")
+    }
+    let buf_len = vm.heap.buffers[bi.to_u64()].bytes.len()
+    let offset: u64 = if args.len() > 1 && !args[1].is_undefined() {
+        let n = vm.to_number(args[1])
+        if n.is_nan() || n == 0.0 { 0 }
+        else if !n.is_finite() || n < 0.0 { return ext_range_err(mut vm, "Invalid DataView byteOffset") }
+        else { n.trunc().to_u64() }
+    } else { 0 }
+    if offset > buf_len {
+        return ext_range_err(mut vm, "Start offset is outside the bounds of the buffer")
+    }
+    let byte_len: u64 = if args.len() > 2 && !args[2].is_undefined() {
+        let n = vm.to_number(args[2])
+        if n.is_nan() || n == 0.0 { 0 }
+        else if !n.is_finite() || n < 0.0 { return ext_range_err(mut vm, "Invalid DataView byteLength") }
+        else { n.trunc().to_u64() }
+    } else {
+        buf_len - offset
+    }
+    if offset + byte_len > buf_len {
+        return ext_range_err(mut vm, "Invalid DataView length")
+    }
+    let data = DataViewData { buffer: buf_oid, byte_offset: offset.to_u32(), byte_length: byte_len.to_u32() }
+    let dvi = if vm.heap.free_data_views.len() > 0 {
+        let last = vm.heap.free_data_views.len() - 1
+        let i = vm.heap.free_data_views[last]
+        vm.heap.free_data_views.truncate(last)
+        vm.heap.data_views[i.to_u64()] = data
+        i
+    } else {
+        let i = vm.heap.data_views.len().to_u32()
+        vm.heap.data_views.push(data)
+        i
+    }
+    let obj = vm.heap.alloc_obj(.DataView(dvi), .Some(vm.data_view_proto))
+    vm.define_prop(obj, vm.atoms.intern("buffer"), JsValue.from_obj(buf_oid), ATTR_CONFIGURABLE)
+    vm.define_prop(obj, vm.atoms.intern("byteOffset"), JsValue.from_number(offset.to_f64()), ATTR_CONFIGURABLE)
+    vm.define_prop(obj, vm.atoms.intern("byteLength"), JsValue.from_number(byte_len.to_f64()), ATTR_CONFIGURABLE)
+    .Ok(JsValue.from_obj(obj))
+}
+
+priv fn dv_require(mut vm: Vm, this_val: JsValue) -> Result<DataViewData, JsValue> {
+    if !this_val.is_obj() {
+        let err = vm.alloc_error("TypeError", "Method requires a DataView")
+        return .Err(JsValue.from_obj(err))
+    }
+    if vm.heap.objects[this_val.as_obj().raw.to_u64()].obj.kind is .DataView(dvi) {
+        return .Ok(vm.heap.data_views[dvi.to_u64()])
+    }
+    let err = vm.alloc_error("TypeError", "Method requires a DataView")
+    .Err(JsValue.from_obj(err))
+}
+
+priv fn dv_get_prop(mut vm: Vm, this_val: JsValue, which: u8) -> Result<JsValue, JsValue> {
+    let dv = match dv_require(mut vm, this_val) { .Ok(d) => d, .Err(e) => return .Err(e) }
+    if which == 0 { return .Ok(JsValue.from_obj(dv.buffer)) }
+    if vm.heap.objects[dv.buffer.raw.to_u64()].obj.kind is .ArrayBuffer(bi) {
+        if vm.heap.buffers[bi.to_u64()].detached {
+            return ext_type_err(mut vm, "DataView buffer is detached")
+        }
+    }
+    if which == 1 { .Ok(JsValue.from_number(dv.byte_offset.to_f64())) }
+    else { .Ok(JsValue.from_number(dv.byte_length.to_f64())) }
+}
+
+priv fn dv_check_bounds(mut vm: Vm, dv: DataViewData, off_val: JsValue, size: u64) -> Result<(u32, u64), JsValue> {
+    let .ArrayBuffer(bi) = vm.heap.objects[dv.buffer.raw.to_u64()].obj.kind else {
+        let err = vm.alloc_error("TypeError", "Invalid DataView backing buffer")
+        return .Err(JsValue.from_obj(err))
+    }
+    if vm.heap.buffers[bi.to_u64()].detached {
+        let err = vm.alloc_error("TypeError", "Cannot perform operation on a detached ArrayBuffer")
+        return .Err(JsValue.from_obj(err))
+    }
+    let n = vm.to_number(off_val)
+    let rel: u64 = if n.is_nan() || n == 0.0 { 0 }
+        else if !n.is_finite() || n < 0.0 {
+            let err = vm.alloc_error("RangeError", "Offset is outside the bounds of the DataView")
+            return .Err(JsValue.from_obj(err))
+        } else { n.trunc().to_u64() }
+    if rel + size > dv.byte_length.to_u64() {
+        let err = vm.alloc_error("RangeError", "Offset is outside the bounds of the DataView")
+        return .Err(JsValue.from_obj(err))
+    }
+    .Ok((bi, dv.byte_offset.to_u64() + rel))
+}
+
+priv fn read_typed_value(mut vm: Vm, bi: u32, byte_off: u64, kind: TypedArrayKind, le: bool) -> JsValue {
+    let bidx = bi.to_u64()
+    match kind {
+        .Int8 => JsValue.from_i32(vm.heap.buffers[bidx].bytes[byte_off].to_i8().to_i32())
+        .Uint8 | .Uint8Clamped => JsValue.from_i32(vm.heap.buffers[bidx].bytes[byte_off].to_i32())
+        .Int16 => {
+            let u = read_u16_bytes(vm.heap.buffers[bidx].bytes.view_of(), byte_off, le)
+            JsValue.from_i32(u.to_i16().to_i32())
+        }
+        .Uint16 => {
+            let u = read_u16_bytes(vm.heap.buffers[bidx].bytes.view_of(), byte_off, le)
+            JsValue.from_i32(u.to_i32())
+        }
+        .Int32 => {
+            let u = read_u32_bytes(vm.heap.buffers[bidx].bytes.view_of(), byte_off, le)
+            JsValue.from_i32(u.to_i32())
+        }
+        .Uint32 => {
+            let u = read_u32_bytes(vm.heap.buffers[bidx].bytes.view_of(), byte_off, le)
+            JsValue.from_number(u.to_f64())
+        }
+        .Float32 => {
+            let u = read_u32_bytes(vm.heap.buffers[bidx].bytes.view_of(), byte_off, le)
+            JsValue.from_f64(std.f32.from_bits(u).to_f64())
+        }
+        .Float64 => {
+            let u = read_u64_bytes(vm.heap.buffers[bidx].bytes.view_of(), byte_off, le)
+            JsValue.from_f64(std.f64.from_bits(u))
+        }
+        .BigInt64 => {
+            let u = read_u64_bytes(vm.heap.buffers[bidx].bytes.view_of(), byte_off, le)
+            JsValue.from_bigint(bigint_from_i64(mut vm, u.to_i64()))
+        }
+        .BigUint64 => {
+            let u = read_u64_bytes(vm.heap.buffers[bidx].bytes.view_of(), byte_off, le)
+            JsValue.from_bigint(bigint_from_u64(mut vm, u))
+        }
+    }
+}
+
+priv fn write_typed_value(mut vm: Vm, bi: u32, byte_off: u64, kind: TypedArrayKind, val: JsValue, le: bool) -> Result<(), JsValue> {
+    let bidx = bi.to_u64()
+    if typed_array_is_bigint(kind) {
+        let bi_id = if val.is_bigint() {
+            val.as_bigint()
+        } else {
+            let err = vm.alloc_error("TypeError", "Cannot convert non-BigInt to BigInt64/BigUint64")
+            return .Err(JsValue.from_obj(err))
+        }
+        let u = bigint_to_u64(vm, bi_id)
+        write_u64_bytes(mut vm.heap.buffers[bidx].bytes, byte_off, u, le)
+        return .Ok(())
+    }
+    let num = vm.to_number(val)
+    match kind {
+        .Int8 => vm.heap.buffers[bidx].bytes[byte_off] = (f64_to_i32(num) & 0xff).to_u8()
+        .Uint8 => vm.heap.buffers[bidx].bytes[byte_off] = (f64_to_u32(num) & 0xffu32).to_u8()
+        .Uint8Clamped => vm.heap.buffers[bidx].bytes[byte_off] = f64_to_uint8_clamp(num)
+        .Int16 => {
+            let u = (f64_to_i32(num) & 0xffff).to_u16()
+            write_u16_bytes(mut vm.heap.buffers[bidx].bytes, byte_off, u, le)
+        }
+        .Uint16 => {
+            let u = (f64_to_u32(num) & 0xffffu32).to_u16()
+            write_u16_bytes(mut vm.heap.buffers[bidx].bytes, byte_off, u, le)
+        }
+        .Int32 => {
+            let u = f64_to_i32(num).to_u32()
+            write_u32_bytes(mut vm.heap.buffers[bidx].bytes, byte_off, u, le)
+        }
+        .Uint32 => {
+            let u = f64_to_u32(num)
+            write_u32_bytes(mut vm.heap.buffers[bidx].bytes, byte_off, u, le)
+        }
+        .Float32 => {
+            let u = std.f32.to_bits(num.to_f32())
+            write_u32_bytes(mut vm.heap.buffers[bidx].bytes, byte_off, u, le)
+        }
+        .Float64 => {
+            let u = std.f64.to_bits(num)
+            write_u64_bytes(mut vm.heap.buffers[bidx].bytes, byte_off, u, le)
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn dv_get_num(mut vm: Vm, this_val: JsValue, args: [JsValue], kind: TypedArrayKind) -> Result<JsValue, JsValue> {
+    let dv = match dv_require(mut vm, this_val) { .Ok(d) => d, .Err(e) => return .Err(e) }
+    let off_val = if args.len() > 0 { args[0] } else { JS_ZERO }
+    let le = if args.len() > 1 { vm.to_bool(args[1]) } else { false }
+    let size = typed_array_elem_size(kind).to_u64()
+    let (bi, abs_off) = match dv_check_bounds(mut vm, dv, off_val, size) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(read_typed_value(mut vm, bi, abs_off, kind, le))
+}
+
+priv fn dv_set_num(mut vm: Vm, this_val: JsValue, args: [JsValue], kind: TypedArrayKind) -> Result<JsValue, JsValue> {
+    let dv = match dv_require(mut vm, this_val) { .Ok(d) => d, .Err(e) => return .Err(e) }
+    let off_val = if args.len() > 0 { args[0] } else { JS_ZERO }
+    let val = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let le = if args.len() > 2 { vm.to_bool(args[2]) } else { false }
+    let size = typed_array_elem_size(kind).to_u64()
+    let (bi, abs_off) = match dv_check_bounds(mut vm, dv, off_val, size) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match write_typed_value(mut vm, bi, abs_off, kind, val, le) {
+        .Ok(_) => .Ok(JS_UNDEFINED)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ============================================================================
+// 3. All 11 TypedArray Constructors, Element Access, and %TypedArray%.prototype
+// ============================================================================
+
+priv fn alloc_typed_array_obj_for(mut vm: Vm, kind: TypedArrayKind, buffer: ObjId, byte_offset: u32, length: u32, this_val: JsValue) -> (ObjId, u32) {
+    let data = TypedArrayData { kind, buffer, byte_offset, length }
+    let ti = if vm.heap.free_typed_arrays.len() > 0 {
+        let last = vm.heap.free_typed_arrays.len() - 1
+        let i = vm.heap.free_typed_arrays[last]
+        vm.heap.free_typed_arrays.truncate(last)
+        vm.heap.typed_arrays[i.to_u64()] = data
+        i
+    } else {
+        let i = vm.heap.typed_arrays.len().to_u32()
+        vm.heap.typed_arrays.push(data)
+        i
+    }
+    let name = typed_array_name(kind)
+    let proto = ext_get_proto_opt(mut vm, "$name.prototype")
+    let obj = if proto is .Some(poid) && ext_can_upgrade_this(vm, this_val, poid) is .Some(tid) {
+        vm.heap.objects[tid.raw.to_u64()].obj.kind = .TypedArray(ti)
+        tid
+    } else {
+        vm.heap.alloc_obj(.TypedArray(ti), proto)
+    }
+    let bpe = typed_array_elem_size(kind)
+    let byte_len = length.to_u64() * bpe.to_u64()
+    vm.define_prop(obj, vm.atoms.intern("buffer"), JsValue.from_obj(buffer), ATTR_CONFIGURABLE)
+    vm.define_prop(obj, vm.atoms.intern("byteOffset"), JsValue.from_number(byte_offset.to_f64()), ATTR_CONFIGURABLE)
+    vm.define_prop(obj, vm.atoms.intern("byteLength"), JsValue.from_number(byte_len.to_f64()), ATTR_CONFIGURABLE)
+    vm.define_prop(obj, vein_core.ATOM_LENGTH, JsValue.from_number(length.to_f64()), ATTR_CONFIGURABLE)
+    (obj, ti)
+}
+
+priv fn alloc_typed_array_obj(mut vm: Vm, kind: TypedArrayKind, buffer: ObjId, byte_offset: u32, length: u32) -> (ObjId, u32) {
+    alloc_typed_array_obj_for(mut vm, kind, buffer, byte_offset, length, JS_UNDEFINED)
+}
+
+/// Reads element `idx` from TypedArray `ti` (little-endian native order; `undefined` if out-of-bounds or detached).
+pub fn typed_array_get_elem(mut vm: Vm, ti: u32, idx: u32) -> JsValue {
+    let ta = vm.heap.typed_arrays[ti.to_u64()]
+    if idx >= ta.length { return JS_UNDEFINED }
+    let .ArrayBuffer(bi) = vm.heap.objects[ta.buffer.raw.to_u64()].obj.kind else { return JS_UNDEFINED }
+    if vm.heap.buffers[bi.to_u64()].detached { return JS_UNDEFINED }
+    let bpe = typed_array_elem_size(ta.kind).to_u64()
+    let byte_off = ta.byte_offset.to_u64() + idx.to_u64() * bpe
+    if byte_off + bpe > vm.heap.buffers[bi.to_u64()].bytes.len() { return JS_UNDEFINED }
+    read_typed_value(mut vm, bi, byte_off, ta.kind, true)
+}
+
+/// Writes element `idx` on TypedArray `ti` (little-endian native order).
+pub fn typed_array_set_elem(mut vm: Vm, ti: u32, idx: u32, val: JsValue) -> Result<bool, JsValue> {
+    let ta = vm.heap.typed_arrays[ti.to_u64()]
+    if idx >= ta.length { return .Ok(false) }
+    let .ArrayBuffer(bi) = vm.heap.objects[ta.buffer.raw.to_u64()].obj.kind else { return .Ok(false) }
+    if vm.heap.buffers[bi.to_u64()].detached { return .Ok(false) }
+    let bpe = typed_array_elem_size(ta.kind).to_u64()
+    let byte_off = ta.byte_offset.to_u64() + idx.to_u64() * bpe
+    if byte_off + bpe > vm.heap.buffers[bi.to_u64()].bytes.len() { return .Ok(false) }
+    match write_typed_value(mut vm, bi, byte_off, ta.kind, val, true) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn ta_require(mut vm: Vm, this_val: JsValue) -> Result<(ObjId, u32, TypedArrayData), JsValue> {
+    if !this_val.is_obj() {
+        let err = vm.alloc_error("TypeError", "Method requires a TypedArray")
+        return .Err(JsValue.from_obj(err))
+    }
+    let oid = this_val.as_obj()
+    if vm.heap.objects[oid.raw.to_u64()].obj.kind is .TypedArray(ti) {
+        return .Ok((oid, ti, vm.heap.typed_arrays[ti.to_u64()]))
+    }
+    let err = vm.alloc_error("TypeError", "Method requires a TypedArray")
+    .Err(JsValue.from_obj(err))
+}
+
+priv fn ta_is_detached(vm: Vm, ta: TypedArrayData) -> bool {
+    if vm.heap.objects[ta.buffer.raw.to_u64()].obj.kind is .ArrayBuffer(bi) {
+        return vm.heap.buffers[bi.to_u64()].detached
+    }
+    true
+}
+
+priv fn typed_array_ctor(mut vm: Vm, kind: TypedArrayKind, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let bpe = typed_array_elem_size(kind).to_u64()
+    if args.len() == 0 || args[0].is_undefined() {
+        let buf = alloc_array_buffer_obj(mut vm, 0)
+        let (obj, _) = alloc_typed_array_obj_for(mut vm, kind, buf, 0, 0, this_val)
+        return .Ok(JsValue.from_obj(obj))
+    }
+    let first = args[0]
+    // Case 1: ArrayBuffer view constructor `new TA(buffer, byteOffset?, length?)`
+    if first.is_obj() && vm.heap.objects[first.as_obj().raw.to_u64()].obj.kind is .ArrayBuffer(bi) {
+        if vm.heap.buffers[bi.to_u64()].detached {
+            return ext_type_err(mut vm, "Cannot create TypedArray on detached ArrayBuffer")
+        }
+        let buf_oid = first.as_obj()
+        let buf_len = vm.heap.buffers[bi.to_u64()].bytes.len()
+        let offset: u64 = if args.len() > 1 && !args[1].is_undefined() {
+            let n = vm.to_number(args[1])
+            if n.is_nan() || n == 0.0 { 0 }
+            else if !n.is_finite() || n < 0.0 { return ext_range_err(mut vm, "Invalid TypedArray byteOffset") }
+            else { n.trunc().to_u64() }
+        } else { 0 }
+        if offset % bpe != 0 {
+            return ext_range_err(mut vm, "start offset must be a multiple of element size")
+        }
+        if offset > buf_len {
+            return ext_range_err(mut vm, "start offset is outside the bounds of the buffer")
+        }
+        let len: u64 = if args.len() > 2 && !args[2].is_undefined() {
+            let n = vm.to_number(args[2])
+            if n.is_nan() || n == 0.0 { 0 }
+            else if !n.is_finite() || n < 0.0 { return ext_range_err(mut vm, "Invalid TypedArray length") }
+            else { n.trunc().to_u64() }
+        } else {
+            let rem = buf_len - offset
+            if rem % bpe != 0 {
+                return ext_range_err(mut vm, "byte length must be a multiple of element size")
+            }
+            rem / bpe
+        }
+        if offset + len * bpe > buf_len {
+            return ext_range_err(mut vm, "Invalid TypedArray length")
+        }
+        let (obj, _) = alloc_typed_array_obj_for(mut vm, kind, buf_oid, offset.to_u32(), len.to_u32(), this_val)
+        return .Ok(JsValue.from_obj(obj))
+    }
+    // Case 2: Another TypedArray or iterable / array-like object
+    if first.is_obj() {
+        let items = match ext_collect_iterable(mut vm, first) {
+            .Ok(v) => v
+            .Err(_) => match collect_array_like(mut vm, first) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+        let n = items.len()
+        let buf = alloc_array_buffer_obj(mut vm, n * bpe)
+        let (obj, ti) = alloc_typed_array_obj_for(mut vm, kind, buf, 0, n.to_u32(), this_val)
+        vm.push_temp_root(JsValue.from_obj(obj))
+        for i in 0..n {
+            match typed_array_set_elem(mut vm, ti, i.to_u32(), items[i]) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    vm.pop_temp_root()
+                    return .Err(e)
+                }
+            }
+        }
+        vm.pop_temp_root()
+        return .Ok(JsValue.from_obj(obj))
+    }
+    // Case 3: Numeric length
+    let raw = vm.to_number(first)
+    let len: u64 = if raw.is_nan() || raw == 0.0 { 0 }
+        else if !raw.is_finite() || raw < 0.0 || raw * bpe.to_f64() > 268_435_456.0 {
+            return ext_range_err(mut vm, "Invalid TypedArray length")
+        } else { raw.trunc().to_u64() }
+    let buf = alloc_array_buffer_obj(mut vm, len * bpe)
+    let (obj, _) = alloc_typed_array_obj_for(mut vm, kind, buf, 0, len.to_u32(), this_val)
+    .Ok(JsValue.from_obj(obj))
+}
+
+priv fn ta_get_meta(mut vm: Vm, this_val: JsValue, which: u8) -> Result<JsValue, JsValue> {
+    let (_, _, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if which == 0 { return .Ok(JsValue.from_obj(ta.buffer)) }
+    if ta_is_detached(vm, ta) { return .Ok(JS_ZERO) }
+    if which == 1 { .Ok(JsValue.from_number(ta.byte_offset.to_f64())) }
+    else if which == 2 {
+        let bl = ta.length.to_u64() * typed_array_elem_size(ta.kind).to_u64()
+        .Ok(JsValue.from_number(bl.to_f64()))
+    } else {
+        .Ok(JsValue.from_number(ta.length.to_f64()))
+    }
+}
+
+priv fn ta_subarray(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, _, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let len = ta.length.to_i64()
+    let begin = clamp_slice_index(vm, if args.len() > 0 { args[0] } else { JS_UNDEFINED }, len, 0)
+    let end = clamp_slice_index(vm, if args.len() > 1 { args[1] } else { JS_UNDEFINED }, len, len)
+    let new_len = if end > begin { end - begin } else { 0 }
+    let bpe = typed_array_elem_size(ta.kind).to_u64()
+    let new_off = ta.byte_offset.to_u64() + begin * bpe
+    let (obj, _) = alloc_typed_array_obj(mut vm, ta.kind, ta.buffer, new_off.to_u32(), new_len.to_u32())
+    .Ok(JsValue.from_obj(obj))
+}
+
+priv fn ta_set(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) {
+        return ext_type_err(mut vm, "Cannot perform TypedArray.prototype.set on a detached ArrayBuffer")
+    }
+    let src = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let target_off: u64 = if args.len() > 1 && !args[1].is_undefined() {
+        let n = vm.to_number(args[1])
+        if n.is_nan() || n == 0.0 { 0 }
+        else if !n.is_finite() || n < 0.0 { return ext_range_err(mut vm, "offset is out of bounds") }
+        else { n.trunc().to_u64() }
+    } else { 0 }
+    // Snapshot source elements first so overlapping subarrays copy cleanly!
+    let src_vals: Vec<JsValue> = if src.is_obj() && vm.heap.objects[src.as_obj().raw.to_u64()].obj.kind is .TypedArray(sti) {
+        let sta = vm.heap.typed_arrays[sti.to_u64()]
+        if ta_is_detached(vm, sta) {
+            return ext_type_err(mut vm, "Source TypedArray buffer is detached")
+        }
+        let slen = sta.length
+        let v: Vec<JsValue> = Vec.with_capacity(slen.to_u64())
+        for i in 0..slen { v.push(typed_array_get_elem(mut vm, sti, i)) }
+        move v
+    } else {
+        match collect_array_like(mut vm, src) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    if target_off + src_vals.len() > ta.length.to_u64() {
+        return ext_range_err(mut vm, "Source is too large for TypedArray.prototype.set")
+    }
+    for i in 0..src_vals.len() {
+        match typed_array_set_elem(mut vm, ti, (target_off + i).to_u32(), src_vals[i]) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+priv fn ta_slice(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let len = ta.length.to_i64()
+    let start = clamp_slice_index(vm, if args.len() > 0 { args[0] } else { JS_UNDEFINED }, len, 0)
+    let end = clamp_slice_index(vm, if args.len() > 1 { args[1] } else { JS_UNDEFINED }, len, len)
+    let count = if end > start { end - start } else { 0 }
+    let bpe = typed_array_elem_size(ta.kind).to_u64()
+    let buf = alloc_array_buffer_obj(mut vm, count * bpe)
+    let (out_obj, out_ti) = alloc_typed_array_obj(mut vm, ta.kind, buf, 0, count.to_u32())
+    for i in 0..count {
+        let v = typed_array_get_elem(mut vm, ti, (start + i).to_u32())
+        let _ = typed_array_set_elem(mut vm, out_ti, i.to_u32(), v)
+    }
+    .Ok(JsValue.from_obj(out_obj))
+}
+
+priv fn ta_fill(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let val = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let len = ta.length.to_i64()
+    let start = clamp_slice_index(vm, if args.len() > 1 { args[1] } else { JS_UNDEFINED }, len, 0)
+    let end = clamp_slice_index(vm, if args.len() > 2 { args[2] } else { JS_UNDEFINED }, len, len)
+    let i = start
+    while i < end {
+        match typed_array_set_elem(mut vm, ti, i.to_u32(), val) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        i += 1
+    }
+    .Ok(this_val)
+}
+
+priv fn ta_map(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let cb = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let this_arg = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    if !ext_is_callable(vm, cb) { return ext_type_err(mut vm, "TypedArray.prototype.map callback is not a function") }
+    let len = ta.length
+    let bpe = typed_array_elem_size(ta.kind).to_u64()
+    let buf = alloc_array_buffer_obj(mut vm, len.to_u64() * bpe)
+    let (out_obj, out_ti) = alloc_typed_array_obj(mut vm, ta.kind, buf, 0, len)
+    for i in 0..len {
+        let ev = typed_array_get_elem(mut vm, ti, i)
+        let mapped = match ext_call(mut vm, cb, this_arg, [ev, JsValue.from_number(i.to_f64()), this_val]) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match typed_array_set_elem(mut vm, out_ti, i, mapped) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(JsValue.from_obj(out_obj))
+}
+
+priv fn ta_filter(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let cb = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let this_arg = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    if !ext_is_callable(vm, cb) { return ext_type_err(mut vm, "TypedArray.prototype.filter callback is not a function") }
+    let kept: Vec<JsValue> = []
+    for i in 0..ta.length {
+        let ev = typed_array_get_elem(mut vm, ti, i)
+        let ok = match ext_call(mut vm, cb, this_arg, [ev, JsValue.from_number(i.to_f64()), this_val]) {
+            .Ok(v) => vm.to_bool(v)
+            .Err(e) => return .Err(e)
+        }
+        if ok { kept.push(ev) }
+    }
+    let bpe = typed_array_elem_size(ta.kind).to_u64()
+    let buf = alloc_array_buffer_obj(mut vm, kept.len() * bpe)
+    let (out_obj, out_ti) = alloc_typed_array_obj(mut vm, ta.kind, buf, 0, kept.len().to_u32())
+    for i in 0..kept.len() {
+        let _ = typed_array_set_elem(mut vm, out_ti, i.to_u32(), kept[i])
+    }
+    .Ok(JsValue.from_obj(out_obj))
+}
+
+priv fn ta_reduce(mut vm: Vm, this_val: JsValue, args: [JsValue], right: bool) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let cb = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    if !ext_is_callable(vm, cb) { return ext_type_err(mut vm, "TypedArray reduce callback is not a function") }
+    let has_init = args.len() > 1
+    if ta.length == 0 && !has_init {
+        return ext_type_err(mut vm, "Reduce of empty TypedArray with no initial value")
+    }
+    let acc = if has_init { args[1] } else {
+        typed_array_get_elem(mut vm, ti, if right { ta.length - 1 } else { 0 })
+    }
+    if !right {
+        let start: u32 = if has_init { 0 } else { 1 }
+        let i = start
+        while i < ta.length {
+            let ev = typed_array_get_elem(mut vm, ti, i)
+            acc = match ext_call(mut vm, cb, JS_UNDEFINED, [acc, ev, JsValue.from_number(i.to_f64()), this_val]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            i += 1
+        }
+    } else {
+        let i: i64 = if has_init { ta.length.to_i64() - 1 } else { ta.length.to_i64() - 2 }
+        while i >= 0 {
+            let ev = typed_array_get_elem(mut vm, ti, i.to_u32())
+            acc = match ext_call(mut vm, cb, JS_UNDEFINED, [acc, ev, JsValue.from_number(i.to_f64()), this_val]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            i -= 1
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn ta_for_each(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let cb = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let this_arg = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    if !ext_is_callable(vm, cb) { return ext_type_err(mut vm, "TypedArray.prototype.forEach callback is not a function") }
+    for i in 0..ta.length {
+        let ev = typed_array_get_elem(mut vm, ti, i)
+        match ext_call(mut vm, cb, this_arg, [ev, JsValue.from_number(i.to_f64()), this_val]) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+priv fn ta_index_of(mut vm: Vm, this_val: JsValue, args: [JsValue], last: bool) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let needle = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let len = ta.length.to_i64()
+    if len == 0 { return .Ok(JsValue.from_i32(-1)) }
+    if !last {
+        let from = clamp_slice_index(vm, if args.len() > 1 { args[1] } else { JS_UNDEFINED }, len, 0)
+        let i = from
+        while i < ta.length.to_u64() {
+            let ev = typed_array_get_elem(mut vm, ti, i.to_u32())
+            let eq = if ev.is_bigint() && needle.is_bigint() {
+                bigint_eq(vm, ev.as_bigint(), needle.as_bigint())
+            } else {
+                vm.strict_eq(ev, needle)
+            }
+            if eq { return .Ok(JsValue.from_number(i.to_f64())) }
+            i += 1
+        }
+    } else {
+        let from: i64 = if args.len() > 1 && !args[1].is_undefined() {
+            let n = vm.to_number(args[1])
+            let f = if n.is_nan() { 0i64 } else if n.is_infinite() { if n < 0.0 { -1i64 } else { len - 1 } } else { n.trunc().to_i64() }
+            if f < 0 { len + f } else if f >= len { len - 1 } else { f }
+        } else { len - 1 }
+        let i = from
+        while i >= 0 {
+            let ev = typed_array_get_elem(mut vm, ti, i.to_u32())
+            let eq = if ev.is_bigint() && needle.is_bigint() {
+                bigint_eq(vm, ev.as_bigint(), needle.as_bigint())
+            } else {
+                vm.strict_eq(ev, needle)
+            }
+            if eq { return .Ok(JsValue.from_number(i.to_f64())) }
+            i -= 1
+        }
+    }
+    .Ok(JsValue.from_i32(-1))
+}
+
+priv fn ta_includes(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let needle = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let from = clamp_slice_index(vm, if args.len() > 1 { args[1] } else { JS_UNDEFINED }, ta.length.to_i64(), 0)
+    let i = from
+    while i < ta.length.to_u64() {
+        let ev = typed_array_get_elem(mut vm, ti, i.to_u32())
+        if ext_same_value_zero(vm, ev, needle) { return .Ok(JS_TRUE) }
+        i += 1
+    }
+    .Ok(JS_FALSE)
+}
+
+priv fn ta_join(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let sep = if args.len() > 0 && !args[0].is_undefined() { vm.to_utf8(args[0]) } else { "," }
+    let out = std.bytes.Bytes.new()
+    for i in 0..ta.length {
+        if i > 0 { out.push_str(sep) }
+        let ev = typed_array_get_elem(mut vm, ti, i)
+        if ev.is_bigint() {
+            out.push_str(bigint_to_string_radix(vm, ev.as_bigint(), 10))
+        } else {
+            out.push_str(vm.to_utf8(ev))
+        }
+    }
+    let s = std.bytes.Bytes.into_str(move out) ?? ""
+    .Ok(JsValue.from_str(vm.alloc_string(s)))
+}
+
+priv fn ta_reverse(mut vm: Vm, this_val: JsValue) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    if ta.length > 1 {
+        let lo: u32 = 0
+        let hi: u32 = ta.length - 1
+        while lo < hi {
+            let a = typed_array_get_elem(mut vm, ti, lo)
+            let b = typed_array_get_elem(mut vm, ti, hi)
+            let _ = typed_array_set_elem(mut vm, ti, lo, b)
+            let _ = typed_array_set_elem(mut vm, ti, hi, a)
+            lo += 1
+            hi -= 1
+        }
+    }
+    .Ok(this_val)
+}
+
+priv fn ta_default_cmp(vm: Vm, a: JsValue, b: JsValue) -> i32 {
+    if a.is_bigint() && b.is_bigint() {
+        return match bigint_cmp(vm, a.as_bigint(), b.as_bigint()) {
+            .Less => -1
+            .Greater => 1
+            .Equal => 0
+        }
+    }
+    let fa = a.as_number()
+    let fb = b.as_number()
+    if fa.is_nan() && fb.is_nan() { return 0 }
+    if fa.is_nan() { return 1 }
+    if fb.is_nan() { return -1 }
+    if fa < fb { return -1 }
+    if fa > fb { return 1 }
+    if fa == 0.0 && fb == 0.0 {
+        let na = a.is_f64() && a.bits == NEG_ZERO_BITS
+        let nb = b.is_f64() && b.bits == NEG_ZERO_BITS
+        if na && !nb { return -1 }
+        if !na && nb { return 1 }
+    }
+    0
+}
+
+priv fn ta_sort(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let cmp_opt: Option<JsValue> = if args.len() > 0 && !args[0].is_undefined() {
+        if !ext_is_callable(vm, args[0]) {
+            return ext_type_err(mut vm, "TypedArray.prototype.sort comparator must be a function")
+        }
+        .Some(args[0])
+    } else { .None }
+    let n = ta.length.to_u64()
+    if n <= 1 { return .Ok(this_val) }
+    let vals: Vec<JsValue> = Vec.with_capacity(n)
+    for i in 0..ta.length { vals.push(typed_array_get_elem(mut vm, ti, i)) }
+    // Stable bottom-up merge sort
+    let aux: Vec<JsValue> = Vec.with_capacity(n)
+    for _i in 0..n { aux.push(JS_UNDEFINED) }
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                let ord: i32 = match cmp_opt {
+                    .Some(cfn) => {
+                        let cv = match ext_call(mut vm, cfn, JS_UNDEFINED, [vals[i], vals[j]]) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        let cn = vm.to_number(cv)
+                        if cn < 0.0 { -1 } else if cn > 0.0 { 1 } else { 0 }
+                    }
+                    .None => ta_default_cmp(vm, vals[i], vals[j])
+                }
+                if ord <= 0 {
+                    aux[k] = vals[i]
+                    i += 1
+                } else {
+                    aux[k] = vals[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid { aux[k] = vals[i]; i += 1; k += 1 }
+            while j < right { aux[k] = vals[j]; j += 1; k += 1 }
+            for m in left..right { vals[m] = aux[m] }
+            left += width * 2
+        }
+        width = width * 2
+    }
+    for i in 0..ta.length {
+        let _ = typed_array_set_elem(mut vm, ti, i, vals[i.to_u64()])
+    }
+    .Ok(this_val)
+}
+
+priv fn ta_at(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let idx_n = if args.len() > 0 { vm.to_number(args[0]) } else { 0.0 }
+    let rel: i64 = if idx_n.is_nan() { 0 } else if !idx_n.is_finite() { return .Ok(JS_UNDEFINED) } else { idx_n.trunc().to_i64() }
+    let len = ta.length.to_i64()
+    let k = if rel < 0 { len + rel } else { rel }
+    if k < 0 || k >= len { return .Ok(JS_UNDEFINED) }
+    .Ok(typed_array_get_elem(mut vm, ti, k.to_u32()))
+}
+
+priv fn ta_every_some(mut vm: Vm, this_val: JsValue, args: [JsValue], is_every: bool) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let cb = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let this_arg = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    if !ext_is_callable(vm, cb) { return ext_type_err(mut vm, "Callback is not a function") }
+    for i in 0..ta.length {
+        let ev = typed_array_get_elem(mut vm, ti, i)
+        let ok = match ext_call(mut vm, cb, this_arg, [ev, JsValue.from_number(i.to_f64()), this_val]) {
+            .Ok(v) => vm.to_bool(v)
+            .Err(e) => return .Err(e)
+        }
+        if is_every && !ok { return .Ok(JS_FALSE) }
+        if !is_every && ok { return .Ok(JS_TRUE) }
+    }
+    .Ok(JsValue.from_bool(is_every))
+}
+
+priv fn ta_find(mut vm: Vm, this_val: JsValue, args: [JsValue], return_index: bool) -> Result<JsValue, JsValue> {
+    let (_, ti, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let cb = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let this_arg = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    if !ext_is_callable(vm, cb) { return ext_type_err(mut vm, "Callback is not a function") }
+    for i in 0..ta.length {
+        let ev = typed_array_get_elem(mut vm, ti, i)
+        let ok = match ext_call(mut vm, cb, this_arg, [ev, JsValue.from_number(i.to_f64()), this_val]) {
+            .Ok(v) => vm.to_bool(v)
+            .Err(e) => return .Err(e)
+        }
+        if ok {
+            return .Ok(if return_index { JsValue.from_number(i.to_f64()) } else { ev })
+        }
+    }
+    .Ok(if return_index { JsValue.from_i32(-1) } else { JS_UNDEFINED })
+}
+
+priv fn ta_kind_from_this_ctor(mut vm: Vm, this_val: JsValue) -> Result<TypedArrayKind, JsValue> {
+    if !this_val.is_obj() {
+        let err = vm.alloc_error("TypeError", "TypedArray static method called on non-constructor")
+        return .Err(JsValue.from_obj(err))
+    }
+    let a = vm.atoms.intern("__ta_kind_ctor__")
+    let tag = vm.get_prop_readonly(this_val.as_obj(), a)
+    if tag.is_int() {
+        if typed_array_kind_from_ctor(tag.as_i32().to_u32()) is .Some(k) {
+            return .Ok(k)
+        }
+    }
+    let err = vm.alloc_error("TypeError", "Invalid TypedArray constructor")
+    .Err(JsValue.from_obj(err))
+}
+
+priv fn ta_from(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let kind = match ta_kind_from_this_ctor(mut vm, this_val) { .Ok(k) => k, .Err(e) => return .Err(e) }
+    let src = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let map_fn = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let this_arg = if args.len() > 2 { args[2] } else { JS_UNDEFINED }
+    let has_map = !map_fn.is_undefined()
+    if has_map && !ext_is_callable(vm, map_fn) {
+        return ext_type_err(mut vm, "TypedArray.from mapFn is not a function")
+    }
+    let items = match ext_collect_iterable(mut vm, src) {
+        .Ok(v) => v
+        .Err(_) => match collect_array_like(mut vm, src) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    let n = items.len()
+    let bpe = typed_array_elem_size(kind).to_u64()
+    let buf = alloc_array_buffer_obj(mut vm, n * bpe)
+    let (out_obj, out_ti) = alloc_typed_array_obj(mut vm, kind, buf, 0, n.to_u32())
+    for i in 0..n {
+        let val = if has_map {
+            match ext_call(mut vm, map_fn, this_arg, [items[i], JsValue.from_number(i.to_f64())]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        } else { items[i] }
+        match typed_array_set_elem(mut vm, out_ti, i.to_u32(), val) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(JsValue.from_obj(out_obj))
+}
+
+priv fn ta_of(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let kind = match ta_kind_from_this_ctor(mut vm, this_val) { .Ok(k) => k, .Err(e) => return .Err(e) }
+    let n = args.len()
+    let bpe = typed_array_elem_size(kind).to_u64()
+    let buf = alloc_array_buffer_obj(mut vm, n * bpe)
+    let (out_obj, out_ti) = alloc_typed_array_obj(mut vm, kind, buf, 0, n.to_u32())
+    for i in 0..n {
+        match typed_array_set_elem(mut vm, out_ti, i.to_u32(), args[i]) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(JsValue.from_obj(out_obj))
+}
+
+priv fn ta_make_iter(mut vm: Vm, this_val: JsValue, kind_code: i32) -> Result<JsValue, JsValue> {
+    let (_, _, ta) = match ta_require(mut vm, this_val) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let proto = ext_get_proto_opt(mut vm, "TypedArrayIterator.prototype")
+    let iter = vm.alloc_object_with_proto(proto)
+    vm.define_prop(iter, vm.atoms.intern("__target__"), this_val, ATTR_DEFAULT)
+    vm.define_prop(iter, vm.atoms.intern("__index__"), JS_ZERO, ATTR_DEFAULT)
+    vm.define_prop(iter, vm.atoms.intern("__kind__"), JsValue.from_i32(kind_code), ATTR_DEFAULT)
+    .Ok(JsValue.from_obj(iter))
+}
+
+priv fn ta_iter_next(mut vm: Vm, this_val: JsValue) -> Result<JsValue, JsValue> {
+    if !this_val.is_obj() { return ext_type_err(mut vm, "Invalid TypedArrayIterator") }
+    let iter = this_val.as_obj()
+    let target = vm.get_prop_readonly(iter, vm.atoms.intern("__target__"))
+    let (_, ti, ta) = match ta_require(mut vm, target) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ta_is_detached(vm, ta) { return ext_type_err(mut vm, "Detached TypedArray") }
+    let idx_atom = vm.atoms.intern("__index__")
+    let idx = vm.get_prop_readonly(iter, idx_atom).as_i32().to_u32()
+    let kind_code = vm.get_prop_readonly(iter, vm.atoms.intern("__kind__")).as_i32()
+    if idx >= ta.length {
+        return .Ok(make_iter_result(mut vm, JS_UNDEFINED, true))
+    }
+    let _ = vm.set_prop(iter, idx_atom, JsValue.from_i32((idx + 1).to_i32()))
+    let out_val = if kind_code == 0 {
+        JsValue.from_number(idx.to_f64())
+    } else if kind_code == 1 {
+        typed_array_get_elem(mut vm, ti, idx)
+    } else {
+        let ev = typed_array_get_elem(mut vm, ti, idx)
+        JsValue.from_obj(vm.alloc_array([JsValue.from_number(idx.to_f64()), ev]))
+    }
+    .Ok(make_iter_result(mut vm, out_val, false))
+}

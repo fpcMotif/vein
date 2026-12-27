@@ -1,0 +1,740 @@
+/// Exhaustive Blood-native `verify` finite-state models + fail-first mutation gates
+/// (`verify.breaks`) mirroring Vein's TLA+ specifications and proving our invariants
+/// catch the concrete bugs identified in `pkg/js_vm`, `pkg/dom`, and `pkg/node_rt`.
+namespace vein_formal_models
+
+// ============================================================================
+// 1. VM Host-Call Trampoline & Re-Entry (Stack vs Scalar `pending_stop_depth`)
+//    Proves BUG-JS-5 is caught exhaustively!
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, Show)
+struct TrampState {
+    // 0 = Running, 1 = YieldedHost, 2 = Done
+    phase: u8
+    frames: u8
+    stop_depth: u8
+    // Packed stack of up to 3 suspended host calls: caller_depth in nibbles
+    host_depth: u8
+    host_caller0: u8
+    host_caller1: u8
+    host_stop0: u8
+    host_stop1: u8
+    // Scalar bug tracker: when scalar mode is on, call_js_function overwrites stop_depth
+    reentry_depth: u8
+    reentry_saved0: u8
+    ops_left: u8
+    leaked_frame_on_done: bool
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+enum TrampAct {
+    JsCall
+    JsReturn
+    YieldHost
+    HostReentrantCall
+    HostResumeReturn
+    IdleDone
+}
+
+@derive(Copy)
+struct TrampModel {
+    scalar_bug: bool
+}
+
+impl verify.Named<TrampAct> for TrampModel {
+    fn action_name(_m: Self, a: TrampAct) -> str {
+        match a {
+            .JsCall => "js_call"
+            .JsReturn => "js_return"
+            .YieldHost => "yield_host"
+            .HostReentrantCall => "host_reentrant_call"
+            .HostResumeReturn => "host_resume_return"
+            .IdleDone => "idle_done"
+        }
+    }
+}
+
+impl verify.Model<TrampState, TrampAct> for TrampModel {
+    fn init(_m: Self, mut out: Vec<TrampState>) {
+        out.push(TrampState {
+            phase: 0,
+            frames: 1,
+            stop_depth: 0,
+            host_depth: 0,
+            host_caller0: 0,
+            host_caller1: 0,
+            host_stop0: 0,
+            host_stop1: 0,
+            reentry_depth: 0,
+            reentry_saved0: 0,
+            ops_left: 4,
+            leaked_frame_on_done: false,
+        })
+    }
+
+    fn actions(_m: Self, s: TrampState, mut out: Vec<TrampAct>) {
+        if s.phase == 2 {
+            out.push(.IdleDone)
+            return
+        }
+        if s.phase == 0 {
+            if s.ops_left > 0 && s.frames < 3 {
+                out.push(.JsCall)
+            }
+            if s.frames > s.stop_depth {
+                out.push(.JsReturn)
+                if s.ops_left > 0 && s.host_depth < 2 {
+                    out.push(.YieldHost)
+                }
+            }
+        } else if s.phase == 1 {
+            if s.ops_left > 0 && s.frames < 3 && s.reentry_depth < 1 && s.host_depth > 0 {
+                out.push(.HostReentrantCall)
+            }
+            if s.host_depth > 0 {
+                let top_caller = if s.host_depth == 1 { s.host_caller0 } else { s.host_caller1 }
+                if s.frames == top_caller {
+                    out.push(.HostResumeReturn)
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: TrampState, a: TrampAct) -> Option<TrampState> {
+        match a {
+            .IdleDone => if s.phase == 2 { .Some(s) } else { .None }
+            .JsCall => {
+                if s.phase != 0 || s.ops_left == 0 || s.frames >= 3 { return .None }
+                let n = s
+                n.frames += 1
+                n.ops_left -= 1
+                .Some(n)
+            }
+            .JsReturn => {
+                if s.phase != 0 || s.frames <= s.stop_depth { return .None }
+                let n = s
+                n.frames -= 1
+                if n.frames <= n.stop_depth {
+                    if n.reentry_depth > 0 {
+                        n.phase = 1
+                        n.reentry_depth -= 1
+                        if !m.scalar_bug {
+                            n.stop_depth = n.reentry_saved0
+                        }
+                    } else {
+                        n.phase = 2
+                        n.leaked_frame_on_done = n.frames != 0
+                    }
+                }
+                .Some(n)
+            }
+            .YieldHost => {
+                if s.phase != 0 || s.ops_left == 0 || s.host_depth >= 2 { return .None }
+                let n = s
+                if n.host_depth == 0 {
+                    n.host_caller0 = n.frames
+                    n.host_stop0 = n.stop_depth
+                } else {
+                    n.host_caller1 = n.frames
+                    n.host_stop1 = n.stop_depth
+                }
+                n.host_depth += 1
+                n.phase = 1
+                n.ops_left -= 1
+                .Some(n)
+            }
+            .HostReentrantCall => {
+                if s.phase != 1 || s.ops_left == 0 || s.frames >= 3 || s.reentry_depth >= 1 { return .None }
+                let n = s
+                n.reentry_saved0 = n.stop_depth
+                n.reentry_depth += 1
+                n.stop_depth = n.frames
+                if m.scalar_bug {
+                    // Models BUG-JS-5: scalar `pending_stop_depth` clobbered by call_js_function!
+                    n.host_stop0 = n.frames
+                }
+                n.frames += 1
+                n.phase = 0
+                n.ops_left -= 1
+                .Some(n)
+            }
+            .HostResumeReturn => {
+                if s.phase != 1 || s.host_depth == 0 { return .None }
+                let n = s
+                let restored_stop = if n.host_depth == 1 { n.host_stop0 } else { n.host_stop1 }
+                n.host_depth -= 1
+                n.stop_depth = restored_stop
+                if n.frames <= restored_stop {
+                    // Premature abort! Matches vm.blood line 959 `if vm.frames.len() <= stop_depth { return .Done }`
+                    n.phase = 2
+                    n.leaked_frame_on_done = n.frames != 0
+                } else {
+                    n.phase = 0
+                }
+                .Some(n)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: TrampState, mut broken: Vec<verify.FailureId>) {
+        if s.phase == 2 && (s.frames != 0 || s.leaked_frame_on_done) {
+            broken.push(verify.FailureId.invariant("trampoline", .Custom("leaked_frames_on_done")))
+        }
+        if s.phase == 0 && s.stop_depth > s.frames {
+            broken.push(verify.FailureId.invariant("trampoline", .Custom("stop_depth_oob")))
+        }
+    }
+}
+
+// ============================================================================
+// 2. Hidden-Class Prototype IC (With vs Without `receiver_proto` Guard)
+//    Proves BUG-JS-1 is caught exhaustively!
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, Show)
+struct IcState {
+    // Two objects o0, o1 both at ROOT_SHAPE (shape 0), with distinct prototypes p0, p1:
+    // p0.a = 1 (slot 0), p1.a = 2 (slot 0)
+    // Cached entry: valid, cached_shape, cached_recv_proto, cached_holder, cached_epoch
+    ic_valid: bool
+    ic_recv_proto: u8
+    ic_holder: u8
+    ic_epoch: u8
+    proto_epoch: u8
+    p0_val: u8
+    p1_val: u8
+    sound: bool
+    steps: u8
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+enum IcAct {
+    ReadO0
+    ReadO1
+    MutateP0
+    Done
+}
+
+@derive(Copy)
+struct ProtoIcModel {
+    omit_receiver_proto_guard: bool
+}
+
+impl verify.Named<IcAct> for ProtoIcModel {
+    fn action_name(_m: Self, a: IcAct) -> str {
+        match a {
+            .ReadO0 => "read_o0"
+            .ReadO1 => "read_o1"
+            .MutateP0 => "mutate_p0"
+            .Done => "done"
+        }
+    }
+}
+
+impl verify.Model<IcState, IcAct> for ProtoIcModel {
+    fn init(_m: Self, mut out: Vec<IcState>) {
+        out.push(IcState {
+            ic_valid: false,
+            ic_recv_proto: 0,
+            ic_holder: 0,
+            ic_epoch: 0,
+            proto_epoch: 1,
+            p0_val: 1,
+            p1_val: 2,
+            sound: true,
+            steps: 3,
+        })
+    }
+
+    fn actions(_m: Self, s: IcState, mut out: Vec<IcAct>) {
+        if s.steps == 0 {
+            out.push(.Done)
+            return
+        }
+        out.push(.ReadO0)
+        out.push(.ReadO1)
+        if s.proto_epoch < 2 {
+            out.push(.MutateP0)
+        }
+    }
+
+    fn step(m: Self, s: IcState, a: IcAct) -> Option<IcState> {
+        match a {
+            .Done => if s.steps == 0 { .Some(s) } else { .None }
+            .MutateP0 => {
+                if s.steps == 0 || s.proto_epoch >= 2 { return .None }
+                let n = s
+                n.p0_val = 3
+                n.proto_epoch += 1
+                n.steps -= 1
+                .Some(n)
+            }
+            .ReadO0 => {
+                if s.steps == 0 { return .None }
+                let n = s
+                n.steps -= 1
+                let want = s.p0_val
+                let hit = s.ic_valid && s.ic_epoch == s.proto_epoch
+                    && (m.omit_receiver_proto_guard || s.ic_recv_proto == 0)
+                if hit {
+                    let got = if s.ic_holder == 0 { s.p0_val } else { s.p1_val }
+                    n.sound = got == want
+                } else {
+                    n.ic_valid = true
+                    n.ic_recv_proto = 0
+                    n.ic_holder = 0
+                    n.ic_epoch = s.proto_epoch
+                }
+                .Some(n)
+            }
+            .ReadO1 => {
+                if s.steps == 0 { return .None }
+                let n = s
+                n.steps -= 1
+                let want = s.p1_val
+                let hit = s.ic_valid && s.ic_epoch == s.proto_epoch
+                    && (m.omit_receiver_proto_guard || s.ic_recv_proto == 1)
+                if hit {
+                    let got = if s.ic_holder == 0 { s.p0_val } else { s.p1_val }
+                    n.sound = got == want
+                } else {
+                    n.ic_valid = true
+                    n.ic_recv_proto = 1
+                    n.ic_holder = 1
+                    n.ic_epoch = s.proto_epoch
+                }
+                .Some(n)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: IcState, mut broken: Vec<verify.FailureId>) {
+        if !s.sound {
+            broken.push(verify.FailureId.invariant("ic", .Custom("ic_soundness_violation")))
+        }
+    }
+}
+
+// ============================================================================
+// 3. EventLoop `clearImmediate` Ref-Count Integrity
+//    Proves BUG-NODE-1 is caught exhaustively!
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, Show)
+struct LoopState {
+    next_ticks: u8
+    microtasks: u8
+    imm0_active: bool
+    imm1_active: bool
+    active_ref_imms: u8
+    ops: u8
+    microtask_ran_with_nt: bool
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+enum LoopAct {
+    RunNextTick
+    RunMicrotask
+    RunImm0
+    RunImm1
+    ClearImm0
+    ClearBogusImm
+    Idle
+}
+
+@derive(Copy)
+struct LoopRefModel {
+    unvalidated_clear_bug: bool
+}
+
+impl verify.Named<LoopAct> for LoopRefModel {
+    fn action_name(_m: Self, a: LoopAct) -> str {
+        match a {
+            .RunNextTick => "run_next_tick"
+            .RunMicrotask => "run_microtask"
+            .RunImm0 => "run_imm0"
+            .RunImm1 => "run_imm1"
+            .ClearImm0 => "clear_imm0"
+            .ClearBogusImm => "clear_bogus_imm"
+            .Idle => "idle"
+        }
+    }
+}
+
+impl verify.Model<LoopState, LoopAct> for LoopRefModel {
+    fn init(_m: Self, mut out: Vec<LoopState>) {
+        out.push(LoopState {
+            next_ticks: 1,
+            microtasks: 1,
+            imm0_active: true,
+            imm1_active: true,
+            active_ref_imms: 2,
+            ops: 4,
+            microtask_ran_with_nt: false,
+        })
+    }
+
+    fn actions(_m: Self, s: LoopState, mut out: Vec<LoopAct>) {
+        if s.next_ticks > 0 { out.push(.RunNextTick) }
+        else if s.microtasks > 0 { out.push(.RunMicrotask) }
+        else {
+            if s.imm0_active { out.push(.RunImm0) }
+            if s.imm1_active { out.push(.RunImm1) }
+        }
+        if s.ops > 0 {
+            if s.imm0_active { out.push(.ClearImm0) }
+            out.push(.ClearBogusImm)
+        }
+        if s.next_ticks == 0 && s.microtasks == 0 && !s.imm0_active && !s.imm1_active {
+            out.push(.Idle)
+        }
+    }
+
+    fn step(m: Self, s: LoopState, a: LoopAct) -> Option<LoopState> {
+        let n = s
+        match a {
+            .Idle => if s.next_ticks == 0 && s.microtasks == 0 && !s.imm0_active && !s.imm1_active { .Some(s) } else { .None }
+            .RunNextTick => {
+                if s.next_ticks == 0 { return .None }
+                n.next_ticks -= 1
+                .Some(n)
+            }
+            .RunMicrotask => {
+                if s.next_ticks > 0 || s.microtasks == 0 { return .None }
+                n.microtasks -= 1
+                .Some(n)
+            }
+            .RunImm0 => {
+                if s.next_ticks > 0 || s.microtasks > 0 || !s.imm0_active { return .None }
+                n.imm0_active = false
+                if n.active_ref_imms > 0 { n.active_ref_imms -= 1 }
+                .Some(n)
+            }
+            .RunImm1 => {
+                if s.next_ticks > 0 || s.microtasks > 0 || !s.imm1_active { return .None }
+                n.imm1_active = false
+                if n.active_ref_imms > 0 { n.active_ref_imms -= 1 }
+                .Some(n)
+            }
+            .ClearImm0 => {
+                if s.ops == 0 || !s.imm0_active { return .None }
+                n.imm0_active = false
+                if n.active_ref_imms > 0 { n.active_ref_imms -= 1 }
+                n.ops -= 1
+                .Some(n)
+            }
+            .ClearBogusImm => {
+                if s.ops == 0 { return .None }
+                n.ops -= 1
+                if m.unvalidated_clear_bug && n.active_ref_imms > 0 {
+                    // Models BUG-NODE-1: clear_immediate decrements without checking membership!
+                    n.active_ref_imms -= 1
+                }
+                .Some(n)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: LoopState, mut broken: Vec<verify.FailureId>) {
+        let exact: u8 = (if s.imm0_active { 1u8 } else { 0u8 }) + (if s.imm1_active { 1u8 } else { 0u8 })
+        if s.active_ref_imms != exact {
+            broken.push(verify.FailureId.invariant("event_loop", .Custom("ref_count_drift")))
+        }
+        if s.microtask_ran_with_nt {
+            broken.push(verify.FailureId.invariant("event_loop", .Custom("next_tick_order")))
+        }
+    }
+}
+
+// ============================================================================
+// 4. DOM Fragment Splice Dirty-Subtree Propagation
+//    Proves BUG-DOM-2 is caught exhaustively!
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, Show)
+struct DomDirtyState {
+    // root (0) -> parent (1), fragment (2) -> child (3)
+    child_under_parent: bool
+    root_sub_dirty: bool
+    parent_dirty: bool
+    parent_sub_dirty: bool
+    child_dirty: bool
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+enum DomDirtyAct {
+    ClearDirty
+    SpliceFragIntoParent
+    Idle
+}
+
+@derive(Copy)
+struct DomDirtyModel {
+    missing_parent_subtree_bit: bool
+}
+
+impl verify.Named<DomDirtyAct> for DomDirtyModel {
+    fn action_name(_m: Self, a: DomDirtyAct) -> str {
+        match a {
+            .ClearDirty => "clear_dirty"
+            .SpliceFragIntoParent => "splice_frag_into_parent"
+            .Idle => "idle"
+        }
+    }
+}
+
+impl verify.Model<DomDirtyState, DomDirtyAct> for DomDirtyModel {
+    fn init(_m: Self, mut out: Vec<DomDirtyState>) {
+        out.push(DomDirtyState {
+            child_under_parent: false,
+            root_sub_dirty: true,
+            parent_dirty: true,
+            parent_sub_dirty: false,
+            child_dirty: true,
+        })
+    }
+
+    fn actions(_m: Self, s: DomDirtyState, mut out: Vec<DomDirtyAct>) {
+        if s.root_sub_dirty || s.parent_dirty || s.parent_sub_dirty || s.child_dirty {
+            out.push(.ClearDirty)
+        }
+        if !s.child_under_parent {
+            out.push(.SpliceFragIntoParent)
+        }
+        if s.child_under_parent && !s.root_sub_dirty && !s.parent_dirty && !s.parent_sub_dirty && !s.child_dirty {
+            out.push(.Idle)
+        }
+    }
+
+    fn step(m: Self, s: DomDirtyState, a: DomDirtyAct) -> Option<DomDirtyState> {
+        let n = s
+        match a {
+            .Idle => .Some(s)
+            .ClearDirty => {
+                n.root_sub_dirty = false
+                n.parent_dirty = false
+                n.parent_sub_dirty = false
+                n.child_dirty = false
+                .Some(n)
+            }
+            .SpliceFragIntoParent => {
+                if s.child_under_parent { return .None }
+                n.child_under_parent = true
+                n.child_dirty = true
+                n.parent_dirty = true
+                n.root_sub_dirty = true
+                if !m.missing_parent_subtree_bit {
+                    n.parent_sub_dirty = true
+                }
+                .Some(n)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: DomDirtyState, mut broken: Vec<verify.FailureId>) {
+        if s.child_under_parent && s.child_dirty && !s.parent_sub_dirty {
+            broken.push(verify.FailureId.invariant("dom", .Custom("dirty_propagation_parent_missing_subtree_bit")))
+        }
+        if (s.parent_dirty || s.parent_sub_dirty) && !s.root_sub_dirty {
+            broken.push(verify.FailureId.invariant("dom", .Custom("dirty_propagation_root_missing_subtree_bit")))
+        }
+    }
+}
+
+// ============================================================================
+// Exhaustive Proofs & Fail-First Mutation Gates (`verify.breaks`)
+// ============================================================================
+
+test "vm trampoline stack proved + scalar bug caught by mutation gate" {
+    let sp = verify.spec<TrampModel, TrampState, TrampAct>(TrampModel { scalar_bug: false })
+    let _ = sp.explore(.{ name: "vm_trampoline_stack", deadlock: true })
+
+    let mutant = verify.spec<TrampModel, TrampState, TrampAct>(TrampModel { scalar_bug: true })
+        .try_explore(.{ name: "vm_trampoline_scalar_bug", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("BUG-JS-5_scalar_pending_host", mutant, .{
+            op: .Some("trampoline"),
+            kind: .Some(.Custom("leaked_frames_on_done")),
+        }),
+    ])
+}
+
+test "proto ic receiver_proto proved + missing guard caught by mutation gate" {
+    let sp = verify.spec<ProtoIcModel, IcState, IcAct>(ProtoIcModel { omit_receiver_proto_guard: false })
+    let _ = sp.explore(.{ name: "proto_ic_sound", deadlock: true })
+
+    let mutant = verify.spec<ProtoIcModel, IcState, IcAct>(ProtoIcModel { omit_receiver_proto_guard: true })
+        .try_explore(.{ name: "proto_ic_no_recv_proto_bug", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("BUG-JS-1_missing_receiver_proto", mutant, .{
+            op: .Some("ic"),
+            kind: .Some(.Custom("ic_soundness_violation")),
+        }),
+    ])
+}
+
+test "event loop ref counts proved + unvalidated clear_immediate caught by mutation gate" {
+    let sp = verify.spec<LoopRefModel, LoopState, LoopAct>(LoopRefModel { unvalidated_clear_bug: false })
+    let _ = sp.explore(.{ name: "event_loop_refs", deadlock: true })
+
+    let mutant = verify.spec<LoopRefModel, LoopState, LoopAct>(LoopRefModel { unvalidated_clear_bug: true })
+        .try_explore(.{ name: "event_loop_clear_imm_bug", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("BUG-NODE-1_unvalidated_clear_immediate", mutant, .{
+            op: .Some("event_loop"),
+            kind: .Some(.Custom("ref_count_drift")),
+        }),
+    ])
+}
+
+test "dom dirty propagation proved + fragment splice bug caught by mutation gate" {
+    let sp = verify.spec<DomDirtyModel, DomDirtyState, DomDirtyAct>(DomDirtyModel { missing_parent_subtree_bit: false })
+    let _ = sp.explore(.{ name: "dom_dirty_propagation", deadlock: true })
+
+    let mutant = verify.spec<DomDirtyModel, DomDirtyState, DomDirtyAct>(DomDirtyModel { missing_parent_subtree_bit: true })
+        .try_explore(.{ name: "dom_splice_missing_subtree_bug", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("BUG-DOM-2_fragment_splice_subtree_dirty", mutant, .{
+            op: .Some("dom"),
+            kind: .Some(.Custom("dirty_propagation_parent_missing_subtree_bit")),
+        }),
+    ])
+}
+
+// ============================================================================
+// 5. Re-Entrant `Vm.start_proto` Barrier (`stop_depth = frames.len()` vs `0`)
+//    Proves BUG-JS-10 (#66 Root Cause #1) is caught exhaustively!
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, Show)
+struct StartProtoState {
+    // 0 = OuterRunning, 1 = OuterYieldedRequire, 2 = NestedStartProtoRunning, 3 = OuterDone
+    phase: u8
+    frames: u8
+    outer_caller_depth: u8
+    stop_depth: u8
+    clobbered_outer_frame: bool
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+enum StartProtoAct {
+    YieldRequireHostCall
+    HostCallStartProto
+    NestedReturn
+    HostResumeOuter
+    OuterReturn
+    Idle
+}
+
+@derive(Copy)
+struct StartProtoModel {
+    hardcoded_zero_bug: bool
+}
+
+impl verify.Named<StartProtoAct> for StartProtoModel {
+    fn action_name(_m: Self, a: StartProtoAct) -> str {
+        match a {
+            .YieldRequireHostCall => "yield_require_host_call"
+            .HostCallStartProto => "host_call_start_proto"
+            .NestedReturn => "nested_return"
+            .HostResumeOuter => "host_resume_outer"
+            .OuterReturn => "outer_return"
+            .Idle => "idle"
+        }
+    }
+}
+
+impl verify.Model<StartProtoState, StartProtoAct> for StartProtoModel {
+    fn init(_m: Self, mut out: Vec<StartProtoState>) {
+        out.push(StartProtoState {
+            phase: 0,
+            frames: 1,
+            outer_caller_depth: 0,
+            stop_depth: 0,
+            clobbered_outer_frame: false,
+        })
+    }
+
+    fn actions(_m: Self, s: StartProtoState, mut out: Vec<StartProtoAct>) {
+        if s.phase == 0 {
+            out.push(.YieldRequireHostCall)
+            out.push(.OuterReturn)
+        } else if s.phase == 1 {
+            out.push(.HostCallStartProto)
+            if s.frames == s.outer_caller_depth {
+                out.push(.HostResumeOuter)
+            }
+        } else if s.phase == 2 {
+            out.push(.NestedReturn)
+        } else {
+            out.push(.Idle)
+        }
+    }
+
+    fn step(m: Self, s: StartProtoState, a: StartProtoAct) -> Option<StartProtoState> {
+        let n = s
+        match a {
+            .Idle => if s.phase == 3 { .Some(s) } else { .None }
+            .YieldRequireHostCall => {
+                if s.phase != 0 { return .None }
+                n.outer_caller_depth = s.frames
+                n.phase = 1
+                .Some(n)
+            }
+            .HostCallStartProto => {
+                if s.phase != 1 { return .None }
+                // Fixed: capture `stop_depth = frames.len()`; Bug (#66): hardcoded `0`!
+                n.stop_depth = if m.hardcoded_zero_bug { 0 } else { s.frames }
+                n.frames += 1
+                n.phase = 2
+                .Some(n)
+            }
+            .NestedReturn => {
+                if s.phase != 2 || s.frames == 0 { return .None }
+                n.frames -= 1
+                if n.frames < n.outer_caller_depth {
+                    n.clobbered_outer_frame = true
+                }
+                if n.frames <= n.stop_depth {
+                    n.phase = 1
+                }
+                .Some(n)
+            }
+            .HostResumeOuter => {
+                if s.phase != 1 || s.frames != s.outer_caller_depth { return .None }
+                n.stop_depth = 0
+                n.phase = 0
+                .Some(n)
+            }
+            .OuterReturn => {
+                if s.phase != 0 || s.frames == 0 { return .None }
+                n.frames -= 1
+                if n.frames == 0 {
+                    n.phase = 3
+                }
+                .Some(n)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: StartProtoState, mut broken: Vec<verify.FailureId>) {
+        if s.clobbered_outer_frame || (s.phase == 2 && s.stop_depth < s.outer_caller_depth) {
+            broken.push(verify.FailureId.invariant("start_proto", .Custom("reentrant_barrier_clobber")))
+        }
+    }
+}
+
+test "reentrant start_proto barrier proved + hardcoded stop_depth=0 caught by mutation gate" {
+    let sp = verify.spec<StartProtoModel, StartProtoState, StartProtoAct>(StartProtoModel { hardcoded_zero_bug: false })
+    let _ = sp.explore(.{ name: "start_proto_barrier", deadlock: true })
+
+    let mutant = verify.spec<StartProtoModel, StartProtoState, StartProtoAct>(StartProtoModel { hardcoded_zero_bug: true })
+        .try_explore(.{ name: "start_proto_hardcoded_zero_bug", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks("BUG-JS-10_start_proto_hardcoded_zero_stop_depth", mutant, .{
+            op: .Some("start_proto"),
+            kind: .Some(.Custom("reentrant_barrier_clobber")),
+        }),
+    ])
+}

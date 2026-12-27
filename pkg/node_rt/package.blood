@@ -1,0 +1,10 @@
+Package {
+    name: "vein_node_rt"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "vein_core" }
+        Dep { name: "vein_js_ast" }
+        Dep { name: "vein_js_vm" }
+    ]
+}

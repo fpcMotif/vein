@@ -1,0 +1,552 @@
+/// `Number`, `Boolean`, `Math` (all 35+ ES2024 methods & constants), and all 8 `Error` constructors.
+namespace vein_js_vm
+
+priv fn init_error_ctor(mut vm: Vm, name: str, fn_id: u32, proto: ObjId, parent_ctor: Option<ObjId>) -> ObjId {
+    let ctor = vm.alloc_native_fn(fn_id)
+    if parent_ctor is .Some(pc) {
+        vm.heap.set_proto(ctor, .Some(pc))
+    }
+    vm.define_native_prop(ctor, "name", JsValue.from_str(vm.alloc_string(name)), ATTR_CONFIGURABLE)
+    vm.define_native_prop(ctor, "length", JsValue.from_i32(if name == "AggregateError" { 2 } else { 1 }), ATTR_CONFIGURABLE)
+    vm.define_native_prop(ctor, "prototype", JsValue.from_obj(proto), ATTR_READONLY)
+    vm.define_native_prop(proto, "constructor", JsValue.from_obj(ctor), ATTR_METHOD)
+    vm.define_native_prop(proto, "name", JsValue.from_str(vm.alloc_string(name)), ATTR_METHOD)
+    vm.define_native_prop(proto, "message", JsValue.from_str(vm.alloc_string("")), ATTR_METHOD)
+    vm.define_global_builtin(name, JsValue.from_obj(ctor))
+    ctor
+}
+
+pub fn init_num_math_error_builtins(mut vm: Vm) {
+    // Number constructor, static constants & methods, Number.prototype
+    let num_ctor = vm.alloc_native_fn(FN_NUMBER_CTOR)
+    vm.define_native_prop(num_ctor, "name", JsValue.from_str(vm.alloc_string("Number")), ATTR_CONFIGURABLE)
+    vm.define_native_prop(num_ctor, "length", JsValue.from_i32(1), ATTR_CONFIGURABLE)
+    vm.define_native_prop(num_ctor, "prototype", JsValue.from_obj(vm.number_proto), ATTR_READONLY)
+    vm.define_native_prop(vm.number_proto, "constructor", JsValue.from_obj(num_ctor), ATTR_METHOD)
+    vm.define_native_prop(num_ctor, "MAX_SAFE_INTEGER", JsValue.from_f64(9007199254740991.0), ATTR_READONLY)
+    vm.define_native_prop(num_ctor, "MIN_SAFE_INTEGER", JsValue.from_f64(-9007199254740991.0), ATTR_READONLY)
+    vm.define_native_prop(num_ctor, "EPSILON", JsValue.from_f64(2.220446049250313e-16), ATTR_READONLY)
+    vm.define_native_prop(num_ctor, "MAX_VALUE", JsValue.from_f64(1.7976931348623157e+308), ATTR_READONLY)
+    vm.define_native_prop(num_ctor, "MIN_VALUE", JsValue.from_f64(std.f64.from_bits(1u64)), ATTR_READONLY)
+    vm.define_native_prop(num_ctor, "POSITIVE_INFINITY", JsValue.from_f64(std.f64.from_bits(POS_INF_BITS)), ATTR_READONLY)
+    vm.define_native_prop(num_ctor, "NEGATIVE_INFINITY", JsValue.from_f64(std.f64.from_bits(NEG_INF_BITS)), ATTR_READONLY)
+    vm.define_native_prop(num_ctor, "NaN", JS_NAN, ATTR_READONLY)
+    vm.define_native_method(num_ctor, "isNaN", FN_NUMBER_IS_NAN)
+    vm.define_native_method(num_ctor, "isFinite", FN_NUMBER_IS_FINITE)
+    vm.define_native_method(num_ctor, "isInteger", FN_NUMBER_IS_INTEGER)
+    vm.define_native_method(num_ctor, "isSafeInteger", FN_NUMBER_IS_SAFE_INTEGER)
+    vm.define_native_method(num_ctor, "parseInt", FN_GLOBAL_PARSE_INT)
+    vm.define_native_method(num_ctor, "parseFloat", FN_GLOBAL_PARSE_FLOAT)
+    vm.define_native_method(vm.number_proto, "toString", FN_NUMBER_TO_STRING)
+    vm.define_native_method(vm.number_proto, "toFixed", FN_NUMBER_TO_FIXED)
+    vm.define_native_method(vm.number_proto, "toPrecision", FN_NUMBER_TO_PRECISION)
+    vm.define_native_method(vm.number_proto, "toExponential", FN_NUMBER_TO_EXPONENTIAL)
+    vm.define_native_method(vm.number_proto, "valueOf", FN_NUMBER_VALUE_OF)
+    vm.define_global_builtin("Number", JsValue.from_obj(num_ctor))
+
+    // Boolean constructor & Boolean.prototype
+    let bool_ctor = vm.alloc_native_fn(FN_BOOLEAN_CTOR)
+    vm.define_native_prop(bool_ctor, "name", JsValue.from_str(vm.alloc_string("Boolean")), ATTR_CONFIGURABLE)
+    vm.define_native_prop(bool_ctor, "length", JsValue.from_i32(1), ATTR_CONFIGURABLE)
+    vm.define_native_prop(bool_ctor, "prototype", JsValue.from_obj(vm.boolean_proto), ATTR_READONLY)
+    vm.define_native_prop(vm.boolean_proto, "constructor", JsValue.from_obj(bool_ctor), ATTR_METHOD)
+    vm.define_native_method(vm.boolean_proto, "toString", FN_BOOLEAN_TO_STRING)
+    vm.define_native_method(vm.boolean_proto, "valueOf", FN_BOOLEAN_VALUE_OF)
+    vm.define_global_builtin("Boolean", JsValue.from_obj(bool_ctor))
+
+    // Math namespace object
+    let math_obj = vm.alloc_object()
+    vm.define_native_prop(math_obj, "E", JsValue.from_f64(2.718281828459045), ATTR_READONLY)
+    vm.define_native_prop(math_obj, "LN2", JsValue.from_f64(0.6931471805599453), ATTR_READONLY)
+    vm.define_native_prop(math_obj, "LN10", JsValue.from_f64(2.302585092994046), ATTR_READONLY)
+    vm.define_native_prop(math_obj, "LOG2E", JsValue.from_f64(1.4426950408889634), ATTR_READONLY)
+    vm.define_native_prop(math_obj, "LOG10E", JsValue.from_f64(0.4342944819032518), ATTR_READONLY)
+    vm.define_native_prop(math_obj, "PI", JsValue.from_f64(3.141592653589793), ATTR_READONLY)
+    vm.define_native_prop(math_obj, "SQRT1_2", JsValue.from_f64(0.7071067811865476), ATTR_READONLY)
+    vm.define_native_prop(math_obj, "SQRT2", JsValue.from_f64(1.4142135623730951), ATTR_READONLY)
+    vm.define_native_method(math_obj, "abs", FN_MATH_ABS)
+    vm.define_native_method(math_obj, "acos", FN_MATH_ACOS)
+    vm.define_native_method(math_obj, "acosh", FN_MATH_ACOSH)
+    vm.define_native_method(math_obj, "asin", FN_MATH_ASIN)
+    vm.define_native_method(math_obj, "asinh", FN_MATH_ASINH)
+    vm.define_native_method(math_obj, "atan", FN_MATH_ATAN)
+    vm.define_native_method(math_obj, "atanh", FN_MATH_ATANH)
+    vm.define_native_method(math_obj, "atan2", FN_MATH_ATAN2)
+    vm.define_native_method(math_obj, "cbrt", FN_MATH_CBRT)
+    vm.define_native_method(math_obj, "ceil", FN_MATH_CEIL)
+    vm.define_native_method(math_obj, "clz32", FN_MATH_CLZ32)
+    vm.define_native_method(math_obj, "cos", FN_MATH_COS)
+    vm.define_native_method(math_obj, "cosh", FN_MATH_COSH)
+    vm.define_native_method(math_obj, "exp", FN_MATH_EXP)
+    vm.define_native_method(math_obj, "expm1", FN_MATH_EXPM1)
+    vm.define_native_method(math_obj, "floor", FN_MATH_FLOOR)
+    vm.define_native_method(math_obj, "fround", FN_MATH_FROUND)
+    vm.define_native_method(math_obj, "hypot", FN_MATH_HYPOT)
+    vm.define_native_method(math_obj, "imul", FN_MATH_IMUL)
+    vm.define_native_method(math_obj, "log", FN_MATH_LOG)
+    vm.define_native_method(math_obj, "log1p", FN_MATH_LOG1P)
+    vm.define_native_method(math_obj, "log10", FN_MATH_LOG10)
+    vm.define_native_method(math_obj, "log2", FN_MATH_LOG2)
+    vm.define_native_method(math_obj, "max", FN_MATH_MAX)
+    vm.define_native_method(math_obj, "min", FN_MATH_MIN)
+    vm.define_native_method(math_obj, "pow", FN_MATH_POW)
+    vm.define_native_method(math_obj, "random", FN_MATH_RANDOM)
+    vm.define_native_method(math_obj, "round", FN_MATH_ROUND)
+    vm.define_native_method(math_obj, "sign", FN_MATH_SIGN)
+    vm.define_native_method(math_obj, "sin", FN_MATH_SIN)
+    vm.define_native_method(math_obj, "sinh", FN_MATH_SINH)
+    vm.define_native_method(math_obj, "sqrt", FN_MATH_SQRT)
+    vm.define_native_method(math_obj, "tan", FN_MATH_TAN)
+    vm.define_native_method(math_obj, "tanh", FN_MATH_TANH)
+    vm.define_native_method(math_obj, "trunc", FN_MATH_TRUNC)
+    vm.define_global_builtin("Math", JsValue.from_obj(math_obj))
+
+    // Error & Subtype constructors (ECMA-262 §20.5.6.2: NativeError [[Prototype]] is Error!)
+    vm.define_native_method(vm.error_proto, "toString", FN_ERROR_TO_STRING)
+    let err_ctor = init_error_ctor(mut vm, "Error", FN_ERROR_CTOR, vm.error_proto, .None)
+    vm.define_native_method(err_ctor, "isError", FN_ERROR_IS_ERROR)
+    let _ = init_error_ctor(mut vm, "TypeError", FN_TYPE_ERROR_CTOR, vm.type_error_proto, .Some(err_ctor))
+    let _ = init_error_ctor(mut vm, "RangeError", FN_RANGE_ERROR_CTOR, vm.range_error_proto, .Some(err_ctor))
+    let _ = init_error_ctor(mut vm, "SyntaxError", FN_SYNTAX_ERROR_CTOR, vm.syntax_error_proto, .Some(err_ctor))
+    let _ = init_error_ctor(mut vm, "ReferenceError", FN_REFERENCE_ERROR_CTOR, vm.reference_error_proto, .Some(err_ctor))
+    let _ = init_error_ctor(mut vm, "URIError", FN_URI_ERROR_CTOR, vm.uri_error_proto, .Some(err_ctor))
+    let _ = init_error_ctor(mut vm, "EvalError", FN_EVAL_ERROR_CTOR, vm.eval_error_proto, .Some(err_ctor))
+    let _ = init_error_ctor(mut vm, "AggregateError", FN_AGGREGATE_ERROR_CTOR, vm.aggregate_error_proto, .Some(err_ctor))
+}
+
+priv fn require_this_num(mut vm: Vm, this_val: JsValue) -> Result<f64, JsValue> {
+    if this_val.is_number() { return .Ok(this_val.as_number()) }
+    if this_val.is_obj() {
+        if vm.heap.objects[this_val.as_obj().raw.to_u64()].obj.kind is .BoxedPrimitive(inner) {
+            if inner.is_number() { return .Ok(inner.as_number()) }
+        }
+    }
+    .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Number.prototype method requires a Number receiver")))
+}
+
+priv const RADIX_DIGITS: [u8; 36] = [
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102, 103, 104,
+    105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+]
+
+priv fn format_radix_f64(x: f64, radix: u32) -> str {
+    if x.is_nan() { return "NaN" }
+    if x == 0.0 { return "0" }
+    if x.is_infinite() { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    if radix == 10 { return format_js_number(x) }
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    let int_part = ax.floor()
+    let frac = ax - int_part
+    let r = radix.to_f64()
+
+    // Integer digits (reversed)
+    let int_digits: Vec<u8> = []
+    if int_part == 0.0 {
+        int_digits.push(48)
+    } else {
+        let cur = int_part
+        let guard: u32 = 0
+        while cur >= 1.0 && guard < 128 {
+            let rem = cur - (cur / r).floor() * r
+            let d = rem.to_u64()
+            int_digits.push(RADIX_DIGITS[if d < 36 { d } else { 0 }])
+            cur = (cur / r).floor()
+            guard += 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_byte(45) }
+    let i = int_digits.len().to_i64() - 1
+    while i >= 0 {
+        out.push_byte(int_digits[i.to_u64()])
+        i -= 1
+    }
+    if frac > 0.0 {
+        out.push_byte(46)
+        let f = frac
+        let steps: u32 = 0
+        while f > 1.0e-12 && steps < 24 {
+            f = f * r
+            let d = f.floor().to_u64()
+            out.push_byte(RADIX_DIGITS[if d < 36 { d } else { 0 }])
+            f = f - f.floor()
+            steps += 1
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0"
+}
+
+priv fn format_to_fixed(x: f64, digits: u32) -> str {
+    if !x.is_finite() { return format_js_number(x) }
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    if digits == 0 {
+        let rounded = (ax + 0.5).floor().to_i64()
+        return if neg && rounded > 0 { "-$rounded" } else { "$rounded" }
+    }
+    let scale: f64 = 1.0
+    for _i in 0..digits { scale = scale * 10.0 }
+    let scaled = (ax * scale + 0.5).floor()
+    let int_part = (scaled / scale).floor().to_u64()
+    let frac_part = (scaled - int_part.to_f64() * scale).round().to_u64()
+    let frac_str = "$frac_part"
+    let out = std.bytes.Bytes.new()
+    if neg && (int_part > 0 || frac_part > 0) { out.push_byte(45) }
+    out.push_u64(int_part)
+    out.push_byte(46)
+    let pad = if digits.to_u64() > frac_str.len() { digits.to_u64() - frac_str.len() } else { 0 }
+    for _p in 0..pad { out.push_byte(48) }
+    out.push_str(frac_str)
+    std.bytes.Bytes.into_str(move out) ?? "0"
+}
+
+priv fn format_to_exponential(x: f64, frac_digits: Option<u32>) -> str {
+    if !x.is_finite() { return format_js_number(x) }
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    let exp: i32 = 0
+    let mant = ax
+    if mant != 0.0 {
+        while mant >= 10.0 { mant = mant / 10.0; exp += 1 }
+        while mant < 1.0 { mant = mant * 10.0; exp -= 1 }
+    }
+    let mstr = match frac_digits {
+        .Some(d) => format_to_fixed(mant, d)
+        .None => format_js_number(mant)
+    }
+    let sign = if neg { "-" } else { "" }
+    let esign = if exp >= 0 { "+" } else { "" }
+    "${sign}${mstr}e${esign}${exp}"
+}
+
+@overflow(wrap)
+priv fn next_rng_f64(mut vm: Vm) -> f64 {
+    let x = vm.math_rng_state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    vm.math_rng_state = x
+    let mixed = x * 0x2545_f491_4f6c_dd1du64
+    // Top 53 bits divided by 2^53 -> [0, 1)
+    let bits53 = mixed >> 11
+    bits53.to_f64() / 9007199254740992.0
+}
+
+priv fn construct_error(mut vm: Vm, name: str, args: [JsValue], is_aggregate: bool) -> Result<JsValue, JsValue> {
+    let msg_idx: u64 = if is_aggregate { 1 } else { 0 }
+    let opt_idx: u64 = if is_aggregate { 2 } else { 1 }
+    let has_msg = msg_idx < args.len() && !args[msg_idx].is_undefined()
+    let msg = if has_msg { vm.to_string_checked(args[msg_idx])? } else { "" }
+    let err = vm.alloc_error(name, msg)
+    if !has_msg {
+        let _ = vm.heap.delete_own_prop(err, vein_core.ATOM_MESSAGE)
+    }
+    if is_aggregate && args.len() > 0 {
+        let errs_atom = vm.atoms.intern("errors")
+        vm.define_prop(err, errs_atom, args[0], ATTR_METHOD)
+    }
+    if opt_idx < args.len() && args[opt_idx].is_obj() {
+        let opt_obj = args[opt_idx].as_obj()
+        let cause_atom = vm.atoms.intern("cause")
+        if vm.has_prop_checked(opt_obj, cause_atom)? {
+            let cause = vm.get_prop_checked(args[opt_idx], opt_obj, cause_atom)?
+            vm.define_prop(err, cause_atom, cause, ATTR_METHOD)
+        }
+    }
+    .Ok(JsValue.from_obj(err))
+}
+
+pub fn dispatch_num_math_error_fn(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match fn_id {
+        300 => {
+            // Number(v?)
+            let n = if args.len() == 0 {
+                0.0
+            } else if args[0].is_bigint() {
+                bigint_to_i64(vm, args[0].as_bigint()).to_f64()
+            } else {
+                vm.to_number_checked(args[0])?
+            }
+            .Ok(JsValue.from_number(n))
+        }
+        301 => {
+            // Number.isNaN(x) — strict (does NOT coerce!)
+            let v = arg_at(args, 0)
+            .Ok(JsValue.from_bool(v.is_f64() && v.as_f64().is_nan()))
+        }
+        302 => {
+            // Number.isFinite(x) — strict
+            let v = arg_at(args, 0)
+            .Ok(JsValue.from_bool(v.is_number() && v.as_number().is_finite()))
+        }
+        303 => {
+            // Number.isInteger(x)
+            let v = arg_at(args, 0)
+            if !v.is_number() { return .Ok(JS_FALSE) }
+            let x = v.as_number()
+            .Ok(JsValue.from_bool(x.is_finite() && x.trunc() == x))
+        }
+        304 => {
+            // Number.isSafeInteger(x)
+            let v = arg_at(args, 0)
+            if !v.is_number() { return .Ok(JS_FALSE) }
+            let x = v.as_number()
+            .Ok(JsValue.from_bool(x.is_finite() && x.trunc() == x && x >= -9007199254740991.0 && x <= 9007199254740991.0))
+        }
+        305 => {
+            // Number.prototype.toString(radix = 10)
+            let x = require_this_num(mut vm, this_val)?
+            let radix = if args.len() == 0 || args[0].is_undefined() {
+                10i32
+            } else {
+                vm.to_i32(args[0])
+            }
+            if radix < 2 || radix > 36 {
+                return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "toString() radix must be between 2 and 36")))
+            }
+            let s = format_radix_f64(x, radix.to_u32())
+            .Ok(JsValue.from_str(vm.alloc_string(s)))
+        }
+        306 => {
+            // Number.prototype.toFixed(digits = 0)
+            let x = require_this_num(mut vm, this_val)?
+            let d = if args.len() == 0 || args[0].is_undefined() { 0i32 } else { vm.to_i32(args[0]) }
+            if d < 0 || d > 100 {
+                return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "toFixed() digits argument must be between 0 and 100")))
+            }
+            let s = format_to_fixed(x, d.to_u32())
+            .Ok(JsValue.from_str(vm.alloc_string(s)))
+        }
+        307 => {
+            // Number.prototype.toPrecision(precision?)
+            let x = require_this_num(mut vm, this_val)?
+            if args.len() == 0 || args[0].is_undefined() {
+                return .Ok(JsValue.from_str(vm.alloc_string(format_js_number(x))))
+            }
+            let p = vm.to_i32(args[0])
+            if p < 1 || p > 100 {
+                return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "toPrecision() argument must be between 1 and 100")))
+            }
+            if !x.is_finite() {
+                return .Ok(JsValue.from_str(vm.alloc_string(format_js_number(x))))
+            }
+            let ax = x.abs()
+            let s = if ax == 0.0 {
+                format_to_fixed(0.0, (p - 1).to_u32())
+            } else {
+                let e = ax.log10().floor().to_i32()
+                if e < -6 || e >= p {
+                    format_to_exponential(x, .Some((p - 1).to_u32()))
+                } else {
+                    let frac = p - 1 - e
+                    format_to_fixed(x, if frac > 0 { frac.to_u32() } else { 0 })
+                }
+            }
+            .Ok(JsValue.from_str(vm.alloc_string(s)))
+        }
+        308 => {
+            // Number.prototype.toExponential(fractionDigits?)
+            let x = require_this_num(mut vm, this_val)?
+            let fd: Option<u32> = if args.len() == 0 || args[0].is_undefined() {
+                .None
+            } else {
+                let d = vm.to_i32(args[0])
+                if d < 0 || d > 100 {
+                    return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "toExponential() argument must be between 0 and 100")))
+                }
+                .Some(d.to_u32())
+            }
+            let s = format_to_exponential(x, fd)
+            .Ok(JsValue.from_str(vm.alloc_string(s)))
+        }
+        309 => {
+            // Number.prototype.valueOf()
+            let x = require_this_num(mut vm, this_val)?
+            .Ok(JsValue.from_number(x))
+        }
+        315 => {
+            // Boolean(v)
+            .Ok(JsValue.from_bool(vm.to_bool(arg_at(args, 0))))
+        }
+        316 => {
+            // Boolean.prototype.toString()
+            let b = if this_val.is_bool() {
+                this_val.as_bool()
+            } else if this_val.is_obj() && vm.heap.objects[this_val.as_obj().raw.to_u64()].obj.kind is .BoxedPrimitive(inner) && inner.is_bool() {
+                inner.as_bool()
+            } else {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Boolean.prototype.toString requires a Boolean")))
+            }
+            .Ok(JsValue.from_str(vm.alloc_string(if b { "true" } else { "false" })))
+        }
+        317 => {
+            // Boolean.prototype.valueOf()
+            if this_val.is_bool() { return .Ok(this_val) }
+            if this_val.is_obj() && vm.heap.objects[this_val.as_obj().raw.to_u64()].obj.kind is .BoxedPrimitive(inner) && inner.is_bool() {
+                return .Ok(inner)
+            }
+            .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Boolean.prototype.valueOf requires a Boolean")))
+        }
+
+        // Math (320..354) — ECMA-262 ToNumber coercion (throws TypeError on Symbol/BigInt/throwing valueOf)
+        320 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.abs()))
+        321 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.acos()))
+        322 => {
+            let x = vm.to_number_checked(arg_at(args, 0))?
+            .Ok(JsValue.from_number(if x < 1.0 { std.f64.from_bits(CANONICAL_QNAN_BITS) } else { (x + (x * x - 1.0).sqrt()).ln() }))
+        }
+        323 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.asin()))
+        324 => {
+            let x = vm.to_number_checked(arg_at(args, 0))?
+            .Ok(JsValue.from_number((x + (x * x + 1.0).sqrt()).ln()))
+        }
+        325 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.atan()))
+        326 => {
+            let x = vm.to_number_checked(arg_at(args, 0))?
+            .Ok(JsValue.from_number(0.5 * ((1.0 + x) / (1.0 - x)).ln()))
+        }
+        327 => {
+            let y = vm.to_number_checked(arg_at(args, 0))?
+            let x = vm.to_number_checked(arg_at(args, 1))?
+            .Ok(JsValue.from_number(y.atan2(x)))
+        }
+        328 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.cbrt()))
+        329 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.ceil()))
+        330 => {
+            let n = vm.to_number_checked(arg_at(args, 0))?
+            let u = vm.to_u32(JsValue.from_number(n))
+            let lz: u64 = if u == 0 { 32 } else { u.to_u64().leading_zeros() - 32 }
+            .Ok(JsValue.from_i32(lz.to_i32()))
+        }
+        331 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.cos()))
+        332 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.cosh()))
+        333 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.exp()))
+        334 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.expm1()))
+        335 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.floor()))
+        336 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.to_f32().to_f64()))
+        337 => {
+            let sum: f64 = 0.0
+            let has_inf = false
+            let has_nan = false
+            for i in 0..args.len() {
+                let x = vm.to_number_checked(args[i])?
+                if x.is_infinite() { has_inf = true } else if x.is_nan() { has_nan = true } else { sum = sum + x * x }
+            }
+            let res = if has_inf {
+                std.f64.from_bits(POS_INF_BITS)
+            } else if has_nan {
+                std.f64.from_bits(CANONICAL_QNAN_BITS)
+            } else {
+                sum.sqrt()
+            }
+            .Ok(JsValue.from_number(res))
+        }
+        338 => {
+            let na = vm.to_number_checked(arg_at(args, 0))?
+            let nb = vm.to_number_checked(arg_at(args, 1))?
+            let a = vm.to_i32(JsValue.from_number(na))
+            let b = vm.to_i32(JsValue.from_number(nb))
+            .Ok(JsValue.from_i32(wrapping_i32_mul(a, b)))
+        }
+        339 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.ln()))
+        340 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.log1p()))
+        341 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.log10()))
+        342 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.log2()))
+        343 => {
+            // Math.max(...xs)
+            if args.len() == 0 { return .Ok(JsValue.from_f64(std.f64.from_bits(NEG_INF_BITS))) }
+            let best = vm.to_number_checked(args[0])?
+            for i in 1..args.len() {
+                let x = vm.to_number_checked(args[i])?
+                if best.is_nan() || x.is_nan() {
+                    best = std.f64.from_bits(CANONICAL_QNAN_BITS)
+                } else if x > best || (x == 0.0 && best == 0.0 && std.f64.to_bits(best) == NEG_ZERO_BITS && std.f64.to_bits(x) == 0u64) {
+                    best = x
+                }
+            }
+            .Ok(JsValue.from_number(best))
+        }
+        344 => {
+            // Math.min(...xs)
+            if args.len() == 0 { return .Ok(JsValue.from_f64(std.f64.from_bits(POS_INF_BITS))) }
+            let best = vm.to_number_checked(args[0])?
+            for i in 1..args.len() {
+                let x = vm.to_number_checked(args[i])?
+                if best.is_nan() || x.is_nan() {
+                    best = std.f64.from_bits(CANONICAL_QNAN_BITS)
+                } else if x < best || (x == 0.0 && best == 0.0 && std.f64.to_bits(x) == NEG_ZERO_BITS) {
+                    best = x
+                }
+            }
+            .Ok(JsValue.from_number(best))
+        }
+        345 => {
+            let a = vm.to_number_checked(arg_at(args, 0))?
+            let b = vm.to_number_checked(arg_at(args, 1))?
+            let res = if b.is_nan() {
+                std.f64.from_bits(CANONICAL_QNAN_BITS)
+            } else if b == 0.0 {
+                1.0
+            } else if a.abs() == 1.0 && b.is_infinite() {
+                std.f64.from_bits(CANONICAL_QNAN_BITS)
+            } else {
+                a.pow(b)
+            }
+            .Ok(JsValue.from_number(res))
+        }
+        346 => .Ok(JsValue.from_f64(next_rng_f64(mut vm)))
+        347 => {
+            // ECMA-262 Math.round: ties round toward +Infinity!
+            let x = vm.to_number_checked(arg_at(args, 0))?
+            let res = if !x.is_finite() || x == 0.0 {
+                x
+            } else if x < 0.0 && x >= -0.5 {
+                std.f64.from_bits(NEG_ZERO_BITS)
+            } else {
+                (x + 0.5).floor()
+            }
+            .Ok(JsValue.from_number(res))
+        }
+        348 => {
+            let x = vm.to_number_checked(arg_at(args, 0))?
+            let res = if x.is_nan() || x == 0.0 { x } else if x > 0.0 { 1.0 } else { -1.0 }
+            .Ok(JsValue.from_number(res))
+        }
+        349 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.sin()))
+        350 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.sinh()))
+        351 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.sqrt()))
+        352 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.tan()))
+        353 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.tanh()))
+        354 => .Ok(JsValue.from_number(vm.to_number_checked(arg_at(args, 0))?.trunc()))
+
+        // Error constructors, Error.isError & Error.prototype.toString
+        370 => construct_error(mut vm, "Error", args, false)
+        371 => construct_error(mut vm, "TypeError", args, false)
+        372 => construct_error(mut vm, "RangeError", args, false)
+        373 => construct_error(mut vm, "SyntaxError", args, false)
+        374 => construct_error(mut vm, "ReferenceError", args, false)
+        375 => construct_error(mut vm, "URIError", args, false)
+        376 => construct_error(mut vm, "EvalError", args, false)
+        377 => construct_error(mut vm, "AggregateError", args, true)
+        378 => {
+            if !this_val.is_obj() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Error.prototype.toString requires an object")))
+            }
+            let oid = this_val.as_obj()
+            let nv = vm.get_prop_checked(this_val, oid, vein_core.ATOM_NAME)?
+            let n = if nv.is_undefined() { "Error" } else { vm.to_string_checked(nv)? }
+            let mv = vm.get_prop_checked(this_val, oid, vein_core.ATOM_MESSAGE)?
+            let m = if mv.is_undefined() { "" } else { vm.to_string_checked(mv)? }
+            let out = if n.len() == 0 { m } else if m.len() == 0 { n } else { "$n: $m" }
+            .Ok(JsValue.from_str(vm.alloc_string(out)))
+        }
+        379 => {
+            // Error.isError(arg)
+            let v = arg_at(args, 0)
+            let is_err = v.is_obj() && vm.heap.objects[v.as_obj().raw.to_u64()].obj.kind is .Error(_)
+            .Ok(JsValue.from_bool(is_err))
+        }
+        _ => .Err(JsValue.from_obj(vm.alloc_error("TypeError", "unknown Number/Math/Error builtin")))
+    }
+}

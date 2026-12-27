@@ -1,0 +1,18 @@
+Package {
+    name: "vein"
+    version: "0.1.0"
+    entry: "vein.main"
+    src: "."
+    deps: [
+        Dep { name: "vein_core" }
+        Dep { name: "vein_js_ast" }
+        Dep { name: "vein_js_vm" }
+        Dep { name: "vein_node_rt" }
+        Dep { name: "vein_dom" }
+        Dep { name: "vein_html" }
+        Dep { name: "vein_css" }
+        Dep { name: "vein_layout" }
+        Dep { name: "vein_render" }
+        Dep { name: "vein_browser" }
+    ]
+}

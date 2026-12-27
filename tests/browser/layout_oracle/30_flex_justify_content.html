@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Flex justify-content modes</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .row { display: flex; width: 400px; height: 30px; }
+        .item { width: 50px; height: 30px; }
+        .end { justify-content: flex-end; }
+        .ctr { justify-content: center; }
+        .sb { justify-content: space-between; }
+        .sa { justify-content: space-around; }
+        .se { justify-content: space-evenly; }
+        
+</style>
+</head>
+<body>
+
+        <div class="row end"><div class="item" data-t="end1"></div><div class="item" data-t="end2"></div></div>
+        <div class="row ctr"><div class="item" data-t="ctr1"></div><div class="item" data-t="ctr2"></div></div>
+        <div class="row sb"><div class="item" data-t="sb1"></div><div class="item" data-t="sb2"></div><div class="item" data-t="sb3"></div></div>
+        <div class="row sa"><div class="item" data-t="sa1"></div><div class="item" data-t="sa2"></div></div>
+        <div class="row se"><div class="item" data-t="se1"></div><div class="item" data-t="se2"></div></div>
+        
+</body>
+</html>

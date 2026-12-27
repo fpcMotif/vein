@@ -1,0 +1,16 @@
+Workspace {
+    toolchain: "0.0.24"
+    members: [
+        "pkg/core",
+        "pkg/js_ast",
+        "pkg/js_vm",
+        "pkg/node_rt",
+        "pkg/dom",
+        "pkg/html",
+        "pkg/css",
+        "pkg/layout",
+        "pkg/render",
+        "pkg/browser",
+        "app",
+    ]
+}

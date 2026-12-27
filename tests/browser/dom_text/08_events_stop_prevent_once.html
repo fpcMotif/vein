@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Events stopPropagation, stopImmediatePropagation, preventDefault, once, CustomEvent</title>
+
+</head>
+<body>
+<div id="p"><button id="c" onclick="window._inlineHit = (window._inlineHit || 0) + 1"></button></div>
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+const p = document.getElementById("p");
+const c = document.getElementById("c");
+
+// stopPropagation
+let parentHit = 0;
+p.addEventListener("sp", () => parentHit++);
+c.addEventListener("sp", (e) => e.stopPropagation());
+c.dispatchEvent(new Event("sp", { bubbles: true }));
+assertEq("stopPropagation blocks parent", parentHit, 0);
+
+// stopImmediatePropagation
+let secondHit = 0;
+c.addEventListener("sip", (e) => e.stopImmediatePropagation());
+c.addEventListener("sip", () => secondHit++);
+c.dispatchEvent(new Event("sip"));
+assertEq("stopImmediatePropagation blocks sibling listener", secondHit, 0);
+
+// preventDefault + cancelable
+c.addEventListener("pd", (e) => e.preventDefault());
+const ev1 = new Event("pd", { cancelable: true });
+assertEq("dispatchEvent false when prevented", c.dispatchEvent(ev1), false);
+assertEq("defaultPrevented true", ev1.defaultPrevented, true);
+const ev2 = new Event("pd", { cancelable: false });
+assertEq("dispatchEvent true when non-cancelable", c.dispatchEvent(ev2), true);
+assertEq("defaultPrevented false", ev2.defaultPrevented, false);
+
+// once
+let onceHits = 0;
+c.addEventListener("o", () => onceHits++, { once: true });
+c.dispatchEvent(new Event("o"));
+c.dispatchEvent(new Event("o"));
+assertEq("once fires once", onceHits, 1);
+
+// removeEventListener with capture flag
+let remHits = 0;
+const fn = () => remHits++;
+c.addEventListener("rem", fn, true);
+c.removeEventListener("rem", fn, false); // wrong capture flag
+c.dispatchEvent(new Event("rem"));
+assertEq("capture mismatch keeps listener", remHits, 1);
+c.removeEventListener("rem", fn, true);
+c.dispatchEvent(new Event("rem"));
+assertEq("capture match removes listener", remHits, 1);
+
+// CustomEvent
+let detailVal = null;
+c.addEventListener("cust", (e) => { detailVal = e.detail.x; });
+c.dispatchEvent(new CustomEvent("cust", { detail: { x: 99 } }));
+assertEq("CustomEvent detail", detailVal, 99);
+
+// Inline onclick handler
+c.click();
+assertEq("inline onclick", window._inlineHit, 1);
+console.log("DONE");
+
+</script>
+</body>
+</html>

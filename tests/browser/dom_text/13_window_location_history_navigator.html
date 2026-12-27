@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Window, Location, History, Navigator</title>
+
+</head>
+<body>
+
+<script>
+
+const _logs = [];
+function assertEq(name, actual, expected) {
+  if (Object.is(actual, expected)) {
+    console.log("PASS: " + name);
+  } else {
+    console.log("FAIL: " + name + " expected=" + JSON.stringify(expected) + " actual=" + JSON.stringify(actual));
+  }
+}
+function assertTrue(name, cond) {
+  if (cond) console.log("PASS: " + name);
+  else console.log("FAIL: " + name + " was falsy");
+}
+
+
+assertTrue("window === self", window === self);
+assertTrue("window === globalThis", window === globalThis);
+assertEq("innerWidth", window.innerWidth, 800);
+assertEq("innerHeight", window.innerHeight, 600);
+assertTrue("navigator.userAgent non-empty", typeof navigator.userAgent === "string" && navigator.userAgent.length > 0);
+assertTrue("location.href non-empty", typeof location.href === "string" && location.href.length > 0);
+history.pushState({ step: 1 }, "", "/step-1?a=1#h");
+assertEq("history.state step", history.state.step, 1);
+assertEq("location.pathname", location.pathname, "/step-1");
+assertEq("location.search", location.search, "?a=1");
+assertEq("location.hash", location.hash, "#h");
+history.replaceState({ step: 2 }, "", "/step-2");
+assertEq("history.replaceState", history.state.step, 2);
+assertEq("location.pathname after replace", location.pathname, "/step-2");
+console.log("DONE");
+
+</script>
+</body>
+</html>

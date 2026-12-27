@@ -1,0 +1,1176 @@
+/// CSS Color Level 3 & 4 parser (`#hex`, all 148 named colors, `transparent`,
+/// `currentcolor`, `rgb()`/`rgba()`, `hsl()`/`hsla()`, and `hwb()`).
+namespace vein_css
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CssColor {
+    Rgba(vein_core.Color)
+    CurrentColor
+}
+
+/// High-precision sRGBA representation (channels 0..255, alpha 0..1) used
+/// internally and for CSS Color 4 conformance serialization.
+@derive(Copy, Eq, Show)
+pub struct RgbaFloat {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+pub fn CssColor.resolve(c: CssColor, current: vein_core.Color) -> vein_core.Color {
+    match c {
+        CssColor.Rgba(rgba) => rgba
+        CssColor.CurrentColor => current
+    }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 }
+    if x > 1.0 { return 1.0 }
+    x
+}
+
+priv fn clamp255(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 }
+    if x > 255.0 { return 255.0 }
+    x
+}
+
+priv fn round_u8(x: f64) -> u8 {
+    let c = clamp255(x)
+    std.f64.floor(c + 0.5).to_u8()
+}
+
+priv fn rgba_float_to_u8(c: RgbaFloat) -> vein_core.Color {
+    vein_core.Color {
+        r: round_u8(c.r)
+        g: round_u8(c.g)
+        b: round_u8(c.b)
+        a: round_u8(clamp01(c.a) * 255.0)
+    }
+}
+
+/// Looks up any of the 148 W3C CSS Color Level 4 named colors (case-insensitive).
+pub fn lookup_named_color(name: str) -> Option<vein_core.Color> {
+    let n = vein_core.ascii_lower(name)
+    let rgb_opt: Option<u32> = match n {
+        "aliceblue" => .Some(0xF0F8FF)
+        "antiquewhite" => .Some(0xFAEBD7)
+        "aqua" => .Some(0x00FFFF)
+        "aquamarine" => .Some(0x7FFFD4)
+        "azure" => .Some(0xF0FFFF)
+        "beige" => .Some(0xF5F5DC)
+        "bisque" => .Some(0xFFE4C4)
+        "black" => .Some(0x000000)
+        "blanchedalmond" => .Some(0xFFEBCD)
+        "blue" => .Some(0x0000FF)
+        "blueviolet" => .Some(0x8A2BE2)
+        "brown" => .Some(0xA52A2A)
+        "burlywood" => .Some(0xDEB887)
+        "cadetblue" => .Some(0x5F9EA0)
+        "chartreuse" => .Some(0x7FFF00)
+        "chocolate" => .Some(0xD2691E)
+        "coral" => .Some(0xFF7F50)
+        "cornflowerblue" => .Some(0x6495ED)
+        "cornsilk" => .Some(0xFFF8DC)
+        "crimson" => .Some(0xDC143C)
+        "cyan" => .Some(0x00FFFF)
+        "darkblue" => .Some(0x00008B)
+        "darkcyan" => .Some(0x008B8B)
+        "darkgoldenrod" => .Some(0xB8860B)
+        "darkgray" => .Some(0xA9A9A9)
+        "darkgreen" => .Some(0x006400)
+        "darkgrey" => .Some(0xA9A9A9)
+        "darkkhaki" => .Some(0xBDB76B)
+        "darkmagenta" => .Some(0x8B008B)
+        "darkolivegreen" => .Some(0x556B2F)
+        "darkorange" => .Some(0xFF8C00)
+        "darkorchid" => .Some(0x9932CC)
+        "darkred" => .Some(0x8B0000)
+        "darksalmon" => .Some(0xE9967A)
+        "darkseagreen" => .Some(0x8FBC8F)
+        "darkslateblue" => .Some(0x483D8B)
+        "darkslategray" => .Some(0x2F4F4F)
+        "darkslategrey" => .Some(0x2F4F4F)
+        "darkturquoise" => .Some(0x00CED1)
+        "darkviolet" => .Some(0x9400D3)
+        "deeppink" => .Some(0xFF1493)
+        "deepskyblue" => .Some(0x00BFFF)
+        "dimgray" => .Some(0x696969)
+        "dimgrey" => .Some(0x696969)
+        "dodgerblue" => .Some(0x1E90FF)
+        "firebrick" => .Some(0xB22222)
+        "floralwhite" => .Some(0xFFFAF0)
+        "forestgreen" => .Some(0x228B22)
+        "fuchsia" => .Some(0xFF00FF)
+        "gainsboro" => .Some(0xDCDCDC)
+        "ghostwhite" => .Some(0xF8F8FF)
+        "gold" => .Some(0xFFD700)
+        "goldenrod" => .Some(0xDAA520)
+        "gray" => .Some(0x808080)
+        "green" => .Some(0x008000)
+        "greenyellow" => .Some(0xADFF2F)
+        "grey" => .Some(0x808080)
+        "honeydew" => .Some(0xF0FFF0)
+        "hotpink" => .Some(0xFF69B4)
+        "indianred" => .Some(0xCD5C5C)
+        "indigo" => .Some(0x4B0082)
+        "ivory" => .Some(0xFFFFF0)
+        "khaki" => .Some(0xF0E68C)
+        "lavender" => .Some(0xE6E6FA)
+        "lavenderblush" => .Some(0xFFF0F5)
+        "lawngreen" => .Some(0x7CFC00)
+        "lemonchiffon" => .Some(0xFFFACD)
+        "lightblue" => .Some(0xADD8E6)
+        "lightcoral" => .Some(0xF08080)
+        "lightcyan" => .Some(0xE0FFFF)
+        "lightgoldenrodyellow" => .Some(0xFAFAD2)
+        "lightgray" => .Some(0xD3D3D3)
+        "lightgreen" => .Some(0x90EE90)
+        "lightgrey" => .Some(0xD3D3D3)
+        "lightpink" => .Some(0xFFB6C1)
+        "lightsalmon" => .Some(0xFFA07A)
+        "lightseagreen" => .Some(0x20B2AA)
+        "lightskyblue" => .Some(0x87CEFA)
+        "lightslategray" => .Some(0x778899)
+        "lightslategrey" => .Some(0x778899)
+        "lightsteelblue" => .Some(0xB0C4DE)
+        "lightyellow" => .Some(0xFFFFE0)
+        "lime" => .Some(0x00FF00)
+        "limegreen" => .Some(0x32CD32)
+        "linen" => .Some(0xFAF0E6)
+        "magenta" => .Some(0xFF00FF)
+        "maroon" => .Some(0x800000)
+        "mediumaquamarine" => .Some(0x66CDAA)
+        "mediumblue" => .Some(0x0000CD)
+        "mediumorchid" => .Some(0xBA55D3)
+        "mediumpurple" => .Some(0x9370DB)
+        "mediumseagreen" => .Some(0x3CB371)
+        "mediumslateblue" => .Some(0x7B68EE)
+        "mediumspringgreen" => .Some(0x00FA9A)
+        "mediumturquoise" => .Some(0x48D1CC)
+        "mediumvioletred" => .Some(0xC71585)
+        "midnightblue" => .Some(0x191970)
+        "mintcream" => .Some(0xF5FFFA)
+        "mistyrose" => .Some(0xFFE4E1)
+        "moccasin" => .Some(0xFFE4B5)
+        "navajowhite" => .Some(0xFFDEAD)
+        "navy" => .Some(0x000080)
+        "oldlace" => .Some(0xFDF5E6)
+        "olive" => .Some(0x808000)
+        "olivedrab" => .Some(0x6B8E23)
+        "orange" => .Some(0xFFA500)
+        "orangered" => .Some(0xFF4500)
+        "orchid" => .Some(0xDA70D6)
+        "palegoldenrod" => .Some(0xEEE8AA)
+        "palegreen" => .Some(0x98FB98)
+        "paleturquoise" => .Some(0xAFEEEE)
+        "palevioletred" => .Some(0xDB7093)
+        "papayawhip" => .Some(0xFFEFD5)
+        "peachpuff" => .Some(0xFFDAB9)
+        "peru" => .Some(0xCD853F)
+        "pink" => .Some(0xFFC0CB)
+        "plum" => .Some(0xDDA0DD)
+        "powderblue" => .Some(0xB0E0E6)
+        "purple" => .Some(0x800080)
+        "rebeccapurple" => .Some(0x663399)
+        "red" => .Some(0xFF0000)
+        "rosybrown" => .Some(0xBC8F8F)
+        "royalblue" => .Some(0x4169E1)
+        "saddlebrown" => .Some(0x8B4513)
+        "salmon" => .Some(0xFA8072)
+        "sandybrown" => .Some(0xF4A460)
+        "seagreen" => .Some(0x2E8B57)
+        "seashell" => .Some(0xFFF5EE)
+        "sienna" => .Some(0xA0522D)
+        "silver" => .Some(0xC0C0C0)
+        "skyblue" => .Some(0x87CEEB)
+        "slateblue" => .Some(0x6A5ACD)
+        "slategray" => .Some(0x708090)
+        "slategrey" => .Some(0x708090)
+        "snow" => .Some(0xFFFAFA)
+        "springgreen" => .Some(0x00FF7F)
+        "steelblue" => .Some(0x4682B4)
+        "tan" => .Some(0xD2B48C)
+        "teal" => .Some(0x008080)
+        "thistle" => .Some(0xD8BFD8)
+        "tomato" => .Some(0xFF6347)
+        "turquoise" => .Some(0x40E0D0)
+        "violet" => .Some(0xEE82EE)
+        "wheat" => .Some(0xF5DEB3)
+        "white" => .Some(0xFFFFFF)
+        "whitesmoke" => .Some(0xF5F5F5)
+        "yellow" => .Some(0xFFFF00)
+        "yellowgreen" => .Some(0x9ACD32)
+        _ => .None
+    }
+    if rgb_opt is .Some(v) {
+        return .Some(vein_core.Color {
+            r: ((v >> 16) & 0xFF).to_u8()
+            g: ((v >> 8) & 0xFF).to_u8()
+            b: (v & 0xFF).to_u8()
+            a: 255
+        })
+    }
+    .None
+}
+
+priv fn parse_hex_color(hex: str) -> Option<RgbaFloat> {
+    let bytes: [u8] = hex
+    let len = bytes.len()
+    if len != 3 && len != 4 && len != 6 && len != 8 {
+        return .None
+    }
+    let digits: Vec<u32> = Vec.with_capacity(len)
+    for i in 0..len {
+        let d = hex_val(bytes[i])
+        if d < 0 {
+            return .None
+        }
+        digits.push(d.to_u32())
+    }
+    if len == 3 {
+        let r = (digits[0] * 17).to_f64()
+        let g = (digits[1] * 17).to_f64()
+        let b = (digits[2] * 17).to_f64()
+        return .Some(RgbaFloat { r, g, b, a: 1.0 })
+    }
+    if len == 4 {
+        let r = (digits[0] * 17).to_f64()
+        let g = (digits[1] * 17).to_f64()
+        let b = (digits[2] * 17).to_f64()
+        let a = (digits[3] * 17).to_f64() / 255.0
+        return .Some(RgbaFloat { r, g, b, a })
+    }
+    if len == 6 {
+        let r = ((digits[0] << 4) | digits[1]).to_f64()
+        let g = ((digits[2] << 4) | digits[3]).to_f64()
+        let b = ((digits[4] << 4) | digits[5]).to_f64()
+        return .Some(RgbaFloat { r, g, b, a: 1.0 })
+    }
+    let r = ((digits[0] << 4) | digits[1]).to_f64()
+    let g = ((digits[2] << 4) | digits[3]).to_f64()
+    let b = ((digits[4] << 4) | digits[5]).to_f64()
+    let a = ((digits[6] << 4) | digits[7]).to_f64() / 255.0
+    .Some(RgbaFloat { r, g, b, a })
+}
+
+priv fn collect_non_ws_indices(cvs: [ComponentValue]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..cvs.len() {
+        if !cv_is_ws(cvs[i]) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Parses an alpha component: number `[0..1]`, percentage `[0%..100%]`, or `none` (if allowed).
+priv fn parse_alpha_cv(cv: ComponentValue, allow_none: bool) -> Option<f64> {
+    match cv {
+        ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+            .Some(clamp01(value))
+        }
+        ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+            .Some(clamp01(value / 100.0))
+        }
+        ComponentValue.Preserved(Token.Ident(s)) => {
+            if allow_none && vein_core.ascii_eq_ignore_case(s, "none") {
+                .Some(0.0)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Parses an RGB channel (0..255). Returns `(val, is_percentage)`.
+priv fn parse_rgb_channel(cv: ComponentValue, allow_none: bool) -> Option<(f64, bool)> {
+    match cv {
+        ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+            .Some((clamp255(value), false))
+        }
+        ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+            .Some((clamp255(value * 255.0 / 100.0), true))
+        }
+        ComponentValue.Preserved(Token.Ident(s)) => {
+            if allow_none && vein_core.ascii_eq_ignore_case(s, "none") {
+                .Some((0.0, false))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Parses an angle/hue in degrees (`deg`, `rad`, `grad`, `turn`, bare number, or `none`).
+priv fn parse_hue_deg(cv: ComponentValue, allow_none: bool) -> Option<f64> {
+    match cv {
+        ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+            .Some(value)
+        }
+        ComponentValue.Preserved(Token.Dimension { repr: _, value, kind: _, unit }) => {
+            let u = vein_core.ascii_lower(unit)
+            if u == "deg" { return .Some(value) }
+            if u == "rad" { return .Some(value * 180.0 / std.f64.PI) }
+            if u == "grad" { return .Some(value * 0.9) }
+            if u == "turn" { return .Some(value * 360.0) }
+            .None
+        }
+        ComponentValue.Preserved(Token.Ident(s)) => {
+            if allow_none && vein_core.ascii_eq_ignore_case(s, "none") {
+                .Some(0.0)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Parses an HSL/HWB percentage (0..100) or number (if modern syntax) or `none`.
+priv fn parse_pct_or_num_100(cv: ComponentValue, allow_number: bool, allow_none: bool) -> Option<f64> {
+    match cv {
+        ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+            .Some(value)
+        }
+        ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+            if allow_number { .Some(value) } else { .None }
+        }
+        ComponentValue.Preserved(Token.Ident(s)) => {
+            if allow_none && vein_core.ascii_eq_ignore_case(s, "none") {
+                .Some(0.0)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// CSS Color 4 §7.1: Converts `(hue_deg, sat_0_100, light_0_100)` to sRGB `(0..255)`.
+priv fn hsl_to_rgb(hue_deg: f64, sat_pct: f64, light_pct: f64, a: f64) -> RgbaFloat {
+    let h = std.f64.rem_euclid(hue_deg, 360.0)
+    let s = if sat_pct < 0.0 { 0.0 } else if sat_pct > 100.0 { 1.0 } else { sat_pct / 100.0 }
+    let l = if light_pct < 0.0 { 0.0 } else if light_pct > 100.0 { 1.0 } else { light_pct / 100.0 }
+
+    let r = hsl_channel(0.0, h, s, l) * 255.0
+    let g = hsl_channel(8.0, h, s, l) * 255.0
+    let b = hsl_channel(4.0, h, s, l) * 255.0
+    RgbaFloat { r: clamp255(r), g: clamp255(g), b: clamp255(b), a: clamp01(a) }
+}
+
+priv fn hsl_channel(n: f64, h: f64, s: f64, l: f64) -> f64 {
+    let k = std.f64.rem_euclid(n + h / 30.0, 12.0)
+    let a = s * std.f64.min(l, 1.0 - l)
+    let t1 = std.f64.min(k - 3.0, 9.0 - k)
+    let t2 = std.f64.min(t1, 1.0)
+    let t3 = std.f64.max(-1.0, t2)
+    l - a * t3
+}
+
+/// CSS Color 4 §8.1: Converts `(hue_deg, white_0_100, black_0_100)` to sRGB `(0..255)`.
+priv fn hwb_to_rgb(hue_deg: f64, white_pct: f64, black_pct: f64, a: f64) -> RgbaFloat {
+    if white_pct + black_pct >= 100.0 {
+        let gray = white_pct / (white_pct + black_pct) * 255.0
+        let g = clamp255(gray)
+        return RgbaFloat { r: g, g, b: g, a: clamp01(a) }
+    }
+    let h = std.f64.rem_euclid(hue_deg, 360.0)
+    let r0 = hsl_channel(0.0, h, 1.0, 0.5)
+    let g0 = hsl_channel(8.0, h, 1.0, 0.5)
+    let b0 = hsl_channel(4.0, h, 1.0, 0.5)
+    let scale = 100.0 - white_pct - black_pct
+    let r = clamp255(((r0 * scale) + white_pct) / 100.0 * 255.0)
+    let g = clamp255(((g0 * scale) + white_pct) / 100.0 * 255.0)
+    let bl = clamp255(((b0 * scale) + white_pct) / 100.0 * 255.0)
+    RgbaFloat { r, g, b: bl, a: clamp01(a) }
+}
+
+priv fn parse_rgb_fn(args: [ComponentValue]) -> Option<RgbaFloat> {
+    let idxs = collect_non_ws_indices(args)
+    if idxs.len() < 3 {
+        return .None
+    }
+    // Check if legacy comma-separated syntax.
+    let has_comma = for k in 0..idxs.len() {
+        if args[idxs[k]] is .Preserved(Token.Comma) {
+            break true
+        }
+    } else { false }
+
+    if has_comma {
+        // Legacy: R , G , B [, A]
+        if idxs.len() != 5 && idxs.len() != 7 {
+            return .None
+        }
+        if !(args[idxs[1]] is .Preserved(Token.Comma)) || !(args[idxs[3]] is .Preserved(Token.Comma)) {
+            return .None
+        }
+        let r_opt = parse_rgb_channel(args[idxs[0]], false)
+        let g_opt = parse_rgb_channel(args[idxs[2]], false)
+        let b_opt = parse_rgb_channel(args[idxs[4]], false)
+        let .Some((r, rp)) = r_opt else { return .None }
+        let .Some((g, gp)) = g_opt else { return .None }
+        let .Some((b, bp)) = b_opt else { return .None }
+        // Legacy syntax forbids mixing percentages and numbers.
+        if rp != gp || gp != bp {
+            return .None
+        }
+        let a = 1.0
+        if idxs.len() == 7 {
+            if !(args[idxs[5]] is .Preserved(Token.Comma)) {
+                return .None
+            }
+            let .Some(av) = parse_alpha_cv(args[idxs[6]], false) else { return .None }
+            a = av
+        }
+        return .Some(RgbaFloat { r, g, b, a })
+    }
+
+    // Modern space syntax: R G B [/ A]
+    if idxs.len() != 3 && idxs.len() != 5 {
+        return .None
+    }
+    let .Some((r, _)) = parse_rgb_channel(args[idxs[0]], true) else { return .None }
+    let .Some((g, _)) = parse_rgb_channel(args[idxs[1]], true) else { return .None }
+    let .Some((b, _)) = parse_rgb_channel(args[idxs[2]], true) else { return .None }
+    let a = 1.0
+    if idxs.len() == 5 {
+        if !cv_is_delim(args[idxs[3]], 47) {
+            return .None
+        }
+        let .Some(av) = parse_alpha_cv(args[idxs[4]], true) else { return .None }
+        a = av
+    }
+    .Some(RgbaFloat { r, g, b, a })
+}
+
+priv fn parse_hsl_fn(args: [ComponentValue]) -> Option<RgbaFloat> {
+    let idxs = collect_non_ws_indices(args)
+    if idxs.len() < 3 {
+        return .None
+    }
+    let has_comma = for k in 0..idxs.len() {
+        if args[idxs[k]] is .Preserved(Token.Comma) {
+            break true
+        }
+    } else { false }
+
+    if has_comma {
+        // Legacy: H , S% , L% [, A]
+        if idxs.len() != 5 && idxs.len() != 7 {
+            return .None
+        }
+        if !(args[idxs[1]] is .Preserved(Token.Comma)) || !(args[idxs[3]] is .Preserved(Token.Comma)) {
+            return .None
+        }
+        let .Some(h) = parse_hue_deg(args[idxs[0]], false) else { return .None }
+        let .Some(s) = parse_pct_or_num_100(args[idxs[2]], false, false) else { return .None }
+        let .Some(l) = parse_pct_or_num_100(args[idxs[4]], false, false) else { return .None }
+        let a = 1.0
+        if idxs.len() == 7 {
+            if !(args[idxs[5]] is .Preserved(Token.Comma)) {
+                return .None
+            }
+            let .Some(av) = parse_alpha_cv(args[idxs[6]], false) else { return .None }
+            a = av
+        }
+        return .Some(hsl_to_rgb(h, s, l, a))
+    }
+
+    // Modern space syntax: H S L [/ A]
+    if idxs.len() != 3 && idxs.len() != 5 {
+        return .None
+    }
+    let .Some(h) = parse_hue_deg(args[idxs[0]], true) else { return .None }
+    let .Some(s) = parse_pct_or_num_100(args[idxs[1]], true, true) else { return .None }
+    let .Some(l) = parse_pct_or_num_100(args[idxs[2]], true, true) else { return .None }
+    let a = 1.0
+    if idxs.len() == 5 {
+        if !cv_is_delim(args[idxs[3]], 47) {
+            return .None
+        }
+        let .Some(av) = parse_alpha_cv(args[idxs[4]], true) else { return .None }
+        a = av
+    }
+    .Some(hsl_to_rgb(h, s, l, a))
+}
+
+priv fn parse_hwb_fn(args: [ComponentValue]) -> Option<RgbaFloat> {
+    let idxs = collect_non_ws_indices(args)
+    if idxs.len() != 3 && idxs.len() != 5 {
+        return .None
+    }
+    let .Some(h) = parse_hue_deg(args[idxs[0]], true) else { return .None }
+    let .Some(w) = parse_pct_or_num_100(args[idxs[1]], true, true) else { return .None }
+    let .Some(b) = parse_pct_or_num_100(args[idxs[2]], true, true) else { return .None }
+    let a = 1.0
+    if idxs.len() == 5 {
+        if !cv_is_delim(args[idxs[3]], 47) {
+            return .None
+        }
+        let .Some(av) = parse_alpha_cv(args[idxs[4]], true) else { return .None }
+        a = av
+    }
+    .Some(hwb_to_rgb(h, w, b, a))
+}
+
+// ============================================================================
+// CSS Color Level 4 & 5 Functions (`lab`, `lch`, `oklab`, `oklch`, `color()`,
+// `device-cmyk()`, `light-dark()`)
+// ============================================================================
+
+/// Optional numeric channel (`None` represents CSS `none` keyword).
+@derive(Copy, Eq, Show)
+priv enum ColorChan {
+    Val(f64)
+    NoneKw
+}
+
+priv struct ParsedColor4 {
+    kind: str // "srgb_u8", "currentcolor", "lab", "oklab", "lch", "oklch", "color"
+    space: str // for kind == "color" (e.g. "srgb", "display-p3", "device-cmyk", "--custom")
+    channels: Vec<ColorChan>
+    alpha: Option<ColorChan> // .None means omitted/opaque (1.0)
+    srgb_approx: RgbaFloat
+}
+
+priv fn parse_chan_scaled(cv: ComponentValue, pct_scale: f64, allow_none: bool) -> Option<ColorChan> {
+    match cv {
+        ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+            .Some(ColorChan.Val(value))
+        }
+        ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+            .Some(ColorChan.Val(value * pct_scale))
+        }
+        ComponentValue.Preserved(Token.Ident(s)) => {
+            if allow_none && vein_core.ascii_eq_ignore_case(s, "none") {
+                .Some(ColorChan.NoneKw)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_hue_chan(cv: ComponentValue) -> Option<ColorChan> {
+    match cv {
+        ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+            .Some(ColorChan.Val(std.f64.rem_euclid(value, 360.0)))
+        }
+        ComponentValue.Preserved(Token.Dimension { repr: _, value, kind: _, unit }) => {
+            let u = vein_core.ascii_lower(unit)
+            if u == "deg" { return .Some(ColorChan.Val(std.f64.rem_euclid(value, 360.0))) }
+            if u == "rad" { return .Some(ColorChan.Val(std.f64.rem_euclid(value * 180.0 / std.f64.PI, 360.0))) }
+            if u == "grad" { return .Some(ColorChan.Val(std.f64.rem_euclid(value * 0.9, 360.0))) }
+            if u == "turn" { return .Some(ColorChan.Val(std.f64.rem_euclid(value * 360.0, 360.0))) }
+            .None
+        }
+        ComponentValue.Preserved(Token.Ident(s)) => {
+            if vein_core.ascii_eq_ignore_case(s, "none") {
+                .Some(ColorChan.NoneKw)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_alpha_chan(cv: ComponentValue) -> Option<ColorChan> {
+    match cv {
+        ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+            .Some(ColorChan.Val(clamp01(value)))
+        }
+        ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+            .Some(ColorChan.Val(clamp01(value / 100.0)))
+        }
+        ComponentValue.Preserved(Token.Ident(s)) => {
+            if vein_core.ascii_eq_ignore_case(s, "none") {
+                .Some(ColorChan.NoneKw)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn chan_or_zero(c: ColorChan) -> f64 {
+    match c {
+        ColorChan.Val(v) => v
+        ColorChan.NoneKw => 0.0
+    }
+}
+
+priv fn alpha_opt_or_one(a: Option<ColorChan>) -> f64 {
+    match a {
+        .None => 1.0
+        .Some(ColorChan.Val(v)) => v
+        .Some(ColorChan.NoneKw) => 0.0
+    }
+}
+
+priv fn normalize_alpha_opt(a: Option<ColorChan>) -> Option<ColorChan> {
+    if a is .Some(ColorChan.Val(v)) {
+        if std.f64.abs(v - 1.0) < 1e-6 {
+            return .None
+        }
+    }
+    a
+}
+
+priv fn linear_to_srgb(c: f64) -> f64 {
+    let cl = clamp01(c)
+    if cl <= 0.0031308 {
+        return cl * 12.92
+    }
+    1.055 * std.f64.pow(cl, 1.0 / 2.4) - 0.055
+}
+
+/// Converts Oklab `(L, a, b)` to sRGB `(0..255)` per Björn Ottosson / CSS Color 4.
+priv fn oklab_to_srgb(l_in: f64, a_in: f64, b_in: f64, alpha: f64) -> RgbaFloat {
+    let l_ = l_in + 0.3963377774 * a_in + 0.2158037573 * b_in
+    let m_ = l_in - 0.1055613458 * a_in - 0.0638541728 * b_in
+    let s_ = l_in - 0.0894841775 * a_in - 1.2914855480 * b_in
+    let l = l_ * l_ * l_
+    let m = m_ * m_ * m_
+    let s = s_ * s_ * s_
+    let r = linear_to_srgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s) * 255.0
+    let g = linear_to_srgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s) * 255.0
+    let bl = linear_to_srgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s) * 255.0
+    RgbaFloat { r: clamp255(r), g: clamp255(g), b: clamp255(bl), a: clamp01(alpha) }
+}
+
+/// Converts CIE Lab (D50) `(L, a, b)` to sRGB `(0..255)`.
+priv fn lab_to_srgb(l_in: f64, a_in: f64, b_in: f64, alpha: f64) -> RgbaFloat {
+    let fy = (l_in + 16.0) / 116.0
+    let fx = a_in / 500.0 + fy
+    let fz = fy - b_in / 200.0
+    let eps = 216.0 / 24389.0
+    let kappa = 24389.0 / 27.0
+    let xr = if fx * fx * fx > eps { fx * fx * fx } else { (116.0 * fx - 16.0) / kappa }
+    let yr = if l_in > kappa * eps { fy * fy * fy } else { l_in / kappa }
+    let zr = if fz * fz * fz > eps { fz * fz * fz } else { (116.0 * fz - 16.0) / kappa }
+    // D50 white point
+    let x = xr * 0.96422
+    let y = yr
+    let z = zr * 0.82521
+    // Approximate D50 XYZ -> linear sRGB
+    let r = linear_to_srgb(3.1338561 * x - 1.6168667 * y - 0.4906146 * z) * 255.0
+    let g = linear_to_srgb(-0.9787684 * x + 1.9161415 * y + 0.0334540 * z) * 255.0
+    let bl = linear_to_srgb(0.0719453 * x - 0.2289914 * y + 1.4052427 * z) * 255.0
+    RgbaFloat { r: clamp255(r), g: clamp255(g), b: clamp255(bl), a: clamp01(alpha) }
+}
+
+priv fn parse_lab_or_oklab(args: [ComponentValue], is_ok: bool) -> Option<ParsedColor4> {
+    let idxs = collect_non_ws_indices(args)
+    if idxs.len() != 3 && idxs.len() != 5 {
+        return .None
+    }
+    let l_scale = if is_ok { 0.01 } else { 1.0 }
+    let ab_scale = if is_ok { 0.004 } else { 1.25 }
+    let .Some(c0) = parse_chan_scaled(args[idxs[0]], l_scale, true) else { return .None }
+    let .Some(c1) = parse_chan_scaled(args[idxs[1]], ab_scale, true) else { return .None }
+    let .Some(c2) = parse_chan_scaled(args[idxs[2]], ab_scale, true) else { return .None }
+    let alpha: Option<ColorChan> = .None
+    if idxs.len() == 5 {
+        if !cv_is_delim(args[idxs[3]], 47) {
+            return .None
+        }
+        let .Some(av) = parse_alpha_chan(args[idxs[4]]) else { return .None }
+        alpha = normalize_alpha_opt(.Some(av))
+    }
+    let channels: Vec<ColorChan> = Vec.with_capacity(3)
+    channels.push(c0)
+    channels.push(c1)
+    channels.push(c2)
+    let a_val = alpha_opt_or_one(alpha)
+    let approx = if is_ok {
+        oklab_to_srgb(chan_or_zero(c0), chan_or_zero(c1), chan_or_zero(c2), a_val)
+    } else {
+        lab_to_srgb(chan_or_zero(c0), chan_or_zero(c1), chan_or_zero(c2), a_val)
+    }
+    .Some(ParsedColor4 {
+        kind: if is_ok { "oklab" } else { "lab" }
+        space: ""
+        channels
+        alpha
+        srgb_approx: approx
+    })
+}
+
+priv fn parse_lch_or_oklch(args: [ComponentValue], is_ok: bool) -> Option<ParsedColor4> {
+    let idxs = collect_non_ws_indices(args)
+    if idxs.len() != 3 && idxs.len() != 5 {
+        return .None
+    }
+    let l_scale = if is_ok { 0.01 } else { 1.0 }
+    let c_scale = if is_ok { 0.004 } else { 1.5 }
+    let .Some(c0) = parse_chan_scaled(args[idxs[0]], l_scale, true) else { return .None }
+    let .Some(c1) = parse_chan_scaled(args[idxs[1]], c_scale, true) else { return .None }
+    let .Some(c2) = parse_hue_chan(args[idxs[2]]) else { return .None }
+    let alpha: Option<ColorChan> = .None
+    if idxs.len() == 5 {
+        if !cv_is_delim(args[idxs[3]], 47) {
+            return .None
+        }
+        let .Some(av) = parse_alpha_chan(args[idxs[4]]) else { return .None }
+        alpha = normalize_alpha_opt(.Some(av))
+    }
+    let channels: Vec<ColorChan> = Vec.with_capacity(3)
+    channels.push(c0)
+    channels.push(c1)
+    channels.push(c2)
+    let h_rad = chan_or_zero(c2) * std.f64.PI / 180.0
+    let ca = chan_or_zero(c1) * std.f64.cos(h_rad)
+    let cb = chan_or_zero(c1) * std.f64.sin(h_rad)
+    let a_val = alpha_opt_or_one(alpha)
+    let approx = if is_ok {
+        oklab_to_srgb(chan_or_zero(c0), ca, cb, a_val)
+    } else {
+        lab_to_srgb(chan_or_zero(c0), ca, cb, a_val)
+    }
+    .Some(ParsedColor4 {
+        kind: if is_ok { "oklch" } else { "lch" }
+        space: ""
+        channels
+        alpha
+        srgb_approx: approx
+    })
+}
+
+priv fn canonical_predefined_space(name: str) -> Option<str> {
+    let n = vein_core.ascii_lower(name)
+    match n {
+        "srgb" => .Some("srgb")
+        "srgb-linear" => .Some("srgb-linear")
+        "display-p3" => .Some("display-p3")
+        "a98-rgb" => .Some("a98-rgb")
+        "prophoto-rgb" => .Some("prophoto-rgb")
+        "rec2020" => .Some("rec2020")
+        "xyz" => .Some("xyz-d65")
+        "xyz-d50" => .Some("xyz-d50")
+        "xyz-d65" => .Some("xyz-d65")
+        _ => .None
+    }
+}
+
+priv fn parse_color_fn(args: [ComponentValue]) -> Option<ParsedColor4> {
+    let idxs = collect_non_ws_indices(args)
+    if idxs.len() < 2 {
+        return .None
+    }
+    let raw_space = match args[idxs[0]] {
+        ComponentValue.Preserved(Token.Ident(s)) => s.clone()
+        _ => return .None
+    }
+    let is_dashed = is_custom_property(raw_space)
+    let canon_space = if is_dashed {
+        raw_space.clone()
+    } else {
+        let .Some(cs) = canonical_predefined_space(raw_space) else { return .None }
+        cs
+    }
+
+    // Find optional `/` separating channels from alpha.
+    let slash_pos: Option<u64> = .None
+    for k in 1..idxs.len() {
+        if cv_is_delim(args[idxs[k]], 47) {
+            slash_pos = .Some(k)
+            break
+        }
+    }
+
+    let chan_end = if slash_pos is .Some(sp) { sp } else { idxs.len() }
+    let chan_count = chan_end - 1
+    if !is_dashed && chan_count != 3 {
+        return .None
+    }
+    if is_dashed && chan_count == 0 {
+        return .None
+    }
+
+    let channels: Vec<ColorChan> = Vec.with_capacity(chan_count)
+    for k in 1..chan_end {
+        let .Some(ch) = parse_chan_scaled(args[idxs[k]], 0.01, true) else { return .None }
+        channels.push(ch)
+    }
+
+    let alpha: Option<ColorChan> = .None
+    if slash_pos is .Some(sp) {
+        if sp + 2 != idxs.len() {
+            return .None
+        }
+        let .Some(av) = parse_alpha_chan(args[idxs[sp + 1]]) else { return .None }
+        alpha = normalize_alpha_opt(.Some(av))
+    }
+
+    let r = if channels.len() >= 1 { clamp255(chan_or_zero(channels[0]) * 255.0) } else { 0.0 }
+    let g = if channels.len() >= 2 { clamp255(chan_or_zero(channels[1]) * 255.0) } else { 0.0 }
+    let b = if channels.len() >= 3 { clamp255(chan_or_zero(channels[2]) * 255.0) } else { 0.0 }
+    .Some(ParsedColor4 {
+        kind: "color"
+        space: canon_space
+        channels
+        alpha
+        srgb_approx: RgbaFloat { r, g, b, a: alpha_opt_or_one(alpha) }
+    })
+}
+
+priv fn parse_device_cmyk_fn(args: [ComponentValue]) -> Option<ParsedColor4> {
+    let idxs = collect_non_ws_indices(args)
+    if idxs.len() < 4 {
+        return .None
+    }
+    let has_comma = for k in 0..idxs.len() {
+        if args[idxs[k]] is .Preserved(Token.Comma) { break true }
+    } else { false }
+
+    let channels: Vec<ColorChan> = Vec.with_capacity(4)
+    let alpha: Option<ColorChan> = .None
+
+    if has_comma {
+        // Legacy comma syntax: 4 numbers ONLY (no percentages!).
+        if idxs.len() != 7 {
+            return .None
+        }
+        if !(args[idxs[1]] is .Preserved(Token.Comma))
+            || !(args[idxs[3]] is .Preserved(Token.Comma))
+            || !(args[idxs[5]] is .Preserved(Token.Comma))
+        {
+            return .None
+        }
+        let c_idxs = [0u64, 2u64, 4u64, 6u64]
+        for j in 0..4 {
+            match args[idxs[c_idxs[j]]] {
+                ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+                    channels.push(ColorChan.Val(clamp01(value)))
+                }
+                _ => return .None
+            }
+        }
+    } else {
+        // Modern space syntax: c m y k [/ a]
+        if idxs.len() != 4 && idxs.len() != 6 {
+            return .None
+        }
+        for k in 0..4 {
+            let .Some(ch) = parse_chan_scaled(args[idxs[k]], 0.01, true) else { return .None }
+            let clamped = match ch {
+                ColorChan.Val(v) => ColorChan.Val(clamp01(v))
+                ColorChan.NoneKw => ColorChan.NoneKw
+            }
+            channels.push(clamped)
+        }
+        if idxs.len() == 6 {
+            if !cv_is_delim(args[idxs[4]], 47) {
+                return .None
+            }
+            let .Some(av) = parse_alpha_chan(args[idxs[5]]) else { return .None }
+            alpha = normalize_alpha_opt(.Some(av))
+        }
+    }
+
+    let c = chan_or_zero(channels[0])
+    let m = chan_or_zero(channels[1])
+    let y = chan_or_zero(channels[2])
+    let k = chan_or_zero(channels[3])
+    let r = (1.0 - std.f64.min(1.0, c * (1.0 - k) + k)) * 255.0
+    let g = (1.0 - std.f64.min(1.0, m * (1.0 - k) + k)) * 255.0
+    let b = (1.0 - std.f64.min(1.0, y * (1.0 - k) + k)) * 255.0
+    .Some(ParsedColor4 {
+        kind: "color"
+        space: "device-cmyk"
+        channels
+        alpha
+        srgb_approx: RgbaFloat { r: clamp255(r), g: clamp255(g), b: clamp255(b), a: alpha_opt_or_one(alpha) }
+    })
+}
+
+/// Parses any CSS Color Level 3/4/5 single `ComponentValue` into a structured `ParsedColor4`.
+priv fn parse_color4_cv(cv: ComponentValue) -> Option<ParsedColor4> {
+    match cv {
+        ComponentValue.Preserved(Token.Ident(name)) => {
+            if vein_core.ascii_eq_ignore_case(name, "currentcolor") {
+                return .Some(ParsedColor4 {
+                    kind: "currentcolor"
+                    space: ""
+                    channels: Vec.new()
+                    alpha: .None
+                    srgb_approx: RgbaFloat { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+                })
+            }
+            if vein_core.ascii_eq_ignore_case(name, "transparent") {
+                return .Some(ParsedColor4 {
+                    kind: "srgb_u8"
+                    space: ""
+                    channels: Vec.new()
+                    alpha: .None
+                    srgb_approx: RgbaFloat { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+                })
+            }
+            if lookup_named_color(name) is .Some(c) {
+                return .Some(ParsedColor4 {
+                    kind: "srgb_u8"
+                    space: ""
+                    channels: Vec.new()
+                    alpha: .None
+                    srgb_approx: RgbaFloat { r: c.r.to_f64(), g: c.g.to_f64(), b: c.b.to_f64(), a: 1.0 }
+                })
+            }
+            .None
+        }
+        ComponentValue.Preserved(Token.Hash { value, kind: _ }) => {
+            let .Some(rf) = parse_hex_color(value) else { return .None }
+            .Some(ParsedColor4 {
+                kind: "srgb_u8"
+                space: ""
+                channels: Vec.new()
+                alpha: .None
+                srgb_approx: rf
+            })
+        }
+        ComponentValue.Func { name, value } => {
+            let low = vein_core.ascii_lower(name)
+            if low == "rgb" || low == "rgba" {
+                let .Some(rf) = parse_rgb_fn(value.view_of()) else { return .None }
+                return .Some(ParsedColor4 {
+                    kind: "srgb_u8"
+                    space: ""
+                    channels: Vec.new()
+                    alpha: .None
+                    srgb_approx: rf
+                })
+            }
+            if low == "hsl" || low == "hsla" {
+                let .Some(rf) = parse_hsl_fn(value.view_of()) else { return .None }
+                return .Some(ParsedColor4 {
+                    kind: "srgb_u8"
+                    space: ""
+                    channels: Vec.new()
+                    alpha: .None
+                    srgb_approx: rf
+                })
+            }
+            if low == "hwb" {
+                let .Some(rf) = parse_hwb_fn(value.view_of()) else { return .None }
+                return .Some(ParsedColor4 {
+                    kind: "srgb_u8"
+                    space: ""
+                    channels: Vec.new()
+                    alpha: .None
+                    srgb_approx: rf
+                })
+            }
+            if low == "lab" { return parse_lab_or_oklab(value.view_of(), false) }
+            if low == "oklab" { return parse_lab_or_oklab(value.view_of(), true) }
+            if low == "lch" { return parse_lch_or_oklch(value.view_of(), false) }
+            if low == "oklch" { return parse_lch_or_oklch(value.view_of(), true) }
+            if low == "color" { return parse_color_fn(value.view_of()) }
+            if low == "device-cmyk" { return parse_device_cmyk_fn(value.view_of()) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Parses a CSS Color Level 3/4/5 value from a `ComponentValue` slice.
+pub fn parse_color_cvs(cvs: [ComponentValue]) -> Option<CssColor> {
+    let idxs = collect_non_ws_indices(cvs)
+    if idxs.len() != 1 {
+        return .None
+    }
+    parse_color_cv(cvs[idxs[0]])
+}
+
+/// Parses a single `ComponentValue` as a CSS color.
+pub fn parse_color_cv(cv: ComponentValue) -> Option<CssColor> {
+    let .Some(p) = parse_color4_cv(cv) else { return .None }
+    if p.kind == "currentcolor" {
+        return .Some(CssColor.CurrentColor)
+    }
+    .Some(CssColor.Rgba(rgba_float_to_u8(p.srgb_approx)))
+}
+
+/// Parses a CSS color string (`#f00`, `rebeccapurple`, `rgb(...)`, `hsl(...)`, `hwb(...)`, `lab(...)`, `oklch(...)`, `color(...)`, etc.).
+pub fn parse_color(input: str) -> Option<CssColor> {
+    let cvs = parse_component_value_list(input)
+    parse_color_cvs(cvs.view_of())
+}
+
+/// Convenience helper returning `vein_core.Color` (resolving `currentcolor` to black).
+pub fn parse_color_rgba(input: str) -> Option<vein_core.Color> {
+    if parse_color(input) is .Some(c) {
+        return .Some(c.resolve(vein_core.Color.black()))
+    }
+    .None
+}
+
+/// Formats a float rounded to 6 decimal places matching CSS Color 4 (`css-parsing-tests` `_round`).
+priv fn push_trimmed_color_num(mut out: str, v_in: f64) {
+    let v = v_in + 0.0000001
+    let scaled = std.f64.round_ties_even(v * 1000000.0) / 1000000.0
+    if std.f64.abs(scaled) < 1e-7 {
+        out.push("0")
+        return
+    }
+    let rounded = std.f64.round_ties_even(scaled)
+    if std.f64.abs(scaled - rounded) < 1e-7 {
+        std.text.push_i64(mut out, rounded.to_i64())
+        return
+    }
+    let tmp = ""
+    std.text.push_f64_ties_even(mut tmp, scaled, 6)
+    let tb: [u8] = tmp
+    let end = tb.len()
+    let has_dot = for i in 0..end {
+        if tb[i] == 46 { break true }
+    } else { false }
+    if has_dot {
+        while end > 0 && tb[end - 1] == 48 {
+            end -= 1
+        }
+        if end > 0 && tb[end - 1] == 46 {
+            end -= 1
+        }
+    }
+    let trimmed: view str = tmp[0..end]
+    out.push(trimmed)
+}
+
+priv fn push_color_chan(mut out: str, ch: ColorChan) {
+    match ch {
+        ColorChan.NoneKw => out.push("none")
+        ColorChan.Val(v) => push_trimmed_color_num(mut out, v)
+    }
+}
+
+priv fn serialize_parsed_color4(p: ParsedColor4, force_srgb_color_fn: bool) -> str {
+    if p.kind == "currentcolor" {
+        return "currentcolor"
+    }
+    if p.kind == "srgb_u8" {
+        let rf = p.srgb_approx
+        let out = ""
+        if force_srgb_color_fn {
+            out.push("color(srgb ")
+            push_trimmed_color_num(mut out, rf.r / 255.0)
+            out.push(" ")
+            push_trimmed_color_num(mut out, rf.g / 255.0)
+            out.push(" ")
+            push_trimmed_color_num(mut out, rf.b / 255.0)
+            if std.f64.abs(rf.a - 1.0) >= 1e-6 {
+                out.push(" / ")
+                push_trimmed_color_num(mut out, rf.a)
+            }
+            out.push(")")
+            return out
+        }
+        if std.f64.abs(rf.a - 1.0) < 1e-6 {
+            out.push("rgb(")
+            push_trimmed_color_num(mut out, rf.r)
+            out.push(", ")
+            push_trimmed_color_num(mut out, rf.g)
+            out.push(", ")
+            push_trimmed_color_num(mut out, rf.b)
+            out.push(")")
+        } else {
+            out.push("rgba(")
+            push_trimmed_color_num(mut out, rf.r)
+            out.push(", ")
+            push_trimmed_color_num(mut out, rf.g)
+            out.push(", ")
+            push_trimmed_color_num(mut out, rf.b)
+            out.push(", ")
+            push_trimmed_color_num(mut out, rf.a)
+            out.push(")")
+        }
+        return out
+    }
+
+    let out = ""
+    if p.kind == "color" {
+        out.push("color(")
+        out.push(p.space)
+        for i in 0..p.channels.len() {
+            out.push(" ")
+            push_color_chan(mut out, p.channels[i])
+        }
+    } else {
+        out.push(p.kind)
+        out.push("(")
+        for i in 0..p.channels.len() {
+            if i > 0 { out.push(" ") }
+            push_color_chan(mut out, p.channels[i])
+        }
+    }
+    if p.alpha is .Some(a) {
+        out.push(" / ")
+        push_color_chan(mut out, a)
+    }
+    out.push(")")
+    out
+}
+
+/// Parses and serializes a CSS Color Level 3/4/5 value string (e.g. `"rgb(255, 0, 0)"`,
+/// `"lab(50 20 -10)"`, `"color(display-p3 0 1 0 / 0.5)"`) for `css-parsing-tests`.
+pub fn parse_color_to_test_str(input: str) -> Option<str> {
+    let cvs = parse_component_value_list(input)
+    let idxs = collect_non_ws_indices(cvs.view_of())
+    if idxs.len() != 1 {
+        return .None
+    }
+    let .Some(p) = parse_color4_cv(cvs[idxs[0]]) else { return .None }
+    .Some(serialize_parsed_color4(p, false))
+}
+
+/// Parses any CSS Color Level 3/4/5 test input (including `light-dark(a, b)`) into
+/// its exact `css-parsing-tests` JSON value representation.
+pub fn parse_color_to_test_json(input: str) -> str {
+    let cvs = parse_component_value_list(input)
+    let idxs = collect_non_ws_indices(cvs.view_of())
+    if idxs.len() != 1 {
+        return "null"
+    }
+    if cvs[idxs[0]] is .Func { name, value } {
+        if vein_core.ascii_eq_ignore_case(name, "light-dark") {
+            let comma_pos: Option<u64> = .None
+            for i in 0..value.len() {
+                if value[i] is .Preserved(Token.Comma) {
+                    comma_pos = .Some(i)
+                    break
+                }
+            }
+            let .Some(ci) = comma_pos else { return "null" }
+            let left_idxs = collect_non_ws_indices(value[0..ci])
+            let right_idxs = collect_non_ws_indices(value[ci + 1..value.len()])
+            let s1 = if left_idxs.len() == 1 {
+                if parse_color4_cv(value[left_idxs[0]]) is .Some(p1) {
+                    json_escape_str(serialize_parsed_color4(p1, true))
+                } else { "null" }
+            } else { "null" }
+            let s2 = if right_idxs.len() == 1 {
+                if parse_color4_cv(value[ci + 1 + right_idxs[0]]) is .Some(p2) {
+                    json_escape_str(serialize_parsed_color4(p2, true))
+                } else { "null" }
+            } else { "null" }
+            let out = "["
+            out.push(s1)
+            out.push(",")
+            out.push(s2)
+            out.push("]")
+            return out
+        }
+    }
+    if parse_color4_cv(cvs[idxs[0]]) is .Some(p) {
+        return json_escape_str(serialize_parsed_color4(p, false))
+    }
+    "null"
+}
+

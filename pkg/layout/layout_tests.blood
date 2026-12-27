@@ -1,0 +1,678 @@
+namespace vein_layout
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    diff > -0.5 && diff < 0.5
+}
+
+priv fn mk_area_style(name: str) -> LayoutStyle {
+    let s = LayoutStyle.block()
+    s.grid_area = .Some(name.clone())
+    s
+}
+
+priv fn build_doc_and_layout(
+    css_text: str,
+    build_body: |mut vein_dom.DomArena, vein_dom.NodeId| -> (),
+    ahem: bool,
+) -> (vein_dom.DomArena, LayoutTree) {
+    let dom = vein_dom.DomArena.new()
+    let html = dom.create_element("html")
+    let head = dom.create_element("head")
+    let style_el = dom.create_element("style")
+    let style_txt = dom.create_text(css_text)
+    let body = dom.create_element("body")
+    let _ = dom.append_child(dom.root, html)
+    let _ = dom.append_child(html, head)
+    let _ = dom.append_child(head, style_el)
+    let _ = dom.append_child(style_el, style_txt)
+    let _ = dom.append_child(html, body)
+    build_body(mut dom, body)
+
+    let media = vein_css.MediaQueryEnv.default()
+    media.width = 800.0
+    media.height = 600.0
+    let styles = vein_css.compute_styles_for_document(dom, [], media, vein_css.ElementState.empty())
+    let tree = build_layout_tree(dom, styles, vein_core.Size.new(800.0, 600.0), ahem)
+    (move dom, move tree)
+}
+
+priv fn rect_of_id(dom: vein_dom.DomArena, tree: LayoutTree, id_str: str) -> vein_core.Rect {
+    let .Some(nid) = dom.get_element_by_id(id_str) else {
+        assert false
+        return vein_core.Rect.zero()
+    }
+    let .Some(bid) = tree.box_for_node(nid) else {
+        assert false
+        return vein_core.Rect.zero()
+    }
+    tree.box_view(bid).border_box()
+}
+
+test "golden 01 02 03 04 exact dump_layout_tree match" {
+    // Golden 01: simple block
+    let r1 = build_doc_and_layout(
+        "html,body{margin:0;padding:0;} #a{width:200px;height:50px;margin:10px;padding:5px;border:2px solid #000;}",
+        { mut dom, body =>
+            let a = dom.create_element("div")
+            dom.set_attr(a, "id", "a")
+            let _ = dom.append_child(body, a)
+        },
+        true,
+    )
+    let exp1 = "Viewport <#document> at [0,0] [0+0+0 800 0+0+0] [0+0+0 600 0+0+0] [BFC]\n"
+    exp1.push("  BlockContainer <html> at [0,0] [0+0+0 800 0+0+0] [0+0+0 84 0+0+0] [BFC]\n")
+    exp1.push("    BlockContainer <body> at [0,0] [0+0+0 800 0+0+0] [0+0+0 84 0+0+0]\n")
+    exp1.push("      BlockContainer <div#a> at [10,10] [10+2+5 200 5+2+10] [10+2+5 50 5+2+10]\n\n")
+    exp1.push("StackingContext Viewport<#document> [0,0 800x600] z:auto")
+    assert dump_layout_tree(r1.1, r1.0) == exp1
+
+    // Golden 02: sibling margin collapse
+    let r2 = build_doc_and_layout(
+        "html,body{margin:0;padding:0;} #a{height:40px;margin-bottom:30px;} #b{height:40px;margin-top:20px;}",
+        { mut dom, body =>
+            let a = dom.create_element("div")
+            dom.set_attr(a, "id", "a")
+            let b = dom.create_element("div")
+            dom.set_attr(b, "id", "b")
+            let _ = dom.append_child(body, a)
+            let _ = dom.append_child(body, b)
+        },
+        true,
+    )
+    let exp2 = "Viewport <#document> at [0,0] [0+0+0 800 0+0+0] [0+0+0 600 0+0+0] [BFC]\n"
+    exp2.push("  BlockContainer <html> at [0,0] [0+0+0 800 0+0+0] [0+0+0 110 0+0+0] [BFC]\n")
+    exp2.push("    BlockContainer <body> at [0,0] [0+0+0 800 0+0+0] [0+0+0 110 0+0+0]\n")
+    exp2.push("      BlockContainer <div#a> at [0,0] [0+0+0 800 0+0+0] [0+0+0 40 0+0+30]\n")
+    exp2.push("      BlockContainer <div#b> at [0,70] [0+0+0 800 0+0+0] [20+0+0 40 0+0+0]\n\n")
+    exp2.push("StackingContext Viewport<#document> [0,0 800x600] z:auto")
+    assert dump_layout_tree(r2.1, r2.0) == exp2
+
+    // Golden 03: flex row with gap
+    let r3 = build_doc_and_layout(
+        "html,body{margin:0;padding:0;} #f{display:flex;width:300px;height:60px;gap:20px;} .i{flex:1 0 0px;}",
+        { mut dom, body =>
+            let f = dom.create_element("div")
+            dom.set_attr(f, "id", "f")
+            let i1 = dom.create_element("div")
+            dom.set_attr(i1, "class", "i")
+            let i2 = dom.create_element("div")
+            dom.set_attr(i2, "class", "i")
+            let _ = dom.append_child(f, i1)
+            let _ = dom.append_child(f, i2)
+            let _ = dom.append_child(body, f)
+        },
+        true,
+    )
+    let exp3 = "Viewport <#document> at [0,0] [0+0+0 800 0+0+0] [0+0+0 600 0+0+0] [BFC]\n"
+    exp3.push("  BlockContainer <html> at [0,0] [0+0+0 800 0+0+0] [0+0+0 60 0+0+0] [BFC]\n")
+    exp3.push("    BlockContainer <body> at [0,0] [0+0+0 800 0+0+0] [0+0+0 60 0+0+0]\n")
+    exp3.push("      FlexContainer <div#f> at [0,0] [0+0+0 300 0+0+0] [0+0+0 60 0+0+0] [FFC]\n")
+    exp3.push("        BlockContainer <div.i> at [0,0] [0+0+0 140 0+0+0] [0+0+0 60 0+0+0] [BFC]\n")
+    exp3.push("        BlockContainer <div.i> at [160,0] [0+0+0 140 0+0+0] [0+0+0 60 0+0+0] [BFC]\n\n")
+    exp3.push("StackingContext Viewport<#document> [0,0 800x600] z:auto")
+    assert dump_layout_tree(r3.1, r3.0) == exp3
+
+    // Golden 04: abspos + stacking context
+    let r4 = build_doc_and_layout(
+        "html,body{margin:0;padding:0;} #p{position:relative;width:200px;height:200px;} #c{position:absolute;left:20px;top:30px;width:50px;height:40px;z-index:5;}",
+        { mut dom, body =>
+            let p = dom.create_element("div")
+            dom.set_attr(p, "id", "p")
+            let c = dom.create_element("div")
+            dom.set_attr(c, "id", "c")
+            let _ = dom.append_child(p, c)
+            let _ = dom.append_child(body, p)
+        },
+        true,
+    )
+    let exp4 = "Viewport <#document> at [0,0] [0+0+0 800 0+0+0] [0+0+0 600 0+0+0] [BFC]\n"
+    exp4.push("  BlockContainer <html> at [0,0] [0+0+0 800 0+0+0] [0+0+0 200 0+0+0] [BFC]\n")
+    exp4.push("    BlockContainer <body> at [0,0] [0+0+0 800 0+0+0] [0+0+0 200 0+0+0]\n")
+    exp4.push("      BlockContainer <div#p> at [0,0] [0+0+0 200 0+0+0] [0+0+0 200 0+0+0]\n")
+    exp4.push("        BlockContainer <div#c> at [20,30] [0+0+0 50 0+0+0] [0+0+0 40 0+0+0] [BFC]\n\n")
+    exp4.push("StackingContext Viewport<#document> [0,0 800x600] z:auto\n")
+    exp4.push("  StackingContext BlockContainer<div#c> [20,30 50x40] z:5")
+    assert dump_layout_tree(r4.1, r4.0) == exp4
+}
+
+test "BFC box-sizing auto-margin centering min-max and parent-child margin collapse" {
+    let css = "html,body{margin:0;padding:0;} "
+    css.push("#bb{box-sizing:border-box;width:200px;height:100px;padding:10px;border:5px solid #000;margin:0 auto;} ")
+    css.push("#p1{margin-top:20px;} #c1{margin-top:40px;height:30px;} ")
+    css.push("#p2{margin-top:20px;padding-top:1px;} #c2{margin-top:40px;height:30px;} ")
+    css.push("#p4{margin-top:20px;overflow:hidden;} #c4{margin-top:40px;height:30px;}")
+
+    let res = build_doc_and_layout(
+        css,
+        { mut dom, body =>
+            let bb = dom.create_element("div")
+            dom.set_attr(bb, "id", "bb")
+            let p1 = dom.create_element("div")
+            dom.set_attr(p1, "id", "p1")
+            let c1 = dom.create_element("div")
+            dom.set_attr(c1, "id", "c1")
+            let p2 = dom.create_element("div")
+            dom.set_attr(p2, "id", "p2")
+            let c2 = dom.create_element("div")
+            dom.set_attr(c2, "id", "c2")
+            let p4 = dom.create_element("div")
+            dom.set_attr(p4, "id", "p4")
+            let c4 = dom.create_element("div")
+            dom.set_attr(c4, "id", "c4")
+            let _ = dom.append_child(p1, c1)
+            let _ = dom.append_child(p2, c2)
+            let _ = dom.append_child(p4, c4)
+            let _ = dom.append_child(body, bb)
+            let _ = dom.append_child(body, p1)
+            let _ = dom.append_child(body, p2)
+            let _ = dom.append_child(body, p4)
+        },
+        true,
+    )
+    let r_bb = rect_of_id(res.0, res.1, "bb")
+    assert approx(r_bb.x, 300.0) && approx(r_bb.y, 0.0) && approx(r_bb.w, 200.0) && approx(r_bb.h, 100.0)
+
+    // p1 collapses top margin 20 with c1 40 -> y = 100 + 40 = 140, height = 30
+    let r_p1 = rect_of_id(res.0, res.1, "p1")
+    let r_c1 = rect_of_id(res.0, res.1, "c1")
+    assert approx(r_p1.y, 140.0) && approx(r_p1.h, 30.0)
+    assert approx(r_c1.y, 140.0) && approx(r_c1.h, 30.0)
+
+    // p2 has padding-top: 1px so does NOT collapse: y = 170 + 20 = 190, c2 at 190 + 1 + 40 = 231, p2.h = 71
+    let r_p2 = rect_of_id(res.0, res.1, "p2")
+    let r_c2 = rect_of_id(res.0, res.1, "c2")
+    assert approx(r_p2.y, 190.0) && approx(r_p2.h, 71.0)
+    assert approx(r_c2.y, 231.0)
+
+    // p4 has overflow: hidden (BFC) so does NOT collapse: y = 261 + 20 = 281, c4 at 281 + 40 = 321, p4.h = 70
+    let r_p4 = rect_of_id(res.0, res.1, "p4")
+    let r_c4 = rect_of_id(res.0, res.1, "c4")
+    assert approx(r_p4.y, 281.0) && approx(r_p4.h, 70.0)
+    assert approx(r_c4.y, 321.0)
+}
+
+test "floats clear BFC float containment and absolute fixed positioning" {
+    let css = "html,body{margin:0;padding:0;} "
+    css.push("#bfc{overflow:hidden;width:400px;} ")
+    css.push("#fl{float:left;width:120px;height:80px;} ")
+    css.push("#fr{float:right;width:100px;height:60px;} ")
+    css.push("#cl{clear:both;height:20px;} ")
+    css.push("#cb{position:relative;width:400px;height:300px;} ")
+    css.push("#stretch{position:absolute;top:20px;right:30px;bottom:40px;left:50px;} ")
+    css.push("#center{position:absolute;top:0;right:0;bottom:0;left:0;width:100px;height:60px;margin:auto;} ")
+    css.push("#fix{position:fixed;right:10px;bottom:10px;width:50px;height:30px;}")
+
+    let res = build_doc_and_layout(
+        css,
+        { mut dom, body =>
+            let bfc = dom.create_element("div")
+            dom.set_attr(bfc, "id", "bfc")
+            let fl = dom.create_element("div")
+            dom.set_attr(fl, "id", "fl")
+            let fr = dom.create_element("div")
+            dom.set_attr(fr, "id", "fr")
+            let cl = dom.create_element("div")
+            dom.set_attr(cl, "id", "cl")
+            let _ = dom.append_child(bfc, fl)
+            let _ = dom.append_child(bfc, fr)
+            let _ = dom.append_child(bfc, cl)
+
+            let cb = dom.create_element("div")
+            dom.set_attr(cb, "id", "cb")
+            let st = dom.create_element("div")
+            dom.set_attr(st, "id", "stretch")
+            let ce = dom.create_element("div")
+            dom.set_attr(ce, "id", "center")
+            let fx = dom.create_element("div")
+            dom.set_attr(fx, "id", "fix")
+            let _ = dom.append_child(cb, st)
+            let _ = dom.append_child(cb, ce)
+            let _ = dom.append_child(cb, fx)
+
+            let _ = dom.append_child(body, bfc)
+            let _ = dom.append_child(body, cb)
+        },
+        true,
+    )
+    let r_bfc = rect_of_id(res.0, res.1, "bfc")
+    let r_fl = rect_of_id(res.0, res.1, "fl")
+    let r_fr = rect_of_id(res.0, res.1, "fr")
+    let r_cl = rect_of_id(res.0, res.1, "cl")
+    assert approx(r_fl.x, 0.0) && approx(r_fl.y, 0.0)
+    assert approx(r_fr.x, 300.0) && approx(r_fr.y, 0.0)
+    assert approx(r_cl.y, 80.0)
+    assert approx(r_bfc.h, 100.0)
+
+    let r_st = rect_of_id(res.0, res.1, "stretch")
+    assert approx(r_st.x, 50.0) && approx(r_st.y, 120.0) && approx(r_st.w, 320.0) && approx(r_st.h, 240.0)
+
+    let r_ce = rect_of_id(res.0, res.1, "center")
+    assert approx(r_ce.x, 150.0) && approx(r_ce.y, 220.0) && approx(r_ce.w, 100.0) && approx(r_ce.h, 60.0)
+
+    let r_fx = rect_of_id(res.0, res.1, "fix")
+    assert approx(r_fx.x, 740.0) && approx(r_fx.y, 560.0) && approx(r_fx.w, 50.0) && approx(r_fx.h, 30.0)
+}
+
+test "flexbox grow shrink min-max wrap order auto-margins and alignment" {
+    let css = "html,body{margin:0;padding:0;} "
+    css.push("#grow{display:flex;width:400px;height:50px;} ")
+    css.push("#g1{flex:1 0 0px;} #g2{flex:2 0 0px;max-width:120px;} #g3{flex:1 0 0px;} ")
+    css.push("#shrink{display:flex;width:300px;height:40px;} ")
+    css.push("#s1{flex:0 1 200px;} #s2{flex:0 2 200px;} ")
+    css.push("#wrap{display:flex;flex-wrap:wrap;width:220px;row-gap:10px;column-gap:20px;} ")
+    css.push("#w1{width:100px;height:30px;order:2;} #w2{width:100px;height:30px;order:1;} #w3{width:100px;height:40px;order:3;} ")
+    css.push("#am{display:flex;width:300px;height:40px;} #a1{width:50px;} #a2{width:50px;margin-left:auto;}")
+
+    let res = build_doc_and_layout(
+        css,
+        { mut dom, body =>
+            let grow = dom.create_element("div")
+            dom.set_attr(grow, "id", "grow")
+            let g1 = dom.create_element("div"); dom.set_attr(g1, "id", "g1")
+            let g2 = dom.create_element("div"); dom.set_attr(g2, "id", "g2")
+            let g3 = dom.create_element("div"); dom.set_attr(g3, "id", "g3")
+            let _ = dom.append_child(grow, g1); let _ = dom.append_child(grow, g2); let _ = dom.append_child(grow, g3)
+
+            let sh = dom.create_element("div")
+            dom.set_attr(sh, "id", "shrink")
+            let s1 = dom.create_element("div"); dom.set_attr(s1, "id", "s1")
+            let s2 = dom.create_element("div"); dom.set_attr(s2, "id", "s2")
+            let _ = dom.append_child(sh, s1); let _ = dom.append_child(sh, s2)
+
+            let wr = dom.create_element("div")
+            dom.set_attr(wr, "id", "wrap")
+            let w1 = dom.create_element("div"); dom.set_attr(w1, "id", "w1")
+            let w2 = dom.create_element("div"); dom.set_attr(w2, "id", "w2")
+            let w3 = dom.create_element("div"); dom.set_attr(w3, "id", "w3")
+            let _ = dom.append_child(wr, w1); let _ = dom.append_child(wr, w2); let _ = dom.append_child(wr, w3)
+
+            let am = dom.create_element("div")
+            dom.set_attr(am, "id", "am")
+            let a1 = dom.create_element("div"); dom.set_attr(a1, "id", "a1")
+            let a2 = dom.create_element("div"); dom.set_attr(a2, "id", "a2")
+            let _ = dom.append_child(am, a1); let _ = dom.append_child(am, a2)
+
+            let _ = dom.append_child(body, grow)
+            let _ = dom.append_child(body, sh)
+            let _ = dom.append_child(body, wr)
+            let _ = dom.append_child(body, am)
+        },
+        true,
+    )
+
+    // g2 clamped at max-width 120 -> remaining 280 split equally between g1 & g3 (140 each)!
+    let r_g1 = rect_of_id(res.0, res.1, "g1")
+    let r_g2 = rect_of_id(res.0, res.1, "g2")
+    let r_g3 = rect_of_id(res.0, res.1, "g3")
+    assert approx(r_g1.w, 140.0) && approx(r_g2.w, 120.0) && approx(r_g3.w, 140.0)
+    assert approx(r_g2.x, 140.0) && approx(r_g3.x, 260.0)
+
+    // Weighted shrink: overflow = 100, weights 200*1=200 and 200*2=400 -> s1 shrinks 33.333, s2 shrinks 66.667
+    let r_s1 = rect_of_id(res.0, res.1, "s1")
+    let r_s2 = rect_of_id(res.0, res.1, "s2")
+    assert approx(r_s1.w, 166.667) && approx(r_s2.w, 133.333)
+
+    // Order + wrap + gap: w2 (order 1) at x=0, w1 (order 2) at x=120, w3 wrapped to next line y=+40
+    let r_w1 = rect_of_id(res.0, res.1, "w1")
+    let r_w2 = rect_of_id(res.0, res.1, "w2")
+    let r_w3 = rect_of_id(res.0, res.1, "w3")
+    assert approx(r_w2.x, 0.0) && approx(r_w1.x, 120.0) && approx(r_w3.x, 0.0)
+    assert approx(r_w3.y - r_w2.y, 40.0)
+
+    // Auto margin pushes a2 to right edge x = 250
+    let r_a2 = rect_of_id(res.0, res.1, "a2")
+    assert approx(r_a2.x, 250.0)
+}
+
+test "grid fr tracks spans dense auto-placement template-areas and alignment" {
+    let dom = vein_dom.DomArena.new()
+    let tree = LayoutTree.new(vein_core.Size.new(800.0, 600.0), true)
+
+    // Test 1: Grid with fr tracks, gap, and template-areas
+    let gstyle = LayoutStyle.block()
+    gstyle.css.display = .Grid
+    gstyle.css.width = .Px(400.0)
+    gstyle.css.height = .Px(300.0)
+    gstyle.css.column_gap = .Px(10.0)
+    gstyle.css.row_gap = .Px(10.0)
+    gstyle.css.grid_template_columns = [.Px(120.0), .Fr(1.0)]
+    gstyle.css.grid_template_rows = [.Px(50.0), .Fr(1.0), .Px(40.0)]
+    gstyle.grid_template_areas = parse_grid_template_areas(["hdr hdr", "nav main", "ftr ftr"])
+    let g_box = tree.alloc_box(.None, .Grid, move gstyle, "")
+    tree.add_child(tree.root, g_box)
+
+    let hdr = tree.alloc_box(.None, .Block, mk_area_style("hdr"), "")
+    let nav = tree.alloc_box(.None, .Block, mk_area_style("nav"), "")
+    let main = tree.alloc_box(.None, .Block, mk_area_style("main"), "")
+    let ftr = tree.alloc_box(.None, .Block, mk_area_style("ftr"), "")
+    tree.add_child(g_box, hdr)
+    tree.add_child(g_box, nav)
+    tree.add_child(g_box, main)
+    tree.add_child(g_box, ftr)
+
+    // Test 2: Dense auto-placement filling gap before a span-2 item
+    let dstyle = LayoutStyle.block()
+    dstyle.css.display = .Grid
+    dstyle.css.width = .Px(300.0)
+    dstyle.css.grid_template_columns = [.Fr(1.0), .Fr(1.0), .Fr(1.0)]
+    dstyle.css.grid_auto_flow = .RowDense
+    let d_box = tree.alloc_box(.None, .Grid, move dstyle, "")
+    tree.add_child(tree.root, d_box)
+
+    let i1_s = LayoutStyle.block(); i1_s.css.height = .Px(40.0); i1_s.css.grid_column_start = .Line(2); i1_s.css.grid_column_end = .Span(2)
+    let i2_s = LayoutStyle.block(); i2_s.css.height = .Px(40.0)
+    let d_i1 = tree.alloc_box(.None, .Block, move i1_s, "")
+    let d_i2 = tree.alloc_box(.None, .Block, move i2_s, "")
+    tree.add_child(d_box, d_i1)
+    tree.add_child(d_box, d_i2)
+
+    layout_existing_tree(mut tree)
+
+    let r_hdr = tree.box_view(hdr).border_box()
+    let r_nav = tree.box_view(nav).border_box()
+    let r_main = tree.box_view(main).border_box()
+    let r_ftr = tree.box_view(ftr).border_box()
+    assert approx(r_hdr.x, 0.0) && approx(r_hdr.y, 0.0) && approx(r_hdr.w, 400.0) && approx(r_hdr.h, 50.0)
+    assert approx(r_nav.x, 0.0) && approx(r_nav.y, 60.0) && approx(r_nav.w, 120.0) && approx(r_nav.h, 190.0)
+    assert approx(r_main.x, 130.0) && approx(r_main.y, 60.0) && approx(r_main.w, 270.0) && approx(r_main.h, 190.0)
+    assert approx(r_ftr.x, 0.0) && approx(r_ftr.y, 260.0) && approx(r_ftr.w, 400.0) && approx(r_ftr.h, 40.0)
+
+    // Dense item d_i2 backfills (col 0, row 0)!
+    let r_di1 = tree.box_view(d_i1).border_box()
+    let r_di2 = tree.box_view(d_i2).border_box()
+    assert approx(r_di1.x, 100.0) && approx(r_di1.w, 200.0)
+    assert approx(r_di2.x, 0.0) && approx(r_di2.y, r_di1.y) && approx(r_di2.w, 100.0)
+    assert dom.is_document(dom.root)
+}
+
+test "table layout column widths and equalized row heights" {
+    let css = "html,body{margin:0;padding:0;} "
+    css.push("#tbl{display:table;width:400px;} ")
+    css.push(".r{display:table-row;} ")
+    css.push(".c1{display:table-cell;width:120px;height:40px;box-sizing:border-box;padding:8px;border:2px solid #000;} ")
+    css.push(".c2{display:table-cell;width:280px;height:60px;box-sizing:border-box;padding:8px;border:2px solid #000;}")
+
+    let res = build_doc_and_layout(
+        css,
+        { mut dom, body =>
+            let tbl = dom.create_element("table"); dom.set_attr(tbl, "id", "tbl")
+            let r1 = dom.create_element("tr"); dom.set_attr(r1, "class", "r")
+            let c1 = dom.create_element("td"); dom.set_attr(c1, "id", "c1"); dom.set_attr(c1, "class", "c1")
+            let c2 = dom.create_element("td"); dom.set_attr(c2, "id", "c2"); dom.set_attr(c2, "class", "c2")
+            let _ = dom.append_child(r1, c1)
+            let _ = dom.append_child(r1, c2)
+            let _ = dom.append_child(tbl, r1)
+            let _ = dom.append_child(body, tbl)
+        },
+        true,
+    )
+    let r_c1 = rect_of_id(res.0, res.1, "c1")
+    let r_c2 = rect_of_id(res.0, res.1, "c2")
+    assert approx(r_c1.x, 0.0) && approx(r_c1.w, 120.0) && approx(r_c1.h, 60.0)
+    assert approx(r_c2.x, 120.0) && approx(r_c2.w, 280.0) && approx(r_c2.h, 60.0)
+}
+
+test "Ahem text wrapping inline-block flow anonymous blocks and dump_rects_json" {
+    let css = "html,body{margin:0;padding:0;font-size:16px;line-height:1;} "
+    css.push("#wrap{width:100px;} ")
+    css.push("#ib{display:inline-block;} ")
+    css.push("#mix{width:200px;} #blk{height:20px;}")
+
+    let res = build_doc_and_layout(
+        css,
+        { mut dom, body =>
+            let w = dom.create_element("div")
+            dom.set_attr(w, "id", "wrap")
+            dom.set_attr(w, "data-t", "wrap")
+            // 4 chars (64px) + space (16px) + 4 chars (64px) = 144px > 100px -> wraps to 2 lines (32px height)!
+            let t = dom.create_text("aaaa bbbb")
+            let _ = dom.append_child(w, t)
+
+            let ib = dom.create_element("span")
+            dom.set_attr(ib, "id", "ib")
+            dom.set_attr(ib, "data-t", "ib")
+            let ib_t = dom.create_text("hello")
+            let _ = dom.append_child(ib, ib_t)
+
+            let mix = dom.create_element("div")
+            dom.set_attr(mix, "id", "mix")
+            let m1 = dom.create_text("hi")
+            let blk = dom.create_element("div"); dom.set_attr(blk, "id", "blk")
+            let m2 = dom.create_text("yo")
+            let _ = dom.append_child(mix, m1)
+            let _ = dom.append_child(mix, blk)
+            let _ = dom.append_child(mix, m2)
+
+            let _ = dom.append_child(body, w)
+            let _ = dom.append_child(body, ib)
+            let _ = dom.append_child(body, mix)
+        },
+        true,
+    )
+
+    let r_w = rect_of_id(res.0, res.1, "wrap")
+    assert approx(r_w.w, 100.0) && approx(r_w.h, 32.0)
+
+    let r_ib = rect_of_id(res.0, res.1, "ib")
+    // 5 chars * 16px Ahem = 80px wide, 16px tall
+    assert approx(r_ib.w, 80.0) && approx(r_ib.h, 16.0)
+
+    // Anonymous blocks: "hi" (16px) + #blk (20px) + "yo" (16px) = 52px
+    let r_mix = rect_of_id(res.0, res.1, "mix")
+    assert approx(r_mix.h, 52.0)
+
+    let json = dump_rects_json(res.1, res.0)
+    assert json == "{\"viewport\":{\"width\":800,\"height\":600},\"elements\":[{\"id\":\"wrap\",\"tag\":\"div\",\"rect\":{\"x\":0,\"y\":0,\"width\":100,\"height\":32}},{\"id\":\"ib\",\"tag\":\"span\",\"rect\":{\"x\":0,\"y\":32,\"width\":80,\"height\":16}}]}"
+}
+
+test "chrome oracle audit: empty collapse, relative pos, display none json, inline-block baseline, css grid-auto-rows" {
+    // 07_margin_collapse_empty_block + 19_pos_relative + 14_display_none
+    let css1 = "html,body{margin:0;padding:0;} "
+    css1.push("#top{height:40px;margin-bottom:15px;} ")
+    css1.push("#empty{margin-top:30px;margin-bottom:50px;} ")
+    css1.push("#bot{height:40px;margin-top:20px;} ")
+    css1.push("#rel{position:relative;top:15px;left:25px;width:100px;height:40px;} ")
+    css1.push("#after_rel{width:100px;height:40px;} ")
+    css1.push("#gone{display:none;width:100px;height:100px;}")
+
+    let r1 = build_doc_and_layout(
+        css1,
+        { mut dom, body =>
+            let top = dom.create_element("div"); dom.set_attr(top, "id", "top"); dom.set_attr(top, "data-t", "top")
+            let emp = dom.create_element("div"); dom.set_attr(emp, "id", "empty"); dom.set_attr(emp, "data-t", "empty")
+            let bot = dom.create_element("div"); dom.set_attr(bot, "id", "bot"); dom.set_attr(bot, "data-t", "bot")
+            let rel = dom.create_element("div"); dom.set_attr(rel, "id", "rel")
+            let ar = dom.create_element("div"); dom.set_attr(ar, "id", "after_rel")
+            let gone = dom.create_element("div"); dom.set_attr(gone, "id", "gone"); dom.set_attr(gone, "data-t", "gone")
+            let _ = dom.append_child(body, top)
+            let _ = dom.append_child(body, emp)
+            let _ = dom.append_child(body, bot)
+            let _ = dom.append_child(body, rel)
+            let _ = dom.append_child(body, ar)
+            let _ = dom.append_child(body, gone)
+        },
+        true,
+    )
+    let rt = rect_of_id(r1.0, r1.1, "top")
+    let re = rect_of_id(r1.0, r1.1, "empty")
+    let rb = rect_of_id(r1.0, r1.1, "bot")
+    let rrel = rect_of_id(r1.0, r1.1, "rel")
+    let rar = rect_of_id(r1.0, r1.1, "after_rel")
+    assert approx(rt.y, 0.0) && approx(re.y, 70.0) && approx(re.h, 0.0) && approx(rb.y, 90.0)
+    // rel sits at normal y=130 shifted visually to (25, 145); after_rel sits at normal y=170!
+    assert approx(rrel.x, 25.0) && approx(rrel.y, 145.0)
+    assert approx(rar.x, 0.0) && approx(rar.y, 170.0)
+
+    // display:none element is still emitted with 0x0 rect in dump_rects_json!
+    let j = dump_rects_json(r1.1, r1.0)
+    assert j.contains("{\"id\":\"gone\",\"tag\":\"div\",\"rect\":{\"x\":0,\"y\":0,\"width\":0,\"height\":0}}")
+
+    // 09_inline_text_ahem (baseline) + 41_grid_auto_placement_dense (CSS grid-auto-rows)
+    let css2 = "html,body{margin:0;padding:0;font-size:16px;line-height:1;} "
+    css2.push("#a{display:inline-block;font-size:16px;line-height:1;} ")
+    css2.push("#b{display:inline-block;font-size:20px;line-height:1.5;} ")
+    css2.push("#g{display:grid;grid-template-columns:100px 100px 100px;grid-auto-rows:40px;grid-auto-flow:row dense;gap:10px;width:320px;} ")
+    css2.push(".wide{grid-column:span 2;}")
+
+    let r2 = build_doc_and_layout(
+        css2,
+        { mut dom, body =>
+            let line = dom.create_element("div")
+            let a = dom.create_element("span"); dom.set_attr(a, "id", "a")
+            let _ = dom.append_child(a, dom.create_text("XXXXX"))
+            let b = dom.create_element("span"); dom.set_attr(b, "id", "b")
+            let _ = dom.append_child(b, dom.create_text("XXXX"))
+            let _ = dom.append_child(line, a)
+            let _ = dom.append_child(line, b)
+
+            let g = dom.create_element("div"); dom.set_attr(g, "id", "g")
+            let i1 = dom.create_element("div"); dom.set_attr(i1, "id", "i1"); dom.set_attr(i1, "class", "wide")
+            let i2 = dom.create_element("div"); dom.set_attr(i2, "id", "i2"); dom.set_attr(i2, "class", "wide")
+            let i3 = dom.create_element("div"); dom.set_attr(i3, "id", "i3")
+            let i4 = dom.create_element("div"); dom.set_attr(i4, "id", "i4")
+            let _ = dom.append_child(g, i1)
+            let _ = dom.append_child(g, i2)
+            let _ = dom.append_child(g, i3)
+            let _ = dom.append_child(g, i4)
+
+            let _ = dom.append_child(body, line)
+            let _ = dom.append_child(body, g)
+        },
+        true,
+    )
+    let ra = rect_of_id(r2.0, r2.1, "a")
+    let rbb = rect_of_id(r2.0, r2.1, "b")
+    assert approx(ra.x, 0.0) && approx(ra.y, 8.0) && approx(ra.w, 80.0) && approx(ra.h, 16.0)
+    assert approx(rbb.x, 80.0) && approx(rbb.y, 0.0) && approx(rbb.w, 80.0) && approx(rbb.h, 30.0)
+
+    let rg = rect_of_id(r2.0, r2.1, "g")
+    let ri1 = rect_of_id(r2.0, r2.1, "i1")
+    let ri2 = rect_of_id(r2.0, r2.1, "i2")
+    let ri3 = rect_of_id(r2.0, r2.1, "i3")
+    let ri4 = rect_of_id(r2.0, r2.1, "i4")
+    assert approx(rg.h, 90.0)
+    assert approx(ri1.x, 0.0) && approx(ri1.w, 210.0) && approx(ri1.h, 40.0)
+    assert approx(ri2.x, 0.0) && approx(ri2.y - rg.y, 50.0) && approx(ri2.w, 210.0)
+    assert approx(ri3.x, 220.0) && approx(ri3.y - rg.y, 0.0) && approx(ri3.w, 100.0)
+    assert approx(ri4.x, 220.0) && approx(ri4.y - rg.y, 50.0) && approx(ri4.w, 100.0)
+}
+
+test "chrome oracle 48/48 fixes: negative margin collapse, float wrap whitespace, abspos CB chain, collapsed table border" {
+    // 05_margin_collapse_siblings: negative + negative -> min(-10, -25) = -25 -> d.y = 150
+    let css05 = "html,body{margin:0;padding:0;} .a{height:40px;margin-bottom:30px;} .b{height:40px;margin-top:20px;margin-bottom:40px;} .c{height:40px;margin-top:-15px;margin-bottom:-10px;} .d{height:40px;margin-top:-25px;}"
+    let r05 = build_doc_and_layout(
+        css05,
+        { mut dom, body =>
+            let a = dom.create_element("div"); dom.set_attr(a, "id", "a"); dom.set_attr(a, "class", "a")
+            let b = dom.create_element("div"); dom.set_attr(b, "id", "b"); dom.set_attr(b, "class", "b")
+            let c = dom.create_element("div"); dom.set_attr(c, "id", "c"); dom.set_attr(c, "class", "c")
+            let d = dom.create_element("div"); dom.set_attr(d, "id", "d"); dom.set_attr(d, "class", "d")
+            let _ = dom.append_child(body, a); let _ = dom.append_child(body, b)
+            let _ = dom.append_child(body, c); let _ = dom.append_child(body, d)
+        },
+        true,
+    )
+    assert approx(rect_of_id(r05.0, r05.1, "a").y, 0.0)
+    assert approx(rect_of_id(r05.0, r05.1, "b").y, 70.0)
+    assert approx(rect_of_id(r05.0, r05.1, "c").y, 135.0)
+    assert approx(rect_of_id(r05.0, r05.1, "d").y, 150.0)
+
+    // 16_float_stacking_wrap with inter-element whitespace text nodes!
+    let css16 = "html,body{margin:0;padding:0;font-size:16px;line-height:1;} .c{width:250px;} .f{float:left;width:100px;height:40px;margin:5px;}"
+    let r16 = build_doc_and_layout(
+        css16,
+        { mut dom, body =>
+            let c = dom.create_element("div"); dom.set_attr(c, "id", "c"); dom.set_attr(c, "class", "c")
+            let f1 = dom.create_element("div"); dom.set_attr(f1, "id", "f1"); dom.set_attr(f1, "class", "f")
+            let f2 = dom.create_element("div"); dom.set_attr(f2, "id", "f2"); dom.set_attr(f2, "class", "f")
+            let f3 = dom.create_element("div"); dom.set_attr(f3, "id", "f3"); dom.set_attr(f3, "class", "f")
+            let _ = dom.append_child(c, dom.create_text("\n  "))
+            let _ = dom.append_child(c, f1)
+            let _ = dom.append_child(c, dom.create_text("\n  "))
+            let _ = dom.append_child(c, f2)
+            let _ = dom.append_child(c, dom.create_text("\n  "))
+            let _ = dom.append_child(c, f3)
+            let _ = dom.append_child(c, dom.create_text("\n"))
+            let _ = dom.append_child(body, c)
+        },
+        true,
+    )
+    let rc16 = rect_of_id(r16.0, r16.1, "c")
+    let rf1 = rect_of_id(r16.0, r16.1, "f1")
+    let rf2 = rect_of_id(r16.0, r16.1, "f2")
+    let rf3 = rect_of_id(r16.0, r16.1, "f3")
+    assert approx(rc16.h, 0.0)
+    assert approx(rf1.x, 5.0) && approx(rf1.y, 5.0)
+    assert approx(rf2.x, 115.0) && approx(rf2.y, 5.0)
+    assert approx(rf3.x, 5.0) && approx(rf3.y, 55.0)
+
+    // 20_pos_absolute_cb + 24_pos_nested_cb_chain (with whitespace & static intermediate ancestor!)
+    let css20 = "html,body{margin:0;padding:0;} .cb{position:relative;width:300px;height:200px;margin:20px;padding:10px;border:5px solid #000;} .a1{position:absolute;top:10px;left:15px;width:60px;height:40px;} .a2{position:absolute;bottom:10px;right:15px;width:60px;height:40px;}"
+    let r20 = build_doc_and_layout(
+        css20,
+        { mut dom, body =>
+            let cb = dom.create_element("div"); dom.set_attr(cb, "id", "cb"); dom.set_attr(cb, "class", "cb")
+            let a1 = dom.create_element("div"); dom.set_attr(a1, "id", "a1"); dom.set_attr(a1, "class", "a1")
+            let a2 = dom.create_element("div"); dom.set_attr(a2, "id", "a2"); dom.set_attr(a2, "class", "a2")
+            let _ = dom.append_child(cb, dom.create_text("\n  "))
+            let _ = dom.append_child(cb, a1)
+            let _ = dom.append_child(cb, dom.create_text("\n  "))
+            let _ = dom.append_child(cb, a2)
+            let _ = dom.append_child(body, cb)
+        },
+        true,
+    )
+    let ra1 = rect_of_id(r20.0, r20.1, "a1")
+    let ra2 = rect_of_id(r20.0, r20.1, "a2")
+    assert approx(ra1.x, 40.0) && approx(ra1.y, 35.0)
+    assert approx(ra2.x, 270.0) && approx(ra2.y, 195.0)
+
+    let css24 = "html,body{margin:0;padding:0;} .outer{position:relative;margin:30px;width:400px;height:250px;} .static{margin:40px;width:200px;height:100px;} .abs{position:absolute;top:5px;left:10px;width:50px;height:50px;}"
+    let r24 = build_doc_and_layout(
+        css24,
+        { mut dom, body =>
+            let outer = dom.create_element("div"); dom.set_attr(outer, "id", "outer"); dom.set_attr(outer, "class", "outer")
+            let st = dom.create_element("div"); dom.set_attr(st, "id", "static"); dom.set_attr(st, "class", "static")
+            let ab = dom.create_element("div"); dom.set_attr(ab, "id", "abs"); dom.set_attr(ab, "class", "abs")
+            let _ = dom.append_child(st, ab)
+            let _ = dom.append_child(outer, st)
+            let _ = dom.append_child(body, outer)
+        },
+        true,
+    )
+    let ro24 = rect_of_id(r24.0, r24.1, "outer")
+    let rs24 = rect_of_id(r24.0, r24.1, "static")
+    let rab24 = rect_of_id(r24.0, r24.1, "abs")
+    assert approx(ro24.x, 30.0) && approx(ro24.y, 40.0)
+    assert approx(rs24.x, 70.0) && approx(rs24.y, 40.0)
+    assert approx(rab24.x, 40.0) && approx(rab24.y, 45.0)
+
+    // 45_table_basic_columns: border-collapse: collapse outer half-border (402x82, r1c1 at 1,1)
+    let css45 = "html,body{margin:0;padding:0;} table{border-collapse:collapse;width:400px;table-layout:fixed;} td{padding:8px;border:2px solid #000;height:40px;box-sizing:border-box;} .c1{width:120px;} .c2{width:280px;}"
+    let r45 = build_doc_and_layout(
+        css45,
+        { mut dom, body =>
+            let tbl = dom.create_element("table"); dom.set_attr(tbl, "id", "tbl")
+            let tr1 = dom.create_element("tr")
+            let r1c1 = dom.create_element("td"); dom.set_attr(r1c1, "id", "r1c1"); dom.set_attr(r1c1, "class", "c1")
+            let r1c2 = dom.create_element("td"); dom.set_attr(r1c2, "id", "r1c2"); dom.set_attr(r1c2, "class", "c2")
+            let tr2 = dom.create_element("tr")
+            let r2c1 = dom.create_element("td"); dom.set_attr(r2c1, "id", "r2c1")
+            let r2c2 = dom.create_element("td"); dom.set_attr(r2c2, "id", "r2c2")
+            let _ = dom.append_child(tr1, r1c1); let _ = dom.append_child(tr1, r1c2)
+            let _ = dom.append_child(tr2, r2c1); let _ = dom.append_child(tr2, r2c2)
+            let _ = dom.append_child(tbl, tr1); let _ = dom.append_child(tbl, tr2)
+            let _ = dom.append_child(body, tbl)
+        },
+        true,
+    )
+    let rtbl = rect_of_id(r45.0, r45.1, "tbl")
+    let rr1c1 = rect_of_id(r45.0, r45.1, "r1c1")
+    let rr1c2 = rect_of_id(r45.0, r45.1, "r1c2")
+    let rr2c1 = rect_of_id(r45.0, r45.1, "r2c1")
+    assert approx(rtbl.w, 402.0) && approx(rtbl.h, 82.0)
+    assert approx(rr1c1.x, 1.0) && approx(rr1c1.y, 1.0) && approx(rr1c1.w, 120.0) && approx(rr1c1.h, 40.0)
+    assert approx(rr1c2.x, 121.0) && approx(rr1c2.y, 1.0) && approx(rr1c2.w, 280.0)
+    assert approx(rr2c1.x, 1.0) && approx(rr2c1.y, 41.0)
+}

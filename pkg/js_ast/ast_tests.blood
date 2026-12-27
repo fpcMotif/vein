@@ -1,0 +1,525 @@
+/// Comprehensive unit tests for the ES2024+ JS Lexer, AST, Parser, ASI & Early Errors.
+namespace vein_js_ast
+
+priv fn assert_parse_ok(src: str) -> Program {
+    let atoms = vein_core.AtomTable.new()
+    match parse_script(src, mut atoms) {
+        .Ok(prog) => prog
+        .Err(e) => {
+            assert e.message == ""
+            Program.new(.ScriptSloppy)
+        }
+    }
+}
+
+priv fn assert_parse_strict_ok(src: str) -> Program {
+    let atoms = vein_core.AtomTable.new()
+    match parse_script_with_options(src, mut atoms, true) {
+        .Ok(prog) => prog
+        .Err(e) => {
+            assert e.message == ""
+            Program.new(.ScriptStrict)
+        }
+    }
+}
+
+priv fn assert_module_ok(src: str) -> Program {
+    let atoms = vein_core.AtomTable.new()
+    match parse_module(src, mut atoms) {
+        .Ok(prog) => prog
+        .Err(e) => {
+            assert e.message == ""
+            Program.new(.Module)
+        }
+    }
+}
+
+priv fn assert_parse_err(src: str) {
+    let atoms = vein_core.AtomTable.new()
+    let got = parse_script(src, mut atoms)
+    assert got is .Err(_)
+}
+
+priv fn assert_parse_strict_err(src: str) {
+    let atoms = vein_core.AtomTable.new()
+    let got = parse_script_with_options(src, mut atoms, true)
+    assert got is .Err(_)
+}
+
+priv fn assert_module_err(src: str) {
+    let atoms = vein_core.AtomTable.new()
+    let got = parse_module(src, mut atoms)
+    assert got is .Err(_)
+}
+
+test "lexer: keywords, punctuators, hashbang, comments, and line_terminator_before" {
+    let atoms = vein_core.AtomTable.new()
+    let src = "#!/usr/bin/env node\nasync await of from as get set static let yield meta target\n?. ?? ??= &&= ||= ** **= >>> >>>= ... => /*\n*/ x?.3 : 1 #priv"
+    let lex = Lexer.new(src, false)
+
+    let expected: Vec<TokenKind> = [
+        .KwAsync, .KwAwait, .KwOf, .KwFrom, .KwAs, .KwGet, .KwSet,
+        .KwStatic, .KwLet, .KwYield, .KwMeta, .KwTarget,
+        .QuestionDot, .QuestionQuestion, .QuestionQuestionEq, .AmpAmpEq, .PipePipeEq,
+        .StarStar, .StarStarEq, .UShr, .UShrEq, .Spread, .Arrow,
+        .Ident, .Question, .NumLit, .Colon, .IntLit, .PrivateIdent, .Eof,
+    ]
+
+    for i in 0..expected.len() {
+        let tok_res: Result<Token, ParseError> = try lex.next_token(mut atoms)
+        let .Ok(tok) = tok_res else {
+            assert false
+            break
+        }
+        assert tok.kind == expected[i]
+        // `?.` is on line 3 -> line_terminator_before must be true
+        if i == 12 {
+            assert tok.line_terminator_before
+        }
+        // `x` follows `/*\n*/` -> multiline comment containing newline sets line_terminator_before!
+        if i == 23 {
+            assert tok.line_terminator_before
+            assert atoms.get(tok.atom) == "x"
+        }
+        if i == 28 {
+            assert atoms.get(tok.atom) == "priv"
+        }
+    }
+}
+
+test "lexer: numeric literals, separators, radices, floats, BigInt, and errors" {
+    let atoms = vein_core.AtomTable.new()
+    let src = "0 42 1_000_000 0xFF_FF 0b1010_0101 0o75_5 3.14_15 .5 1e+2_0 123_456n 0x10_0n 0755"
+    let lex = Lexer.new(src, false)
+
+    let t0 = lex.next_token(mut atoms)?
+    assert t0.kind == .IntLit && t0.int_val == 0
+    let t1 = lex.next_token(mut atoms)?
+    assert t1.kind == .IntLit && t1.int_val == 42
+    let t2 = lex.next_token(mut atoms)?
+    assert t2.kind == .IntLit && t2.int_val == 1000000
+    let t3 = lex.next_token(mut atoms)?
+    assert t3.kind == .IntLit && t3.int_val == 65535
+    let t4 = lex.next_token(mut atoms)?
+    assert t4.kind == .IntLit && t4.int_val == 165
+    let t5 = lex.next_token(mut atoms)?
+    assert t5.kind == .IntLit && t5.int_val == 493
+    let t6 = lex.next_token(mut atoms)?
+    assert t6.kind == .NumLit && t6.num_val > 3.14 && t6.num_val < 3.15
+    let t7 = lex.next_token(mut atoms)?
+    assert t7.kind == .NumLit && t7.num_val == 0.5
+    let t8 = lex.next_token(mut atoms)?
+    assert t8.kind == .NumLit && t8.num_val > 1e19
+    let t9 = lex.next_token(mut atoms)?
+    assert t9.kind == .BigIntLit && t9.str_val == "123456"
+    let t10 = lex.next_token(mut atoms)?
+    assert t10.kind == .BigIntLit && t10.str_val == "0x100"
+    let t11 = lex.next_token(mut atoms)?
+    assert t11.kind == .IntLit && t11.int_val == 493 && t11.legacy_octal
+
+    // Invalid numeric literals
+    assert_parse_err("0_1")
+    assert_parse_err("1__2")
+    assert_parse_err("1_")
+    assert_parse_err("1._5")
+    assert_parse_err("0x_1")
+    assert_parse_err("1.5n")
+    assert_parse_err("01n")
+    assert_parse_err("123abc")
+}
+
+test "lexer: strings, escapes, surrogate pairs, and Unicode identifier escapes" {
+    let atoms = vein_core.AtomTable.new()
+    let prog = match parse_script("'hello\\n\\t\\x41\\u0042\\u{1F600}\\uD83D\\uDE00'; let \\u0061bc = 1;", mut atoms) {
+        .Ok(p) => p
+        .Err(e) => {
+            assert e.message == ""
+            Program.new(.ScriptSloppy)
+        }
+    }
+    assert prog.body.len() == 2
+    match prog.stmt(prog.body[0]).kind {
+        .ExprStmt(eid) => match prog.expr(eid).kind {
+            .StrLit(s) => assert s == "hello\n\tAB\u{1F600}\u{1F600}"
+            _ => assert false
+        }
+        _ => assert false
+    }
+    match prog.stmt(prog.body[1]).kind {
+        .VarDecl { kind, decls } => {
+            assert kind == .Let && decls.len() == 1
+            match prog.pat(decls[0].pat).kind {
+                .Ident(a) => assert atoms.get(a) == "abc"
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    // Escaped reserved keyword cannot be used as keyword or binding identifier
+    assert_parse_err("\\u0069f (true) {}")
+    assert_parse_err("let \\u0069f = 1")
+}
+
+test "expressions: operator precedence, right-associative **, logical, and ?? mixing" {
+    let atoms = vein_core.AtomTable.new()
+    // 1 + 2 * 3 ** 2 ** 3 => 1 + (2 * (3 ** (2 ** 3)))
+    let prog = match parse_expression("1 + 2 * 3 ** 2 ** 3", mut atoms) {
+        .Ok(p) => p
+        .Err(e) => {
+            assert e.message == ""
+            Program.new(.ScriptSloppy)
+        }
+    }
+    let root_eid = match prog.stmt(prog.body[0]).kind {
+        .ExprStmt(id) => id
+        _ => ExprId { raw: 0 }
+    }
+    match prog.expr(root_eid).kind {
+        .Binary { op, left, right } => {
+            assert op == .Add
+            assert prog.expr(left).kind is .IntLit(1)
+            match prog.expr(right).kind {
+                .Binary { op: op2, left: l2, right: r2 } => {
+                    assert op2 == .Mul
+                    assert prog.expr(l2).kind is .IntLit(2)
+                    match prog.expr(r2).kind {
+                        .Binary { op: op3, left: l3, right: r3 } => {
+                            assert op3 == .Exp
+                            assert prog.expr(l3).kind is .IntLit(3)
+                            match prog.expr(r3).kind {
+                                .Binary { op: op4, left: l4, right: r4 } => {
+                                    assert op4 == .Exp
+                                    assert prog.expr(l4).kind is .IntLit(2)
+                                    assert prog.expr(r4).kind is .IntLit(3)
+                                }
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // Valid parenthesized mixing & unary with **
+    let _ = assert_parse_ok("(a ?? b) || c; a ?? (b && c); (-2) ** 3; -(2 ** 3); ++x ** 2; x++ ** 2;")
+    // Early errors
+    assert_parse_err("a ?? b || c")
+    assert_parse_err("a || b ?? c")
+    assert_parse_err("a ?? b && c")
+    assert_parse_err("-2 ** 3")
+    assert_parse_err("typeof x ** 2")
+}
+
+test "regex vs division disambiguation and regex flags" {
+    let prog = assert_parse_ok("const a = x / y / 2; const r = /foo[a/b]bar\\//gi; const r2 = /=abc/v;")
+    assert prog.body.len() == 3
+    match prog.stmt(prog.body[1]).kind {
+        .VarDecl { kind: _, decls } => {
+            let .Some(init_id) = decls[0].init else { assert false; return }
+            match prog.expr(init_id).kind {
+                .RegexLit { pattern, flags } => {
+                    assert pattern == "foo[a/b]bar\\/"
+                    assert flags == "gi"
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    match prog.stmt(prog.body[2]).kind {
+        .VarDecl { kind: _, decls } => {
+            let .Some(init_id) = decls[0].init else { assert false; return }
+            match prog.expr(init_id).kind {
+                .RegexLit { pattern, flags } => {
+                    assert pattern == "=abc"
+                    assert flags == "v"
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    // Invalid regex flags
+    assert_parse_err("/abc/gg")
+    assert_parse_err("/abc/uv")
+    assert_parse_err("/abc/z")
+    assert_parse_err("/abc\n/")
+}
+
+test "template literals: nested templates and tagged invalid escapes" {
+    let prog = assert_parse_ok("const s = `outer $${`inner $${1 + 2}`} end`; const t = tag`\\unicode $${x}\\xZZ`;")
+    assert prog.body.len() == 2
+    // Verify tagged template preserves raw and sets cooked = None for invalid escape!
+    match prog.stmt(prog.body[1]).kind {
+        .VarDecl { kind: _, decls } => {
+            let .Some(init_id) = decls[0].init else { assert false; return }
+            match prog.expr(init_id).kind {
+                .TaggedTemplate { tag: _, quasis, exprs } => {
+                    assert quasis.len() == 2
+                    assert exprs.len() == 1
+                    assert quasis[0].raw == "\\unicode "
+                    assert quasis[0].cooked is .None
+                    assert quasis[1].raw == "\\xZZ"
+                    assert quasis[1].cooked is .None
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    // Untagged template MUST reject invalid escapes
+    assert_parse_err("`\\unicode`")
+    assert_parse_err("`\\01`")
+}
+
+test "optional chaining and short-circuit boundaries" {
+    let prog = assert_parse_ok("a?.b?.[0]?.(1, ...args); (a?.b).c;")
+    assert prog.body.len() == 2
+    match prog.stmt(prog.body[0]).kind {
+        .ExprStmt(eid) => assert prog.expr(eid).kind is .OptionalChain(_)
+        _ => assert false
+    }
+    match prog.stmt(prog.body[1]).kind {
+        .ExprStmt(eid) => match prog.expr(eid).kind {
+            .Member { object, property: _, optional } => {
+                assert !optional
+                assert prog.expr(object).kind is .OptionalChain(_)
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    assert_parse_err("a?.b`hello`")
+    assert_parse_err("new a?.b()")
+    assert_parse_err("a?.b = 1")
+}
+
+test "arrow functions and destructuring cover grammar" {
+    let prog = assert_parse_ok("
+        const f1 = x => x * 2;
+        const f2 = () => ({ a: 1 });
+        const f3 = (a, b = 1, { c, d: [e = 2] } = {}, ...rest) => { return a + b + c + e };
+        const f4 = async x => await x;
+        const f5 = async (a, b = `$${(1 + 2)}`) => await a;
+        ({ a, b = 10, c: [x, , y = 20, ...z], ...restObj } = source);
+        [obj.prop, arr[0]] = [1, 2];
+    ")
+    assert prog.body.len() == 7
+
+    // Verify destructuring assignment became AssignTarget.Pat!
+    match prog.stmt(prog.body[5]).kind {
+        .ExprStmt(eid) => match prog.expr(eid).kind {
+            .Assign { op, target, value: _ } => {
+                assert op == .Assign
+                match target {
+                    .Pat(pid) => match prog.pat(pid).kind {
+                        .Object { props, rest } => {
+                            assert props.len() == 3
+                            assert rest is .Some(_)
+                        }
+                        _ => assert false
+                    }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    // Cover grammar errors
+    assert_parse_err("const o = { a = 1 }")
+    assert_parse_err("x\n=> x")
+    assert_parse_err("(a, b)\n=> a + b")
+    assert_parse_err("([a]) = [1]")
+    assert_parse_err("({a}) = {}")
+    assert_parse_err("[...a, b] = x")
+    assert_parse_err("{ ...a, b } = x")
+}
+
+test "statements, loops, try/catch, classes, private fields, and static blocks" {
+    let prog = assert_parse_ok("
+        outer: for (let i = 0; i < 10; i++) {
+            if (i === 5) continue outer;
+            if (i === 8) break outer;
+        }
+        for (const k in obj) {}
+        for (let { a, b } of items) {}
+        async function run(xs) {
+            for await (const x of xs) { await x }
+        }
+        function* gen() { yield 1; yield* other(); }
+        do { x++ } while (x < 3) y = 4
+        try { throw new Error('boom') } catch { } finally { cleanup() }
+        switch (v) { case 1: break; default: break; }
+        class Derived extends Base {
+            #secret = 42;
+            static count = 0;
+            static { this.count = 1; }
+            constructor(v) { super(v); this.#secret = v; }
+            get secret() { return this.#secret; }
+            set secret(v) { this.#secret = v; }
+            hasSecret(o) { return #secret in o; }
+            async *stream() { yield await super.fetch(); }
+        }
+    ")
+    assert prog.body.len() == 10
+}
+
+test "ES modules: imports, exports, import.meta, and top-level await" {
+    let prog = assert_module_ok("
+        import 'side-effect';
+        import def from './a.js';
+        import * as ns from './b.js';
+        import def2, { x, y as z, 'str-name' as s } from './c.js';
+        export const answer = await Promise.resolve(42);
+        export function greet() { return import.meta.url; }
+        export class Box {}
+        export { answer as result, greet };
+        export * as utils from './utils.js';
+        export default async function () { return import('./dyn.js'); }
+    ")
+    assert prog.is_module
+    assert prog.strict
+    assert prog.body.len() == 10
+
+    // Script mode rejects module declarations and import.meta
+    assert_parse_err("import x from 'y'")
+    assert_parse_err("export const x = 1")
+    assert_parse_err("import.meta")
+    assert_module_err("export { 'a' }")
+}
+
+test "ASI and restricted productions" {
+    let prog = assert_parse_ok("
+        function f() {
+            return
+            42
+        }
+        a
+        ++b
+        loop1: while (true) {
+            break
+            loop1
+        }
+    ")
+    assert prog.body.len() == 4
+    // `return\n42` parses as `return;` followed by `42;`
+    match prog.stmt(prog.body[0]).kind {
+        .FnDecl(fid) => {
+            let f = prog.func(fid)
+            match f.body {
+                .Block(bid) => {
+                    let blk = prog.block(bid)
+                    assert blk.stmts.len() == 2
+                    assert prog.stmt(blk.stmts[0]).kind is .Return(.None)
+                    assert prog.stmt(blk.stmts[1]).kind is .ExprStmt(_)
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    // `throw\nx` is ALWAYS a syntax error (no ASI after throw!)
+    assert_parse_err("throw\n42")
+}
+
+test "ECMA-262 early errors and strict mode enforcement" {
+    // Duplicate lexical declarations & lex/var collisions
+    assert_parse_err("let x = 1; let x = 2;")
+    assert_parse_err("const x = 1; let x = 2;")
+    assert_parse_err("let x = 1; var x = 2;")
+    assert_parse_err("var x = 1; let x = 2;")
+    assert_parse_err("let let = 1;")
+    assert_parse_err("const x;")
+    assert_parse_err("{ class A {} let A = 1; }")
+    assert_parse_err("function f(a) { let a = 1; }")
+
+    // Invalid jump & return targets
+    assert_parse_err("return 1;")
+    assert_parse_err("break;")
+    assert_parse_err("continue;")
+    assert_parse_err("break nope;")
+    assert_parse_err("lbl: { continue lbl; }")
+    assert_parse_err("lbl: lbl: while (1) {}")
+
+    // Invalid assignment targets
+    assert_parse_err("1 = 2")
+    assert_parse_err("(a + b) = 3")
+    assert_parse_err("++1")
+    assert_parse_err("new.target")
+
+    // Class early errors
+    assert_parse_err("class C { constructor() {} constructor() {} }")
+    assert_parse_err("class C { async constructor() {} }")
+    assert_parse_err("class C { static prototype() {} }")
+    assert_parse_err("class C { #a = 1; #a = 2; }")
+    assert_parse_err("class C { #constructor = 1; }")
+    assert_parse_err("class C { m() { delete this.#x; } }")
+    assert_parse_err("class C { constructor() { super(); } }")
+    assert_parse_err("switch (x) { default: break; default: break; }")
+
+    // Non-simple params forbid duplicate params and 'use strict' directive even in sloppy mode
+    assert_parse_err("function f(a, a = 1) {}")
+    assert_parse_err("function f(a = 1) { 'use strict'; }")
+    assert_parse_err("(a, a) => a")
+
+    // Sloppy mode permits these...
+    let _ = assert_parse_ok("function f(a, a) { with (o) { delete x; } return 0755; }")
+    // ...while strict mode (via directive OR strict_override) rejects all of them!
+    assert_parse_err("'use strict'; delete x;")
+    assert_parse_err("'use strict'; with (o) {}")
+    assert_parse_err("'use strict'; eval = 1;")
+    assert_parse_err("'use strict'; arguments = 1;")
+    assert_parse_err("'use strict'; let eval = 1;")
+    assert_parse_err("'use strict'; function f(a, a) {}")
+    assert_parse_err("function f(a, a) { 'use strict'; }")
+    assert_parse_err("'use strict'; const x = 0755;")
+    assert_parse_err("'use strict'; const s = '\\01';")
+    assert_parse_err("'\\01'; 'use strict';")
+    assert_parse_strict_err("with (o) {}")
+    assert_parse_strict_err("delete x")
+    assert_parse_strict_err("eval = 1")
+    assert_parse_strict_err("function f(a, a) {}")
+    let strict_prog = assert_parse_strict_ok("const x = 1 + 2;")
+    assert strict_prog.strict
+}
+
+test "edge cases: contextual keywords, Annex B comments, delete optional, new import, for-let-of, nesting guard" {
+    // Contextual keywords as property names, methods, and sloppy identifiers
+    let prog = assert_parse_ok("
+        <!-- HTML open comment in script
+        const o = { get: 1, set: 2, async: 3, static: 4, get x() { return 1 }, set x(v) {}, async m() {}, *g() {}, async *ag() {}, get() {}, set() {}, async() {}, [1 + 2]: 3 };
+        let of = 10;
+        let = 20;
+        for (let of [1, 2]) {}
+        for (let of of [3, 4]) {}
+        const g = x => y => x + y;
+        const h = a ? b => b : c => c;
+        delete a?.b;
+        new (import('./x.js'));
+        --> HTML close comment at line start
+        { } /regexAfterBlock/g;
+        const d = { } / 2;
+        function f() { return new.target; }
+    ")
+    assert prog.body.len() == 13
+
+    // Early errors
+    assert_parse_err("new import('./x.js')")
+    assert_parse_err("class C { m() { delete this?.#x; } }")
+    assert_parse_err("for (async of [1, 2]) {}")
+    assert_parse_err("'use strict'; delete (x);")
+    assert_module_err("<!-- HTML comment forbidden in module")
+
+    // Deep nesting guard returns clean ParseError instead of overflowing stack
+    let open = std.text.repeat("(", 600)
+    let close = std.text.repeat(")", 600)
+    let deep = "${open}1${close}"
+    assert_parse_err(deep)
+}
+

@@ -1,0 +1,10 @@
+PASS: computed width
+PASS: computed color
+PASS: custom prop
+PASS: shorthand marginTop
+PASS: shorthand marginRight
+PASS: computed after inline
+PASS: invalid ignored
+PASS: inline custom prop
+PASS: after removeProperty
+DONE

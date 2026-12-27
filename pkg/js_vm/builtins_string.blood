@@ -1,0 +1,763 @@
+/// `String` constructor, static methods (`fromCharCode`, `fromCodePoint`, `raw`),
+/// and full ES2024 `String.prototype` operating over UTF-16 code units.
+namespace vein_js_vm
+
+pub fn init_string_builtins(mut vm: Vm) {
+    let str_ctor = vm.alloc_native_fn(FN_STRING_CTOR)
+    vm.define_native_prop(str_ctor, "prototype", JsValue.from_obj(vm.string_proto), ATTR_READONLY)
+    vm.define_native_prop(vm.string_proto, "constructor", JsValue.from_obj(str_ctor), ATTR_METHOD)
+    vm.define_native_method(str_ctor, "fromCharCode", FN_STRING_FROM_CHAR_CODE)
+    vm.define_native_method(str_ctor, "fromCodePoint", FN_STRING_FROM_CODE_POINT)
+    vm.define_native_method(str_ctor, "raw", FN_STRING_RAW)
+
+    vm.define_native_method(vm.string_proto, "charAt", FN_STRING_CHAR_AT)
+    vm.define_native_method(vm.string_proto, "charCodeAt", FN_STRING_CHAR_CODE_AT)
+    vm.define_native_method(vm.string_proto, "codePointAt", FN_STRING_CODE_POINT_AT)
+    vm.define_native_method(vm.string_proto, "at", FN_STRING_AT)
+    vm.define_native_method(vm.string_proto, "slice", FN_STRING_SLICE)
+    vm.define_native_method(vm.string_proto, "substring", FN_STRING_SUBSTRING)
+    vm.define_native_method(vm.string_proto, "substr", FN_STRING_SUBSTR)
+    vm.define_native_method(vm.string_proto, "indexOf", FN_STRING_INDEX_OF)
+    vm.define_native_method(vm.string_proto, "lastIndexOf", FN_STRING_LAST_INDEX_OF)
+    vm.define_native_method(vm.string_proto, "includes", FN_STRING_INCLUDES)
+    vm.define_native_method(vm.string_proto, "startsWith", FN_STRING_STARTS_WITH)
+    vm.define_native_method(vm.string_proto, "endsWith", FN_STRING_ENDS_WITH)
+    vm.define_native_method(vm.string_proto, "split", FN_STRING_SPLIT)
+    vm.define_native_method(vm.string_proto, "replace", FN_STRING_REPLACE)
+    vm.define_native_method(vm.string_proto, "replaceAll", FN_STRING_REPLACE_ALL)
+    vm.define_native_method(vm.string_proto, "trim", FN_STRING_TRIM)
+    vm.define_native_method(vm.string_proto, "trimStart", FN_STRING_TRIM_START)
+    vm.define_native_method(vm.string_proto, "trimLeft", FN_STRING_TRIM_START)
+    vm.define_native_method(vm.string_proto, "trimEnd", FN_STRING_TRIM_END)
+    vm.define_native_method(vm.string_proto, "trimRight", FN_STRING_TRIM_END)
+    vm.define_native_method(vm.string_proto, "padStart", FN_STRING_PAD_START)
+    vm.define_native_method(vm.string_proto, "padEnd", FN_STRING_PAD_END)
+    vm.define_native_method(vm.string_proto, "repeat", FN_STRING_REPEAT)
+    vm.define_native_method(vm.string_proto, "toLowerCase", FN_STRING_TO_LOWER)
+    vm.define_native_method(vm.string_proto, "toUpperCase", FN_STRING_TO_UPPER)
+    vm.define_native_method(vm.string_proto, "concat", FN_STRING_CONCAT)
+    vm.define_native_method(vm.string_proto, "valueOf", FN_STRING_VALUE_OF)
+    vm.define_native_method(vm.string_proto, "toString", FN_STRING_TO_STRING)
+    vm.define_native_method(vm.string_proto, "match", FN_STRING_MATCH)
+    vm.define_native_method(vm.string_proto, "search", FN_STRING_SEARCH)
+    vm.define_native_method(vm.string_proto, "matchAll", FN_STRING_MATCH_ALL)
+    vm.define_native_method(vm.string_proto, "normalize", FN_STRING_NORMALIZE)
+    vm.define_native_method(vm.string_proto, "localeCompare", FN_STRING_LOCALE_COMPARE)
+    vm.define_native_prop(str_ctor, "name", JsValue.from_str(vm.alloc_string("String")), ATTR_CONFIGURABLE)
+    vm.define_native_prop(str_ctor, "length", JsValue.from_i32(1), ATTR_CONFIGURABLE)
+
+    vm.define_global_builtin("String", JsValue.from_obj(str_ctor))
+}
+
+priv fn require_this_str(mut vm: Vm, this_val: JsValue) -> Result<JsString, JsValue> {
+    if this_val.is_nullish() {
+        return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to string")))
+    }
+    if this_val.is_str() {
+        return .Ok(vm.heap.strings[this_val.as_str().raw.to_u64()].s.clone())
+    }
+    if this_val.is_obj() {
+        if vm.heap.objects[this_val.as_obj().raw.to_u64()].obj.kind is .BoxedPrimitive(inner) {
+            if inner.is_str() {
+                return .Ok(vm.heap.strings[inner.as_str().raw.to_u64()].s.clone())
+            }
+        }
+    }
+    .Ok(JsString.from_str(vm.to_string_checked(this_val)?))
+}
+
+priv fn str_clamp_rel(raw: i64, len: u64) -> u64 {
+    let l = len.to_i64()
+    if raw < 0 {
+        let a = l + raw
+        if a < 0 { 0 } else { a.to_u64() }
+    } else if raw > l {
+        len
+    } else {
+        raw.to_u64()
+    }
+}
+
+priv fn str_index_of_units(hay: JsString, needle: JsString, from: u64) -> Option<u64> {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return .Some(if from <= hlen { from } else { hlen })
+    }
+    if nlen > hlen || from > hlen - nlen {
+        return .None
+    }
+    let last = hlen - nlen
+    for i in from..=last {
+        let matched = for j in 0..nlen {
+            if (hay.char_code_at(i + j) ?? 0u16) != (needle.char_code_at(j) ?? 0u16) {
+                break false
+            }
+        } else { true }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_last_index_of_units(hay: JsString, needle: JsString, max_start: u64) -> Option<u64> {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return .Some(if max_start <= hlen { max_start } else { hlen })
+    }
+    if nlen > hlen { return .None }
+    let limit = if max_start <= hlen - nlen { max_start } else { hlen - nlen }
+    let i = limit.to_i64()
+    while i >= 0 {
+        let u = i.to_u64()
+        let matched = for j in 0..nlen {
+            if (hay.char_code_at(u + j) ?? 0u16) != (needle.char_code_at(j) ?? 0u16) {
+                break false
+            }
+        } else { true }
+        if matched { return .Some(u) }
+        i -= 1
+    }
+    .None
+}
+
+priv fn is_es_whitespace_cu(cu: u16) -> bool {
+    cu == 0x0009 || cu == 0x000a || cu == 0x000b || cu == 0x000c || cu == 0x000d
+        || cu == 0x0020 || cu == 0x00a0 || cu == 0xfeff || cu == 0x2028 || cu == 0x2029
+        || (cu >= 0x2000 && cu <= 0x200a) || cu == 0x3000
+}
+
+priv fn pad_string(move s: JsString, target_len: u64, pad_src: JsString, at_start: bool) -> JsString {
+    let slen = s.len()
+    if target_len <= slen || pad_src.is_empty() {
+        return s
+    }
+    let need = target_len - slen
+    let plen = pad_src.len()
+    let units: Vec<u16> = Vec.with_capacity(target_len)
+    if at_start {
+        for i in 0..need { units.push(pad_src.char_code_at(i % plen) ?? 32u16) }
+        for i in 0..slen { units.push(s.char_code_at(i) ?? 0u16) }
+    } else {
+        for i in 0..slen { units.push(s.char_code_at(i) ?? 0u16) }
+        for i in 0..need { units.push(pad_src.char_code_at(i % plen) ?? 32u16) }
+    }
+    JsString.from_utf16(units.view_of())
+}
+
+pub fn dispatch_string_fn(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match fn_id {
+        200 => {
+            // String(v?) — ECMA-262: explicit String(sym) returns "Symbol(desc)"; objects invoke ToPrimitive("string")
+            if args.len() == 0 {
+                return .Ok(JsValue.from_str(vm.alloc_string("")))
+            }
+            if args[0].is_sym() {
+                return .Ok(JsValue.from_str(vm.alloc_string(vm.to_utf8(args[0]))))
+            }
+            let s = vm.to_string_checked(args[0])?
+            .Ok(JsValue.from_str(vm.alloc_string(s)))
+        }
+        201 => {
+            // String.fromCharCode(...codes)
+            let units: Vec<u16> = Vec.with_capacity(args.len())
+            for i in 0..args.len() {
+                let n = vm.to_number_checked(args[i])?
+                units.push((vm.to_u32(JsValue.from_number(n)) & 0xffffu32).to_u16())
+            }
+            let js = JsString.from_utf16(units.view_of())
+            .Ok(JsValue.from_str(vm.alloc_js_string(move js)))
+        }
+        202 => {
+            // String.fromCodePoint(...cps)
+            let units: Vec<u16> = Vec.with_capacity(args.len())
+            for i in 0..args.len() {
+                let n = vm.to_number_checked(args[i])?
+                if !n.is_finite() || n < 0.0 || n > 1114111.0 || n.trunc() != n {
+                    return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "Invalid code point")))
+                }
+                let cp = n.to_u32()
+                if cp <= 0xffffu32 {
+                    units.push(cp.to_u16())
+                } else {
+                    let adj = cp - 0x10000u32
+                    units.push((0xd800u32 + (adj >> 10)).to_u16())
+                    units.push((0xdc00u32 + (adj & 0x3ffu32)).to_u16())
+                }
+            }
+            let js = JsString.from_utf16(units.view_of())
+            .Ok(JsValue.from_str(vm.alloc_js_string(move js)))
+        }
+        203 => {
+            // String.raw(template, ...subs)
+            let tmpl = arg_at(args, 0)
+            if !tmpl.is_obj() {
+                return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert template to object")))
+            }
+            let raw_atom = vm.atoms.intern("raw")
+            let raw_val = vm.get_prop(tmpl.as_obj(), raw_atom)
+            let n = array_like_len(vm, raw_val)
+            let out = std.bytes.Bytes.new()
+            for i in 0..n {
+                let seg = vm.get_elem(raw_val, JsValue.from_number(i.to_f64()))
+                out.push_str(vm.to_utf8(seg))
+                if i + 1 < n && i + 1 < args.len() {
+                    out.push_str(vm.to_utf8(args[i + 1]))
+                }
+            }
+            let s = std.bytes.Bytes.into_str(move out) ?? ""
+            .Ok(JsValue.from_str(vm.alloc_string(s)))
+        }
+        210 => {
+            // charAt(pos)
+            let s = require_this_str(mut vm, this_val)?
+            let idx = to_int_or_inf(vm, arg_at(args, 0), 0)
+            if idx < 0 || idx.to_u64() >= s.len() {
+                return .Ok(JsValue.from_str(vm.alloc_string("")))
+            }
+            let cu = s.char_code_at(idx.to_u64()) ?? 0u16
+            let ch = JsString.from_utf16([cu])
+            .Ok(JsValue.from_str(vm.alloc_js_string(move ch)))
+        }
+        211 => {
+            // charCodeAt(pos)
+            let s = require_this_str(mut vm, this_val)?
+            let idx = to_int_or_inf(vm, arg_at(args, 0), 0)
+            if idx < 0 || idx.to_u64() >= s.len() {
+                return .Ok(JS_NAN)
+            }
+            let cu = s.char_code_at(idx.to_u64()) ?? 0u16
+            .Ok(JsValue.from_i32(cu.to_i32()))
+        }
+        212 => {
+            // codePointAt(pos)
+            let s = require_this_str(mut vm, this_val)?
+            let idx = to_int_or_inf(vm, arg_at(args, 0), 0)
+            if idx < 0 || idx.to_u64() >= s.len() {
+                return .Ok(JS_UNDEFINED)
+            }
+            let u = idx.to_u64()
+            let first = (s.char_code_at(u) ?? 0u16).to_u32()
+            if first >= 0xd800u32 && first <= 0xdbffu32 && u + 1 < s.len() {
+                let second = (s.char_code_at(u + 1) ?? 0u16).to_u32()
+                if second >= 0xdc00u32 && second <= 0xdfffu32 {
+                    let cp = 0x10000u32 + ((first - 0xd800u32) << 10) + (second - 0xdc00u32)
+                    return .Ok(JsValue.from_i32(cp.to_i32()))
+                }
+            }
+            .Ok(JsValue.from_i32(first.to_i32()))
+        }
+        213 => {
+            // at(index)
+            let s = require_this_str(mut vm, this_val)?
+            let idx = to_int_or_inf(vm, arg_at(args, 0), 0)
+            let pos = if idx < 0 { s.len().to_i64() + idx } else { idx }
+            if pos < 0 || pos >= s.len().to_i64() { return .Ok(JS_UNDEFINED) }
+            let cu = s.char_code_at(pos.to_u64()) ?? 0u16
+            let ch = JsString.from_utf16([cu])
+            .Ok(JsValue.from_str(vm.alloc_js_string(move ch)))
+        }
+        214 => {
+            // slice(start, end?)
+            let s = require_this_str(mut vm, this_val)?
+            let n = s.len()
+            let a = str_clamp_rel(to_int_or_inf(vm, arg_at(args, 0), 0), n)
+            let b = str_clamp_rel(to_int_or_inf(vm, arg_at(args, 1), n.to_i64()), n)
+            let sub = s.slice_units(a, b)
+            .Ok(JsValue.from_str(vm.alloc_js_string(move sub)))
+        }
+        215 => {
+            // substring(start, end?)
+            let s = require_this_str(mut vm, this_val)?
+            let n = s.len().to_i64()
+            let raw_a = to_int_or_inf(vm, arg_at(args, 0), 0)
+            let raw_b = to_int_or_inf(vm, arg_at(args, 1), n)
+            let ca = if raw_a < 0 { 0u64 } else if raw_a > n { n.to_u64() } else { raw_a.to_u64() }
+            let cb = if raw_b < 0 { 0u64 } else if raw_b > n { n.to_u64() } else { raw_b.to_u64() }
+            let lo = if ca < cb { ca } else { cb }
+            let hi = if ca < cb { cb } else { ca }
+            let sub = s.slice_units(lo, hi)
+            .Ok(JsValue.from_str(vm.alloc_js_string(move sub)))
+        }
+        216 => {
+            // substr(start, length?)
+            let s = require_this_str(mut vm, this_val)?
+            let n = s.len()
+            let a = str_clamp_rel(to_int_or_inf(vm, arg_at(args, 0), 0), n)
+            let raw_len = if args.len() < 2 || args[1].is_undefined() { (n - a).to_i64() } else { to_int_or_inf(vm, args[1], 0) }
+            let take = if raw_len <= 0 { 0u64 } else if raw_len.to_u64() > n - a { n - a } else { raw_len.to_u64() }
+            let sub = s.slice_units(a, a + take)
+            .Ok(JsValue.from_str(vm.alloc_js_string(move sub)))
+        }
+        217 => {
+            // indexOf(search, pos?)
+            let s = require_this_str(mut vm, this_val)?
+            let needle = JsString.from_str(vm.to_utf8(arg_at(args, 0)))
+            let raw_pos = to_int_or_inf(vm, arg_at(args, 1), 0)
+            let from = if raw_pos < 0 { 0u64 } else { raw_pos.to_u64() }
+            match str_index_of_units(s, needle, from) {
+                .Some(i) => .Ok(JsValue.from_number(i.to_f64()))
+                .None => .Ok(JsValue.from_i32(-1))
+            }
+        }
+        218 => {
+            // lastIndexOf(search, pos?)
+            let s = require_this_str(mut vm, this_val)?
+            let needle = JsString.from_str(vm.to_utf8(arg_at(args, 0)))
+            let max_s = if args.len() < 2 || args[1].is_undefined() {
+                s.len()
+            } else {
+                let n = vm.to_number(args[1])
+                if n.is_nan() { s.len() } else if n <= 0.0 { 0 } else { n.trunc().to_u64() }
+            }
+            match str_last_index_of_units(s, needle, max_s) {
+                .Some(i) => .Ok(JsValue.from_number(i.to_f64()))
+                .None => .Ok(JsValue.from_i32(-1))
+            }
+        }
+        219 => {
+            // includes(search, pos?)
+            let s = require_this_str(mut vm, this_val)?
+            let needle = JsString.from_str(vm.to_utf8(arg_at(args, 0)))
+            let raw_pos = to_int_or_inf(vm, arg_at(args, 1), 0)
+            let from = if raw_pos < 0 { 0u64 } else { raw_pos.to_u64() }
+            .Ok(JsValue.from_bool(str_index_of_units(s, needle, from) is .Some(_)))
+        }
+        220 => {
+            // startsWith(search, pos?)
+            let s = require_this_str(mut vm, this_val)?
+            let needle = JsString.from_str(vm.to_utf8(arg_at(args, 0)))
+            let raw_pos = to_int_or_inf(vm, arg_at(args, 1), 0)
+            let from = if raw_pos < 0 { 0u64 } else { raw_pos.to_u64() }
+            let nlen = needle.len()
+            if from + nlen > s.len() { return .Ok(JS_FALSE) }
+            let matched = for i in 0..nlen {
+                if (s.char_code_at(from + i) ?? 0u16) != (needle.char_code_at(i) ?? 0u16) {
+                    break false
+                }
+            } else { true }
+            .Ok(JsValue.from_bool(matched))
+        }
+        221 => {
+            // endsWith(search, endPos?)
+            let s = require_this_str(mut vm, this_val)?
+            let needle = JsString.from_str(vm.to_utf8(arg_at(args, 0)))
+            let raw_end = if args.len() < 2 || args[1].is_undefined() { s.len().to_i64() } else { to_int_or_inf(vm, args[1], s.len().to_i64()) }
+            let end_pos = if raw_end < 0 { 0u64 } else if raw_end.to_u64() > s.len() { s.len() } else { raw_end.to_u64() }
+            let nlen = needle.len()
+            if nlen > end_pos { return .Ok(JS_FALSE) }
+            let start = end_pos - nlen
+            let matched = for i in 0..nlen {
+                if (s.char_code_at(start + i) ?? 0u16) != (needle.char_code_at(i) ?? 0u16) {
+                    break false
+                }
+            } else { true }
+            .Ok(JsValue.from_bool(matched))
+        }
+        222 => {
+            // split(sep?, limit?) — single GC check before loop so pieces cannot be swept mid-split!
+            let sep_arg = arg_at(args, 0)
+            if sep_arg.is_obj() && vm.heap.objects[sep_arg.as_obj().raw.to_u64()].obj.kind is .RegExp(_) {
+                return regex_split(mut vm, this_val, sep_arg, arg_at(args, 1))
+            }
+            let s = require_this_str(mut vm, this_val)?
+            let limit = if args.len() < 2 || args[1].is_undefined() { 0xffff_ffffu64 } else { vm.to_u32(args[1]).to_u64() }
+            if limit == 0 { return .Ok(JsValue.from_obj(vm.alloc_array([]))) }
+            if args.len() == 0 || args[0].is_undefined() {
+                let sid = vm.alloc_js_string(move s)
+                return .Ok(JsValue.from_obj(vm.alloc_array([JsValue.from_str(sid)])))
+            }
+            let sep = JsString.from_str(vm.to_string_checked(args[0])?)
+            if vm.heap.should_collect() { vm.gc_collect() }
+            let out: Vec<JsValue> = []
+            if sep.is_empty() {
+                let take = if s.len() < limit { s.len() } else { limit }
+                for i in 0..take {
+                    let ch = JsString.from_utf16([s.char_code_at(i) ?? 0u16])
+                    out.push(JsValue.from_str(vm.heap.alloc_string(move ch)))
+                }
+                return .Ok(JsValue.from_obj(vm.heap.alloc_array(move out, .Some(vm.array_proto))))
+            }
+            let pos: u64 = 0
+            while out.len() < limit {
+                match str_index_of_units(s, sep, pos) {
+                    .Some(found) => {
+                        let piece = s.slice_units(pos, found)
+                        out.push(JsValue.from_str(vm.heap.alloc_string(move piece)))
+                        pos = found + sep.len()
+                    }
+                    .None => {
+                        let tail = s.slice_units(pos, s.len())
+                        out.push(JsValue.from_str(vm.heap.alloc_string(move tail)))
+                        break
+                    }
+                }
+            }
+            .Ok(JsValue.from_obj(vm.heap.alloc_array(move out, .Some(vm.array_proto))))
+        }
+        223 => {
+            // replace(search, repl) — supports $&, $`, $', $$ patterns and function replacer
+            let search_arg = arg_at(args, 0)
+            if search_arg.is_obj() && vm.heap.objects[search_arg.as_obj().raw.to_u64()].obj.kind is .RegExp(_) {
+                return regex_replace(mut vm, this_val, search_arg, arg_at(args, 1))
+            }
+            let s = require_this_str(mut vm, this_val)?
+            let search = JsString.from_str(vm.to_string_checked(search_arg)?)
+            let repl_arg = arg_at(args, 1)
+            match str_index_of_units(s, search, 0) {
+                .Some(pos) => {
+                    let head = s.slice_units(0, pos)
+                    let tail = s.slice_units(pos + search.len(), s.len())
+                    let repl_str = if repl_arg.is_obj() && (vm.heap.objects[repl_arg.as_obj().raw.to_u64()].obj.kind is .Function(_) || vm.heap.objects[repl_arg.as_obj().raw.to_u64()].obj.kind is .NativeFn(_) || vm.heap.objects[repl_arg.as_obj().raw.to_u64()].obj.kind is .BoundFn(_)) {
+                        let m_id = vm.alloc_js_string(search.clone())
+                        vm.push_temp_root(JsValue.from_str(m_id))
+                        let s_id = vm.alloc_js_string(s.clone())
+                        vm.push_temp_root(JsValue.from_str(s_id))
+                        let cr = vm.call_sync(repl_arg, JS_UNDEFINED, [JsValue.from_str(m_id), JsValue.from_number(pos.to_f64()), JsValue.from_str(s_id)])
+                        vm.pop_temp_root()
+                        vm.pop_temp_root()
+                        match cr {
+                            .Ok(rv) => JsString.from_str(vm.to_string_checked(rv)?)
+                            .Err(e) => return .Err(e)
+                        }
+                    } else {
+                        expand_str_repl(vm.to_string_checked(repl_arg)?, search, head, tail)
+                    }
+                    let joined = JsString.concat(JsString.concat(head, repl_str), tail)
+                    .Ok(JsValue.from_str(vm.alloc_js_string(move joined)))
+                }
+                .None => .Ok(JsValue.from_str(vm.alloc_js_string(move s)))
+            }
+        }
+        224 => {
+            // replaceAll(search, repl)
+            let search_arg = arg_at(args, 0)
+            if search_arg.is_obj() && vm.heap.objects[search_arg.as_obj().raw.to_u64()].obj.kind is .RegExp(ri) {
+                let flags_sid = vm.heap.regexps[ri.to_u64()].flags
+                let flags_str = vm.heap.strings[flags_sid.raw.to_u64()].s.to_utf8()
+                if !flags_str.contains("g") {
+                    return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "String.prototype.replaceAll called with a non-global RegExp argument")))
+                }
+                return regex_replace(mut vm, this_val, search_arg, arg_at(args, 1))
+            }
+            let s = require_this_str(mut vm, this_val)?
+            let search = JsString.from_str(vm.to_string_checked(search_arg)?)
+            let repl_raw = vm.to_string_checked(arg_at(args, 1))?
+            if search.is_empty() {
+                let acc = JsString.from_str("")
+                for i in 0..s.len() {
+                    let head = s.slice_units(0, i)
+                    let tail = s.slice_units(i, s.len())
+                    acc = JsString.concat(acc, expand_str_repl(repl_raw, search, head, tail))
+                    acc = JsString.concat(acc, s.slice_units(i, i + 1))
+                }
+                acc = JsString.concat(acc, expand_str_repl(repl_raw, search, s, JsString.from_str("")))
+                return .Ok(JsValue.from_str(vm.alloc_js_string(move acc)))
+            }
+            let acc = JsString.from_str("")
+            let pos: u64 = 0
+            while pos <= s.len() {
+                match str_index_of_units(s, search, pos) {
+                    .Some(found) => {
+                        let head = s.slice_units(0, found)
+                        let tail = s.slice_units(found + search.len(), s.len())
+                        acc = JsString.concat(acc, s.slice_units(pos, found))
+                        acc = JsString.concat(acc, expand_str_repl(repl_raw, search, head, tail))
+                        pos = found + search.len()
+                    }
+                    .None => {
+                        acc = JsString.concat(acc, s.slice_units(pos, s.len()))
+                        break
+                    }
+                }
+            }
+            .Ok(JsValue.from_str(vm.alloc_js_string(move acc)))
+        }
+        225 => {
+            // trim()
+            let s = require_this_str(mut vm, this_val)?
+            let a: u64 = 0
+            let b = s.len()
+            while a < b && is_es_whitespace_cu(s.char_code_at(a) ?? 0u16) { a += 1 }
+            while b > a && is_es_whitespace_cu(s.char_code_at(b - 1) ?? 0u16) { b -= 1 }
+            let sub = s.slice_units(a, b)
+            .Ok(JsValue.from_str(vm.alloc_js_string(move sub)))
+        }
+        226 => {
+            // trimStart()
+            let s = require_this_str(mut vm, this_val)?
+            let a: u64 = 0
+            let b = s.len()
+            while a < b && is_es_whitespace_cu(s.char_code_at(a) ?? 0u16) { a += 1 }
+            let sub = s.slice_units(a, b)
+            .Ok(JsValue.from_str(vm.alloc_js_string(move sub)))
+        }
+        227 => {
+            // trimEnd()
+            let s = require_this_str(mut vm, this_val)?
+            let b = s.len()
+            while b > 0 && is_es_whitespace_cu(s.char_code_at(b - 1) ?? 0u16) { b -= 1 }
+            let sub = s.slice_units(0, b)
+            .Ok(JsValue.from_str(vm.alloc_js_string(move sub)))
+        }
+        228 => {
+            // padStart(targetLen, padString = " ")
+            let s = require_this_str(mut vm, this_val)?
+            let tlen = to_int_or_inf(vm, arg_at(args, 0), 0)
+            let pad = if args.len() < 2 || args[1].is_undefined() { JsString.from_str(" ") } else { JsString.from_str(vm.to_utf8(args[1])) }
+            let target = if tlen <= 0 { 0u64 } else { tlen.to_u64() }
+            let res = pad_string(move s, target, pad, true)
+            .Ok(JsValue.from_str(vm.alloc_js_string(move res)))
+        }
+        229 => {
+            // padEnd(targetLen, padString = " ")
+            let s = require_this_str(mut vm, this_val)?
+            let tlen = to_int_or_inf(vm, arg_at(args, 0), 0)
+            let pad = if args.len() < 2 || args[1].is_undefined() { JsString.from_str(" ") } else { JsString.from_str(vm.to_utf8(args[1])) }
+            let target = if tlen <= 0 { 0u64 } else { tlen.to_u64() }
+            let res = pad_string(move s, target, pad, false)
+            .Ok(JsValue.from_str(vm.alloc_js_string(move res)))
+        }
+        230 => {
+            // repeat(count)
+            let s = require_this_str(mut vm, this_val)?
+            let n = vm.to_number(arg_at(args, 0))
+            if n < 0.0 || n.is_infinite() {
+                return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "Invalid count value for repeat")))
+            }
+            let count = if n.is_nan() { 0u64 } else { n.trunc().to_u64() }
+            if count == 0 || s.is_empty() {
+                return .Ok(JsValue.from_str(vm.alloc_string("")))
+            }
+            let acc = JsString.from_str("")
+            for _i in 0..count {
+                acc = JsString.concat(acc, s)
+            }
+            .Ok(JsValue.from_str(vm.alloc_js_string(move acc)))
+        }
+        231 => {
+            // toLowerCase()
+            let s = require_this_str(mut vm, this_val)?
+            let lowered = vein_core.ascii_lower(s.to_utf8())
+            .Ok(JsValue.from_str(vm.alloc_string(lowered)))
+        }
+        232 => {
+            // toUpperCase()
+            let s = require_this_str(mut vm, this_val)?
+            let upper = vein_core.ascii_upper(s.to_utf8())
+            .Ok(JsValue.from_str(vm.alloc_string(upper)))
+        }
+        233 => {
+            // concat(...strs)
+            let acc = require_this_str(mut vm, this_val)?
+            for i in 0..args.len() {
+                let piece = JsString.from_str(vm.to_utf8(args[i]))
+                acc = JsString.concat(acc, piece)
+            }
+            .Ok(JsValue.from_str(vm.alloc_js_string(move acc)))
+        }
+        234 | 235 => {
+            // valueOf() / toString()
+            if this_val.is_str() { return .Ok(this_val) }
+            if this_val.is_obj() {
+                if vm.heap.objects[this_val.as_obj().raw.to_u64()].obj.kind is .BoxedPrimitive(inner) {
+                    if inner.is_str() { return .Ok(inner) }
+                }
+            }
+            .Err(JsValue.from_obj(vm.alloc_error("TypeError", "String.prototype.toString requires a String receiver")))
+        }
+        236 => regex_match(mut vm, this_val, arg_at(args, 0))
+        237 => regex_search(mut vm, this_val, arg_at(args, 0))
+        238 => {
+            // matchAll(regexp) — returns array of full match arrays for global RegExp
+            let rx_arg = arg_at(args, 0)
+            let s_str = vm.to_string_checked(this_val)?
+            if rx_arg.is_obj() && vm.heap.objects[rx_arg.as_obj().raw.to_u64()].obj.kind is .RegExp(ri) {
+                let flags_sid = vm.heap.regexps[ri.to_u64()].flags
+                let fl = vm.heap.strings[flags_sid.raw.to_u64()].s.to_utf8()
+                if !fl.contains("g") {
+                    return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "String.prototype.matchAll called with a non-global RegExp argument")))
+                }
+                let pat = vm.heap.strings[vm.heap.regexps[ri.to_u64()].pattern.raw.to_u64()].s.to_utf8()
+                let rx_ctor = vm.get_global("RegExp")
+                let clone_rx = vm.call_sync(rx_ctor, JS_UNDEFINED, [JsValue.from_str(vm.alloc_string(pat)), JsValue.from_str(vm.alloc_string(fl))])?
+                let exec_fn = vm.get_prop(clone_rx.as_obj(), vm.atoms.intern("exec"))
+                let out_obj = vm.alloc_array([])
+                vm.push_temp_root(JsValue.from_obj(out_obj))
+                vm.push_temp_root(clone_rx)
+                let s_val = JsValue.from_str(vm.alloc_string(s_str))
+                vm.push_temp_root(s_val)
+                let guard: u32 = 0
+                while guard < 100000 {
+                    guard += 1
+                    let m = vm.call_sync(exec_fn, clone_rx, [s_val])?
+                    if m.is_null() || m.is_undefined() { break }
+                    if vm.heap.objects[out_obj.raw.to_u64()].obj.kind is .Array(ai) {
+                        vm.heap.arrays[ai.to_u64()].elems.push(m)
+                        vm.heap.arrays[ai.to_u64()].length += 1
+                    }
+                }
+                vm.pop_temp_root()
+                vm.pop_temp_root()
+                vm.pop_temp_root()
+                return .Ok(JsValue.from_obj(out_obj))
+            }
+            .Ok(JsValue.from_obj(vm.alloc_array([])))
+        }
+        239 => {
+            // normalize(form?) — supports NFC / NFD / NFKC / NFKD (Latin-1 + combining marks)
+            let s = require_this_str(mut vm, this_val)?
+            let form = if args.len() == 0 || args[0].is_undefined() { "NFC" } else { vm.to_string_checked(args[0])? }
+            if form != "NFC" && form != "NFD" && form != "NFKC" && form != "NFKD" {
+                return .Err(JsValue.from_obj(vm.alloc_error("RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.")))
+            }
+            let norm = js_normalize_str(s, form == "NFD" || form == "NFKD")
+            .Ok(JsValue.from_str(vm.alloc_js_string(move norm)))
+        }
+        240 => {
+            // localeCompare(that)
+            let a = require_this_str(mut vm, this_val)?
+            let b = JsString.from_str(vm.to_string_checked(arg_at(args, 0))?)
+            let c: i32 = match JsString.cmp_str(a, b) {
+                .Less => -1
+                .Equal => 0
+                .Greater => 1
+            }
+            .Ok(JsValue.from_i32(c))
+        }
+        _ => .Err(JsValue.from_obj(vm.alloc_error("TypeError", "unknown String builtin")))
+    }
+}
+
+priv fn expand_str_repl(repl: str, matched: JsString, head: JsString, tail: JsString) -> JsString {
+    let bytes: [u8] = repl
+    let has_dollar = for i in 0..bytes.len() {
+        if bytes[i] == 36 { break true }
+    } else { false }
+    if !has_dollar { return JsString.from_str(repl) }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 36 && i + 1 < bytes.len() {
+            let nxt = bytes[i + 1]
+            if nxt == 36 { // $$
+                out.push_byte(36)
+                i += 2
+                continue
+            }
+            if nxt == 38 { // $&
+                out.push_str(matched.to_utf8())
+                i += 2
+                continue
+            }
+            if nxt == 96 { // $`
+                out.push_str(head.to_utf8())
+                i += 2
+                continue
+            }
+            if nxt == 39 { // $'
+                out.push_str(tail.to_utf8())
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    JsString.from_str(std.bytes.Bytes.into_str(move out) ?? repl)
+}
+
+priv fn nfd_decompose_latin(cu: u16) -> Option<(u16, u16)> {
+    match cu {
+        0x00C0u16 => .Some((0x0041u16, 0x0300u16))
+        0x00C1u16 => .Some((0x0041u16, 0x0301u16))
+        0x00C2u16 => .Some((0x0041u16, 0x0302u16))
+        0x00C3u16 => .Some((0x0041u16, 0x0303u16))
+        0x00C4u16 => .Some((0x0041u16, 0x0308u16))
+        0x00C5u16 => .Some((0x0041u16, 0x030Au16))
+        0x00C7u16 => .Some((0x0043u16, 0x0327u16))
+        0x00C8u16 => .Some((0x0045u16, 0x0300u16))
+        0x00C9u16 => .Some((0x0045u16, 0x0301u16))
+        0x00CAu16 => .Some((0x0045u16, 0x0302u16))
+        0x00CBu16 => .Some((0x0045u16, 0x0308u16))
+        0x00CCu16 => .Some((0x0049u16, 0x0300u16))
+        0x00CDu16 => .Some((0x0049u16, 0x0301u16))
+        0x00CEu16 => .Some((0x0049u16, 0x0302u16))
+        0x00CFu16 => .Some((0x0049u16, 0x0308u16))
+        0x00D1u16 => .Some((0x004Eu16, 0x0303u16))
+        0x00D2u16 => .Some((0x004Fu16, 0x0300u16))
+        0x00D3u16 => .Some((0x004Fu16, 0x0301u16))
+        0x00D4u16 => .Some((0x004Fu16, 0x0302u16))
+        0x00D5u16 => .Some((0x004Fu16, 0x0303u16))
+        0x00D6u16 => .Some((0x004Fu16, 0x0308u16))
+        0x00D9u16 => .Some((0x0055u16, 0x0300u16))
+        0x00DAu16 => .Some((0x0055u16, 0x0301u16))
+        0x00DBu16 => .Some((0x0055u16, 0x0302u16))
+        0x00DCu16 => .Some((0x0055u16, 0x0308u16))
+        0x00E0u16 => .Some((0x0061u16, 0x0300u16))
+        0x00E1u16 => .Some((0x0061u16, 0x0301u16))
+        0x00E2u16 => .Some((0x0061u16, 0x0302u16))
+        0x00E3u16 => .Some((0x0061u16, 0x0303u16))
+        0x00E4u16 => .Some((0x0061u16, 0x0308u16))
+        0x00E5u16 => .Some((0x0061u16, 0x030Au16))
+        0x00E7u16 => .Some((0x0063u16, 0x0327u16))
+        0x00E8u16 => .Some((0x0065u16, 0x0300u16))
+        0x00E9u16 => .Some((0x0065u16, 0x0301u16))
+        0x00EAu16 => .Some((0x0065u16, 0x0302u16))
+        0x00EBu16 => .Some((0x0065u16, 0x0308u16))
+        0x00ECu16 => .Some((0x0069u16, 0x0300u16))
+        0x00EDu16 => .Some((0x0069u16, 0x0301u16))
+        0x00EEu16 => .Some((0x0069u16, 0x0302u16))
+        0x00EFu16 => .Some((0x0069u16, 0x0308u16))
+        0x00F1u16 => .Some((0x006Eu16, 0x0303u16))
+        0x00F2u16 => .Some((0x006Fu16, 0x0300u16))
+        0x00F3u16 => .Some((0x006Fu16, 0x0301u16))
+        0x00F4u16 => .Some((0x006Fu16, 0x0302u16))
+        0x00F5u16 => .Some((0x006Fu16, 0x0303u16))
+        0x00F6u16 => .Some((0x006Fu16, 0x0308u16))
+        0x00F9u16 => .Some((0x0075u16, 0x0300u16))
+        0x00FAu16 => .Some((0x0075u16, 0x0301u16))
+        0x00FBu16 => .Some((0x0075u16, 0x0302u16))
+        0x00FCu16 => .Some((0x0075u16, 0x0308u16))
+        _ => .None
+    }
+}
+
+priv fn nfc_compose_latin(base: u16, comb: u16) -> Option<u16> {
+    for c in 0x00C0u16..0x0100u16 {
+        if nfd_decompose_latin(c) is .Some(pair) {
+            if pair.0 == base && pair.1 == comb { return .Some(c) }
+        }
+    }
+    .None
+}
+
+priv fn js_normalize_str(s: JsString, to_nfd: bool) -> JsString {
+    let n = s.len()
+    let units: Vec<u16> = Vec.with_capacity(n)
+    if to_nfd {
+        for i in 0..n {
+            let cu = s.char_code_at(i) ?? 0u16
+            match nfd_decompose_latin(cu) {
+                .Some(pair) => { units.push(pair.0); units.push(pair.1) }
+                .None => units.push(cu)
+            }
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let cu = s.char_code_at(i) ?? 0u16
+            if i + 1 < n {
+                let nxt = s.char_code_at(i + 1) ?? 0u16
+                if nfc_compose_latin(cu, nxt) is .Some(comp) {
+                    units.push(comp)
+                    i += 2
+                    continue
+                }
+            }
+            units.push(cu)
+            i += 1
+        }
+    }
+    JsString.from_utf16(units.view_of())
+}

@@ -1,0 +1,1329 @@
+/// CSS Syntax Level 3 Parser (§5), At-Rule helpers (`@media`, `@supports`,
+/// `@keyframes`, `@font-face`, `@import`), and `css-parsing-tests` JSON output.
+namespace vein_css
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BlockKind {
+    Brace
+    Bracket
+    Paren
+}
+
+@derive(Eq, Show)
+pub enum ComponentValue {
+    Preserved(Token)
+    SimpleBlock { kind: BlockKind, value: Vec<ComponentValue> }
+    Func { name: str, value: Vec<ComponentValue> }
+}
+
+@derive(Eq, Show)
+pub struct Declaration {
+    pub name: str
+    pub value: Vec<ComponentValue>
+    pub important: bool
+}
+
+@derive(Eq, Show)
+pub struct AtRule {
+    pub name: str
+    pub prelude: Vec<ComponentValue>
+    pub block: Option<Vec<ComponentValue>>
+}
+
+@derive(Eq, Show)
+pub struct QualifiedRule {
+    pub prelude: Vec<ComponentValue>
+    pub block: Vec<ComponentValue>
+}
+
+@derive(Eq, Show)
+pub enum Rule {
+    Qualified(QualifiedRule)
+    At(AtRule)
+}
+
+@derive(Eq, Show)
+pub enum BlockItem {
+    Decl(Declaration)
+    At(AtRule)
+    Qualified(QualifiedRule)
+}
+
+@derive(Eq, Show)
+pub struct Stylesheet {
+    pub rules: Vec<Rule>
+}
+
+priv const MAX_PARSE_DEPTH: u32 = 128
+
+/// Zero-copy moving cursor over a `Vec<Token>`.
+priv struct TokenCursor {
+    tokens: Vec<Token>
+    pos: u64
+}
+
+priv fn cursor_new(move tokens: Vec<Token>) -> TokenCursor {
+    TokenCursor { tokens, pos: 0 }
+}
+
+@inline
+priv fn cursor_at_end(c: TokenCursor) -> bool {
+    c.pos >= c.tokens.len()
+}
+
+/// Moves the current token out, replacing the slot with `Token.Eof`.
+priv fn cursor_take(mut c: TokenCursor) -> Token {
+    if c.pos >= c.tokens.len() {
+        return Token.Eof
+    }
+    let idx = c.pos
+    c.pos += 1
+    std.Vec.replace(mut c.tokens, idx, Token.Eof) ?? Token.Eof
+}
+
+priv fn cursor_skip_ws(mut c: TokenCursor) {
+    while c.pos < c.tokens.len() {
+        if c.tokens.get_view(c.pos) is .Some(t) {
+            if t is .Whitespace {
+                c.pos += 1
+                continue
+            }
+        }
+        break
+    }
+}
+
+priv fn cursor_peek_is_eof(c: TokenCursor) -> bool {
+    if c.pos >= c.tokens.len() {
+        return true
+    }
+    if c.tokens.get_view(c.pos) is .Some(t) {
+        return t is .Eof
+    }
+    true
+}
+
+priv fn cursor_peek_is_ws(c: TokenCursor) -> bool {
+    if c.pos >= c.tokens.len() {
+        return false
+    }
+    if c.tokens.get_view(c.pos) is .Some(t) {
+        return t is .Whitespace
+    }
+    false
+}
+
+priv fn cursor_peek_is_cdo_or_cdc(c: TokenCursor) -> bool {
+    if c.pos >= c.tokens.len() {
+        return false
+    }
+    if c.tokens.get_view(c.pos) is .Some(t) {
+        return (t is .Cdo) || (t is .Cdc)
+    }
+    false
+}
+
+priv fn cursor_peek_is_at_keyword(c: TokenCursor) -> bool {
+    if c.pos >= c.tokens.len() {
+        return false
+    }
+    if c.tokens.get_view(c.pos) is .Some(t) {
+        return t is .AtKeyword(_)
+    }
+    false
+}
+
+priv fn cursor_peek_is_lbrace(c: TokenCursor) -> bool {
+    if c.pos >= c.tokens.len() {
+        return false
+    }
+    if c.tokens.get_view(c.pos) is .Some(t) {
+        return t is .LBrace
+    }
+    false
+}
+
+priv fn cursor_peek_is_semicolon(c: TokenCursor) -> bool {
+    if c.pos >= c.tokens.len() {
+        return false
+    }
+    if c.tokens.get_view(c.pos) is .Some(t) {
+        return t is .Semicolon
+    }
+    false
+}
+
+priv fn cursor_peek_is_colon(c: TokenCursor) -> bool {
+    if c.pos >= c.tokens.len() {
+        return false
+    }
+    if c.tokens.get_view(c.pos) is .Some(t) {
+        return t is .Colon
+    }
+    false
+}
+
+priv fn cursor_peek_is_ident(c: TokenCursor) -> bool {
+    if c.pos >= c.tokens.len() {
+        return false
+    }
+    if c.tokens.get_view(c.pos) is .Some(t) {
+        return t is .Ident(_)
+    }
+    false
+}
+
+priv fn cursor_peek_matches_close(c: TokenCursor, kind: BlockKind) -> bool {
+    if c.pos >= c.tokens.len() {
+        return false
+    }
+    if c.tokens.get_view(c.pos) is .Some(t) {
+        return match kind {
+            BlockKind.Brace => t is .RBrace
+            BlockKind.Bracket => t is .RBracket
+            BlockKind.Paren => t is .RParen
+        }
+    }
+    false
+}
+
+/// Consumes a simple block after its opening `{`, `[`, or `(` token has been taken.
+priv fn consume_simple_block(mut c: TokenCursor, kind: BlockKind, depth: u32) -> ComponentValue {
+    let items: Vec<ComponentValue> = Vec.new()
+    if depth >= MAX_PARSE_DEPTH {
+        return ComponentValue.SimpleBlock { kind, value: items }
+    }
+    while !cursor_at_end(c) {
+        if cursor_peek_matches_close(c, kind) {
+            let _ = cursor_take(mut c)
+            break
+        }
+        items.push(consume_component_value(mut c, depth + 1))
+    }
+    ComponentValue.SimpleBlock { kind, value: items }
+}
+
+/// Consumes a function after its `Token.Function(name)` has been taken.
+priv fn consume_function(mut c: TokenCursor, move name: str, depth: u32) -> ComponentValue {
+    let args: Vec<ComponentValue> = Vec.new()
+    if depth >= MAX_PARSE_DEPTH {
+        return ComponentValue.Func { name, value: args }
+    }
+    while !cursor_at_end(c) {
+        if cursor_peek_matches_close(c, BlockKind.Paren) {
+            let _ = cursor_take(mut c)
+            break
+        }
+        args.push(consume_component_value(mut c, depth + 1))
+    }
+    ComponentValue.Func { name, value: args }
+}
+
+/// CSS Syntax L3 §5.4.7: Consume a component value.
+priv fn consume_component_value(mut c: TokenCursor, depth: u32) -> ComponentValue {
+    let tok = cursor_take(mut c)
+    match move tok {
+        Token.LBrace => consume_simple_block(mut c, BlockKind.Brace, depth)
+        Token.LBracket => consume_simple_block(mut c, BlockKind.Bracket, depth)
+        Token.LParen => consume_simple_block(mut c, BlockKind.Paren, depth)
+        Token.Function(name) => consume_function(mut c, move name, depth)
+        other => ComponentValue.Preserved(move other)
+    }
+}
+
+/// CSS Syntax L3 §5.4.2: Consume an at-rule (assumes `@name` is at cursor head).
+priv fn consume_at_rule(mut c: TokenCursor, depth: u32) -> AtRule {
+    let tok = cursor_take(mut c)
+    let name = match move tok {
+        Token.AtKeyword(n) => n
+        _ => ""
+    }
+    let prelude: Vec<ComponentValue> = Vec.new()
+    let block: Option<Vec<ComponentValue>> = .None
+    while !cursor_at_end(c) {
+        if cursor_peek_is_semicolon(c) {
+            let _ = cursor_take(mut c)
+            break
+        }
+        if cursor_peek_is_lbrace(c) {
+            let _ = cursor_take(mut c)
+            let sb = consume_simple_block(mut c, BlockKind.Brace, depth + 1)
+            match move sb {
+                ComponentValue.SimpleBlock { kind: _, value } => {
+                    block = .Some(move value)
+                }
+                _ => {}
+            }
+            break
+        }
+        prelude.push(consume_component_value(mut c, depth + 1))
+    }
+    AtRule { name, prelude, block }
+}
+
+/// CSS Syntax L3 §5.4.3: Consume a qualified rule. Returns `.None` on EOF before `{`.
+priv fn consume_qualified_rule(mut c: TokenCursor, depth: u32) -> Option<QualifiedRule> {
+    let prelude: Vec<ComponentValue> = Vec.new()
+    while !cursor_at_end(c) {
+        if cursor_peek_is_lbrace(c) {
+            let _ = cursor_take(mut c)
+            let sb = consume_simple_block(mut c, BlockKind.Brace, depth + 1)
+            match move sb {
+                ComponentValue.SimpleBlock { kind: _, value } => {
+                    return .Some(QualifiedRule { prelude, block: value })
+                }
+                _ => {
+                    return .Some(QualifiedRule { prelude, block: Vec.new() })
+                }
+            }
+        }
+        prelude.push(consume_component_value(mut c, depth + 1))
+    }
+    .None
+}
+
+/// CSS Syntax L3 §5.4.1: Consume a list of rules.
+priv fn consume_rule_list(mut c: TokenCursor, top_level: bool) -> Vec<Rule> {
+    let rules: Vec<Rule> = Vec.new()
+    while !cursor_at_end(c) {
+        if cursor_peek_is_ws(c) {
+            let _ = cursor_take(mut c)
+            continue
+        }
+        if cursor_peek_is_cdo_or_cdc(c) {
+            if top_level {
+                let _ = cursor_take(mut c)
+                continue
+            }
+            let r = consume_qualified_rule(mut c, 0)
+            if r is .Some(qr) {
+                rules.push(Rule.Qualified(move qr))
+            }
+            continue
+        }
+        if cursor_peek_is_at_keyword(c) {
+            rules.push(Rule.At(consume_at_rule(mut c, 0)))
+            continue
+        }
+        let r = consume_qualified_rule(mut c, 0)
+        if r is .Some(qr) {
+            rules.push(Rule.Qualified(move qr))
+        }
+    }
+    rules
+}
+
+/// Checks if a `ComponentValue` is a whitespace token.
+pub fn cv_is_ws(cv: ComponentValue) -> bool {
+    match cv {
+        ComponentValue.Preserved(t) => t is .Whitespace
+        _ => false
+    }
+}
+
+/// Checks if a `ComponentValue` is a specific ASCII delimiter byte.
+pub fn cv_is_delim(cv: ComponentValue, ch: u32) -> bool {
+    match cv {
+        ComponentValue.Preserved(Token.Delim(d)) => d == ch
+        _ => false
+    }
+}
+
+/// Checks if a `ComponentValue` is an ident matching `kw` ASCII case-insensitively.
+pub fn cv_is_ident_ci(cv: ComponentValue, kw: str) -> bool {
+    match cv {
+        ComponentValue.Preserved(Token.Ident(s)) => vein_core.ascii_eq_ignore_case(s, kw)
+        _ => false
+    }
+}
+
+/// Trims trailing whitespace and extracts `!important` from a declaration value list.
+priv fn extract_important(mut value: Vec<ComponentValue>) -> bool {
+    // Strip trailing whitespace first.
+    while value.len() > 0 {
+        let last_is_ws = if value.get_view(value.len() - 1) is .Some(cv) {
+            cv_is_ws(cv)
+        } else {
+            false
+        }
+        if last_is_ws {
+            value.truncate(value.len() - 1)
+        } else {
+            break
+        }
+    }
+
+    // Find last two non-whitespace component values.
+    let len = value.len()
+    if len < 2 {
+        return false
+    }
+    let last_is_important = if value.get_view(len - 1) is .Some(cv) {
+        cv_is_ident_ci(cv, "important")
+    } else {
+        false
+    }
+    if !last_is_important {
+        return false
+    }
+
+    // Walk backwards skipping whitespace between `!` and `important`.
+    let bang_idx = len - 2
+    let found_bang = false
+    loop {
+        let is_ws = if value.get_view(bang_idx) is .Some(cv) {
+            cv_is_ws(cv)
+        } else {
+            false
+        }
+        if is_ws {
+            if bang_idx == 0 {
+                break
+            }
+            bang_idx -= 1
+            continue
+        }
+        found_bang = if value.get_view(bang_idx) is .Some(cv) {
+            cv_is_delim(cv, 33) // '!'
+        } else {
+            false
+        }
+        break
+    }
+
+    if !found_bang {
+        return false
+    }
+
+    // Remove from bang_idx to end, then trim trailing whitespace again.
+    value.truncate(bang_idx)
+    while value.len() > 0 {
+        let last_is_ws = if value.get_view(value.len() - 1) is .Some(cv) {
+            cv_is_ws(cv)
+        } else {
+            false
+        }
+        if last_is_ws {
+            value.truncate(value.len() - 1)
+        } else {
+            break
+        }
+    }
+    true
+}
+
+/// Trims leading whitespace from a declaration value list (except custom properties `--*`).
+priv fn trim_leading_ws(move value: Vec<ComponentValue>) -> Vec<ComponentValue> {
+    let start: u64 = 0
+    while start < value.len() {
+        let is_ws = if value.get_view(start) is .Some(cv) {
+            cv_is_ws(cv)
+        } else {
+            false
+        }
+        if is_ws {
+            start += 1
+        } else {
+            break
+        }
+    }
+    if start == 0 {
+        return value
+    }
+    let out: Vec<ComponentValue> = Vec.with_capacity(value.len() - start)
+    for i in start..value.len() {
+        let item = std.Vec.replace(mut value, i, ComponentValue.Preserved(Token.Eof))
+            ?? ComponentValue.Preserved(Token.Eof)
+        out.push(move item)
+    }
+    out
+}
+
+/// Checks if a property name is a CSS custom property (`--*`).
+pub fn is_custom_property(name: str) -> bool {
+    let b: [u8] = name
+    b.len() >= 2 && b[0] == 45 && b[1] == 45
+}
+
+/// CSS Syntax L3 §5.4.6: Consume a declaration from a token slice (already bounded by `;` or EOF).
+priv fn consume_declaration_from_tokens(move tokens: Vec<Token>) -> Option<Declaration> {
+    let c = cursor_new(move tokens)
+    cursor_skip_ws(mut c)
+    if !cursor_peek_is_ident(c) {
+        return .None
+    }
+    let tok = cursor_take(mut c)
+    let name = match move tok {
+        Token.Ident(n) => n
+        _ => return .None
+    }
+    cursor_skip_ws(mut c)
+    if !cursor_peek_is_colon(c) {
+        return .None
+    }
+    let _ = cursor_take(mut c) // consume ':'
+
+    let value: Vec<ComponentValue> = Vec.new()
+    while !cursor_at_end(c) {
+        value.push(consume_component_value(mut c, 0))
+    }
+
+    let important = extract_important(mut value)
+    let custom = is_custom_property(name)
+    let final_val = if custom {
+        value
+    } else {
+        trim_leading_ws(move value)
+    }
+    .Some(Declaration { name, value: final_val, important })
+}
+
+/// Flattens a slice of `ComponentValue` back into a `Vec<Token>` (used when re-parsing block contents).
+pub fn flatten_cvs_to_tokens(cvs: [ComponentValue]) -> Vec<Token> {
+    let out: Vec<Token> = Vec.new()
+    flatten_cvs_into(cvs, mut out, 0)
+    out
+}
+
+priv fn flatten_cvs_into(cvs: [ComponentValue], mut out: Vec<Token>, depth: u32) {
+    if depth >= MAX_PARSE_DEPTH {
+        return
+    }
+    for i in 0..cvs.len() {
+        match cvs[i] {
+            ComponentValue.Preserved(t) => {
+                out.push(t.clone())
+            }
+            ComponentValue.SimpleBlock { kind, value } => {
+                match kind {
+                    BlockKind.Brace => {
+                        out.push(Token.LBrace)
+                        flatten_cvs_into(value.view_of(), mut out, depth + 1)
+                        out.push(Token.RBrace)
+                    }
+                    BlockKind.Bracket => {
+                        out.push(Token.LBracket)
+                        flatten_cvs_into(value.view_of(), mut out, depth + 1)
+                        out.push(Token.RBracket)
+                    }
+                    BlockKind.Paren => {
+                        out.push(Token.LParen)
+                        flatten_cvs_into(value.view_of(), mut out, depth + 1)
+                        out.push(Token.RParen)
+                    }
+                }
+            }
+            ComponentValue.Func { name, value } => {
+                out.push(Token.Function(name.clone()))
+                flatten_cvs_into(value.view_of(), mut out, depth + 1)
+                out.push(Token.RParen)
+            }
+        }
+    }
+}
+
+/// Consumes a list of declarations (and at-rules) per CSS Syntax L3 §5.4.4.
+priv fn consume_decl_list_cursor(mut c: TokenCursor) -> Vec<BlockItem> {
+    let items: Vec<BlockItem> = Vec.new()
+    while !cursor_at_end(c) {
+        if cursor_peek_is_ws(c) || cursor_peek_is_semicolon(c) {
+            let _ = cursor_take(mut c)
+            continue
+        }
+        if cursor_peek_is_at_keyword(c) {
+            items.push(BlockItem.At(consume_at_rule(mut c, 0)))
+            continue
+        }
+        if cursor_peek_is_ident(c) {
+            // Collect tokens up to next top-level `;` or EOF (respecting nested blocks).
+            let decl_tokens: Vec<Token> = Vec.new()
+            let brace_depth: u32 = 0
+            let bracket_depth: u32 = 0
+            let paren_depth: u32 = 0
+            while !cursor_at_end(c) {
+                if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 && cursor_peek_is_semicolon(c) {
+                    let _ = cursor_take(mut c)
+                    break
+                }
+                let t = cursor_take(mut c)
+                match t {
+                    Token.LBrace => brace_depth += 1
+                    Token.RBrace => if brace_depth > 0 { brace_depth -= 1 }
+                    Token.LBracket => bracket_depth += 1
+                    Token.RBracket => if bracket_depth > 0 { bracket_depth -= 1 }
+                    Token.LParen | Token.Function(_) => paren_depth += 1
+                    Token.RParen => if paren_depth > 0 { paren_depth -= 1 }
+                    _ => {}
+                }
+                decl_tokens.push(move t)
+            }
+            let d = consume_declaration_from_tokens(move decl_tokens)
+            if d is .Some(decl) {
+                items.push(BlockItem.Decl(move decl))
+            }
+            continue
+        }
+        // Parse error: skip component values up to next `;` or EOF.
+        while !cursor_at_end(c) {
+            if cursor_peek_is_semicolon(c) {
+                let _ = cursor_take(mut c)
+                break
+            }
+            let _ = consume_component_value(mut c, 0)
+        }
+    }
+    items
+}
+
+// ============================================================================
+// Public CSS Syntax Level 3 §5.3 Parser Entry Points
+// ============================================================================
+
+/// Parses a complete CSS stylesheet (`parse a stylesheet`).
+pub fn parse_stylesheet(input: str) -> Stylesheet {
+    let tokens = tokenize(input)
+    let c = cursor_new(move tokens)
+    Stylesheet { rules: consume_rule_list(mut c, true) }
+}
+
+/// Parses a list of rules (`parse a list of rules`, e.g., inside `@media`).
+pub fn parse_rule_list(input: str) -> Vec<Rule> {
+    let tokens = tokenize(input)
+    let c = cursor_new(move tokens)
+    consume_rule_list(mut c, false)
+}
+
+/// Parses a list of rules from an already-parsed block's component values.
+pub fn parse_rule_list_from_cvs(cvs: [ComponentValue]) -> Vec<Rule> {
+    let tokens = flatten_cvs_to_tokens(cvs)
+    let c = cursor_new(move tokens)
+    consume_rule_list(mut c, false)
+}
+
+/// Parses a single rule (`parse a rule`).
+pub fn parse_one_rule(input: str) -> Option<Rule> {
+    let tokens = tokenize(input)
+    let c = cursor_new(move tokens)
+    cursor_skip_ws(mut c)
+    if cursor_at_end(c) {
+        return .None
+    }
+    let rule = if cursor_peek_is_at_keyword(c) {
+        Rule.At(consume_at_rule(mut c, 0))
+    } else {
+        let qr = consume_qualified_rule(mut c, 0)
+        if qr is .Some(r) {
+            Rule.Qualified(move r)
+        } else {
+            return .None
+        }
+    }
+    cursor_skip_ws(mut c)
+    if !cursor_at_end(c) {
+        return .None
+    }
+    .Some(move rule)
+}
+
+/// Parses a list of declarations and at-rules (`parse a list of declarations`).
+pub fn parse_declaration_list(input: str) -> Vec<BlockItem> {
+    let tokens = tokenize(input)
+    let c = cursor_new(move tokens)
+    consume_decl_list_cursor(mut c)
+}
+
+/// Parses a list of declarations from a rule block's component values.
+pub fn parse_declarations_from_cvs(cvs: [ComponentValue]) -> Vec<Declaration> {
+    let tokens = flatten_cvs_to_tokens(cvs)
+    let c = cursor_new(move tokens)
+    let items = consume_decl_list_cursor(mut c)
+    let decls: Vec<Declaration> = Vec.new()
+    for i in 0..items.len() {
+        let fallback = BlockItem.Decl(Declaration {
+            name: ""
+            value: Vec.new()
+            important: false
+        })
+        let item = std.Vec.replace(mut items, i, BlockItem.Decl(Declaration {
+            name: ""
+            value: Vec.new()
+            important: false
+        })) ?? fallback
+        if item is .Decl(d) {
+            decls.push(move d)
+        }
+    }
+    decls
+}
+
+/// Parses a single CSS declaration (`parse a declaration`).
+pub fn parse_one_declaration(input: str) -> Option<Declaration> {
+    let tokens = tokenize(input)
+    consume_declaration_from_tokens(move tokens)
+}
+
+/// Parses a list of component values (`parse a list of component values`).
+pub fn parse_component_value_list(input: str) -> Vec<ComponentValue> {
+    let tokens = tokenize(input)
+    let c = cursor_new(move tokens)
+    let out: Vec<ComponentValue> = Vec.new()
+    while !cursor_at_end(c) {
+        out.push(consume_component_value(mut c, 0))
+    }
+    out
+}
+
+/// Parses a single component value (`parse a component value`).
+pub fn parse_one_component_value(input: str) -> Option<ComponentValue> {
+    let tokens = tokenize(input)
+    let c = cursor_new(move tokens)
+    cursor_skip_ws(mut c)
+    if cursor_at_end(c) {
+        return .None
+    }
+    let cv = consume_component_value(mut c, 0)
+    cursor_skip_ws(mut c)
+    if !cursor_at_end(c) {
+        return .None
+    }
+    .Some(move cv)
+}
+
+/// Parses a block's contents (declarations, at-rules, and nested qualified rules).
+pub fn parse_block_contents(input: str) -> Vec<BlockItem> {
+    parse_declaration_list(input)
+}
+
+// ============================================================================
+// Structured At-Rule Evaluation & Parsing (`@media`, `@supports`, `@keyframes`,
+// `@font-face`, `@import`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct MediaQueryEnv {
+    pub width: f32
+    pub height: f32
+    pub dark_mode: bool
+    pub print: bool
+    pub device_pixel_ratio: f32
+}
+
+pub fn MediaQueryEnv.default() -> MediaQueryEnv {
+    MediaQueryEnv {
+        width: 1280.0
+        height: 800.0
+        dark_mode: false
+        print: false
+        device_pixel_ratio: 1.0
+    }
+}
+
+/// Converts a CSS length dimension in a media query (default root 16px) to CSS px.
+priv fn media_length_px(val: f64, unit: str) -> Option<f32> {
+    let u = vein_core.ascii_lower(unit)
+    if u == "px" { return .Some(val.to_f32()) }
+    if u == "em" || u == "rem" { return .Some((val * 16.0).to_f32()) }
+    if u == "pt" { return .Some((val * 96.0 / 72.0).to_f32()) }
+    if u == "in" { return .Some((val * 96.0).to_f32()) }
+    if u == "cm" { return .Some((val * 96.0 / 2.54).to_f32()) }
+    if u == "mm" { return .Some((val * 96.0 / 25.4).to_f32()) }
+    .None
+}
+
+/// Evaluates a single parenthesized media feature like `(min-width: 600px)` or
+/// `(prefers-color-scheme: dark)`.
+priv fn eval_media_feature(inner: [ComponentValue], env: MediaQueryEnv) -> bool {
+    // Strip whitespace tokens into a compact view index list.
+    let idxs: Vec<u64> = Vec.new()
+    for i in 0..inner.len() {
+        if !cv_is_ws(inner[i]) {
+            idxs.push(i)
+        }
+    }
+    if idxs.len() == 0 {
+        return false
+    }
+
+    // Handle parenthesized nested expression `( ... )` or `(not (...))`
+    let first_idx = idxs[0]
+    if inner[first_idx] is .SimpleBlock { kind: BlockKind.Paren, value } {
+        return eval_media_condition_list(inner, env)
+    }
+    if cv_is_ident_ci(inner[first_idx], "not") {
+        return eval_media_condition_list(inner, env)
+    }
+
+    // Find colon for `feature: value` form.
+    let colon_pos: Option<u64> = .None
+    for k in 0..idxs.len() {
+        if inner[idxs[k]] is .Preserved(Token.Colon) {
+            colon_pos = .Some(k)
+            break
+        }
+    }
+
+    if colon_pos is .Some(cp) {
+        if cp != 1 || cp + 1 >= idxs.len() {
+            return false
+        }
+        let feat_name = match inner[idxs[0]] {
+            ComponentValue.Preserved(Token.Ident(s)) => vein_core.ascii_lower(s)
+            _ => return false
+        }
+        let val_cv = inner[idxs[cp + 1]]
+
+        if feat_name == "prefers-color-scheme" {
+            return match val_cv {
+                ComponentValue.Preserved(Token.Ident(s)) => {
+                    if vein_core.ascii_eq_ignore_case(s, "dark") { env.dark_mode }
+                    else if vein_core.ascii_eq_ignore_case(s, "light") { !env.dark_mode }
+                    else { false }
+                }
+                _ => false
+            }
+        }
+        if feat_name == "orientation" {
+            return match val_cv {
+                ComponentValue.Preserved(Token.Ident(s)) => {
+                    if vein_core.ascii_eq_ignore_case(s, "landscape") { env.width >= env.height }
+                    else if vein_core.ascii_eq_ignore_case(s, "portrait") { env.height > env.width }
+                    else { false }
+                }
+                _ => false
+            }
+        }
+
+        let px_opt: Option<f32> = match val_cv {
+            ComponentValue.Preserved(Token.Dimension { repr: _, value, kind: _, unit }) => {
+                media_length_px(value, unit)
+            }
+            ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+                if value == 0.0 { .Some(0.0) } else { .None }
+            }
+            _ => .None
+        }
+        if px_opt is .Some(px) {
+            if feat_name == "min-width" { return env.width >= px }
+            if feat_name == "max-width" { return env.width <= px }
+            if feat_name == "width" { return std.f32.abs(env.width - px) < 0.5 }
+            if feat_name == "min-height" { return env.height >= px }
+            if feat_name == "max-height" { return env.height <= px }
+            if feat_name == "height" { return std.f32.abs(env.height - px) < 0.5 }
+        }
+        return false
+    }
+
+    // Range syntax: e.g. `width >= 600px`, `width <= 1024px`, `width > 600px`, `width < 600px`
+    if idxs.len() >= 3 {
+        let feat_name = match inner[idxs[0]] {
+            ComponentValue.Preserved(Token.Ident(s)) => vein_core.ascii_lower(s)
+            _ => ""
+        }
+        let lhs_val: Option<f32> = if feat_name == "width" {
+            .Some(env.width)
+        } else if feat_name == "height" {
+            .Some(env.height)
+        } else {
+            .None
+        }
+        if lhs_val is .Some(actual) {
+            let op_idx: u64 = 1
+            let is_lt = cv_is_delim(inner[idxs[op_idx]], 60)
+            let is_gt = cv_is_delim(inner[idxs[op_idx]], 62)
+            let is_eq = cv_is_delim(inner[idxs[op_idx]], 61)
+            let val_pos: u64 = 2
+            let eq_second = false
+            if (is_lt || is_gt) && idxs.len() >= 4 && cv_is_delim(inner[idxs[2]], 61) {
+                eq_second = true
+                val_pos = 3
+            }
+            if val_pos < idxs.len() {
+                let rhs_px: Option<f32> = match inner[idxs[val_pos]] {
+                    ComponentValue.Preserved(Token.Dimension { repr: _, value, kind: _, unit }) => {
+                        media_length_px(value, unit)
+                    }
+                    ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+                        if value == 0.0 { .Some(0.0) } else { .None }
+                    }
+                    _ => .None
+                }
+                if rhs_px is .Some(target) {
+                    if is_gt && eq_second { return actual >= target }
+                    if is_lt && eq_second { return actual <= target }
+                    if is_gt { return actual > target }
+                    if is_lt { return actual < target }
+                    if is_eq { return std.f32.abs(actual - target) < 0.5 }
+                }
+            }
+        }
+    }
+
+    // Boolean feature test `(color)` or `(width)`
+    if idxs.len() == 1 {
+        let feat_name = match inner[idxs[0]] {
+            ComponentValue.Preserved(Token.Ident(s)) => vein_core.ascii_lower(s)
+            _ => return false
+        }
+        if feat_name == "color" { return true }
+        if feat_name == "width" { return env.width > 0.0 }
+        if feat_name == "height" { return env.height > 0.0 }
+    }
+    false
+}
+
+priv fn eval_media_condition_list(cvs: [ComponentValue], env: MediaQueryEnv) -> bool {
+    let i: u64 = 0
+    let negated_all = false
+    let result = true
+    let has_any = false
+    let mode_or = false
+
+    while i < cvs.len() {
+        if cv_is_ws(cvs[i]) {
+            i += 1
+            continue
+        }
+        if cv_is_ident_ci(cvs[i], "only") {
+            i += 1
+            continue
+        }
+        if cv_is_ident_ci(cvs[i], "not") && !has_any {
+            negated_all = true
+            i += 1
+            continue
+        }
+        if cv_is_ident_ci(cvs[i], "and") {
+            mode_or = false
+            i += 1
+            continue
+        }
+        if cv_is_ident_ci(cvs[i], "or") {
+            mode_or = true
+            i += 1
+            continue
+        }
+
+        let term_ok = match cvs[i] {
+            ComponentValue.Preserved(Token.Ident(mt)) => {
+                if vein_core.ascii_eq_ignore_case(mt, "all") { true }
+                else if vein_core.ascii_eq_ignore_case(mt, "screen") { !env.print }
+                else if vein_core.ascii_eq_ignore_case(mt, "print") { env.print }
+                else { false }
+            }
+            ComponentValue.SimpleBlock { kind: BlockKind.Paren, value } => {
+                eval_media_feature(value.view_of(), env)
+            }
+            _ => false
+        }
+        if !has_any {
+            result = term_ok
+            has_any = true
+        } else if mode_or {
+            result = result || term_ok
+        } else {
+            result = result && term_ok
+        }
+        i += 1
+    }
+
+    if !has_any {
+        return true
+    }
+    if negated_all { !result } else { result }
+}
+
+/// Evaluates an `@media` prelude against `env` (comma-separated OR list).
+pub fn eval_media_prelude(prelude: [ComponentValue], env: MediaQueryEnv) -> bool {
+    if prelude.len() == 0 {
+        return true
+    }
+    let start: u64 = 0
+    let matched_any = false
+    let had_clause = false
+    for i in 0..prelude.len() {
+        if prelude[i] is .Preserved(Token.Comma) {
+            had_clause = true
+            if eval_media_condition_list(prelude[start..i], env) {
+                matched_any = true
+            }
+            start = i + 1
+        }
+    }
+    if start < prelude.len() || !had_clause {
+        if eval_media_condition_list(prelude[start..prelude.len()], env) {
+            matched_any = true
+        }
+    }
+    matched_any
+}
+
+/// Checks if a property name is recognized by `vein_css` (for `@supports`).
+pub fn is_supported_property(name: str) -> bool {
+    let p = vein_core.ascii_lower(name)
+    if is_custom_property(p) { return true }
+    p == "display" || p == "position" || p == "float" || p == "clear"
+        || p == "z-index" || p == "overflow" || p == "overflow-x" || p == "overflow-y"
+        || p == "visibility" || p == "opacity" || p == "box-sizing"
+        || p == "width" || p == "height" || p == "min-width" || p == "max-width"
+        || p == "min-height" || p == "max-height"
+        || p == "margin" || p == "margin-top" || p == "margin-right" || p == "margin-bottom" || p == "margin-left"
+        || p == "padding" || p == "padding-top" || p == "padding-right" || p == "padding-bottom" || p == "padding-left"
+        || p == "border" || p == "border-width" || p == "border-style" || p == "border-color"
+        || p == "border-top" || p == "border-right" || p == "border-bottom" || p == "border-left"
+        || p == "border-radius" || p == "top" || p == "right" || p == "bottom" || p == "left" || p == "inset"
+        || p == "flex" || p == "flex-direction" || p == "flex-wrap" || p == "flex-flow"
+        || p == "justify-content" || p == "align-items" || p == "align-self" || p == "align-content"
+        || p == "flex-grow" || p == "flex-shrink" || p == "flex-basis" || p == "order"
+        || p == "gap" || p == "row-gap" || p == "column-gap"
+        || p == "grid-template-columns" || p == "grid-template-rows" || p == "grid-template-areas"
+        || p == "grid-auto-flow" || p == "grid-auto-rows" || p == "grid-auto-columns" || p == "grid-area"
+        || p == "grid-column" || p == "grid-column-start" || p == "grid-column-end"
+        || p == "grid-row" || p == "grid-row-start" || p == "grid-row-end"
+        || p == "justify-items" || p == "justify-self"
+        || p == "border-collapse" || p == "table-layout"
+        || p == "color" || p == "background" || p == "background-color" || p == "background-image"
+        || p == "font" || p == "font-size" || p == "font-weight" || p == "font-style" || p == "font-family"
+        || p == "line-height" || p == "text-align" || p == "text-decoration" || p == "white-space"
+        || p == "letter-spacing" || p == "vertical-align" || p == "box-shadow" || p == "content"
+        || p == "list-style" || p == "list-style-type"
+}
+
+/// Evaluates an `@supports` condition prelude.
+pub fn eval_supports_prelude(prelude: [ComponentValue]) -> bool {
+    let i: u64 = 0
+    let result = true
+    let has_any = false
+    let mode_or = false
+    let negate_next = false
+
+    while i < prelude.len() {
+        if cv_is_ws(prelude[i]) {
+            i += 1
+            continue
+        }
+        if cv_is_ident_ci(prelude[i], "not") {
+            negate_next = !negate_next
+            i += 1
+            continue
+        }
+        if cv_is_ident_ci(prelude[i], "and") {
+            mode_or = false
+            i += 1
+            continue
+        }
+        if cv_is_ident_ci(prelude[i], "or") {
+            mode_or = true
+            i += 1
+            continue
+        }
+        let term = match prelude[i] {
+            ComponentValue.SimpleBlock { kind: BlockKind.Paren, value } => {
+                eval_supports_paren(value.view_of())
+            }
+            _ => false
+        }
+        let effective = if negate_next { !term } else { term }
+        negate_next = false
+        if !has_any {
+            result = effective
+            has_any = true
+        } else if mode_or {
+            result = result || effective
+        } else {
+            result = result && effective
+        }
+        i += 1
+    }
+    if !has_any { false } else { result }
+}
+
+priv fn eval_supports_paren(inner: [ComponentValue]) -> bool {
+    // Check if inner contains a colon (declaration form `(prop: val)`).
+    let has_colon = for i in 0..inner.len() {
+        if inner[i] is .Preserved(Token.Colon) {
+            break true
+        }
+    } else { false }
+    if has_colon {
+        let toks = flatten_cvs_to_tokens(inner)
+        let decl = consume_declaration_from_tokens(move toks)
+        if decl is .Some(d) {
+            return is_supported_property(d.name) && d.value.len() > 0
+        }
+        return false
+    }
+    eval_supports_prelude(inner)
+}
+
+@derive(Eq, Show)
+pub struct KeyframeStop {
+    pub offset: f32
+    pub declarations: Vec<Declaration>
+}
+
+@derive(Eq, Show)
+pub struct KeyframesRule {
+    pub name: str
+    pub stops: Vec<KeyframeStop>
+}
+
+/// Parses an `@keyframes` rule into typed stops (`from` = 0.0, `to` = 1.0, `N%` = N/100).
+pub fn parse_keyframes_rule(at: AtRule) -> Option<KeyframesRule> {
+    let name = ""
+    for i in 0..at.prelude.len() {
+        match at.prelude[i] {
+            ComponentValue.Preserved(Token.Ident(s)) => {
+                name = s.clone()
+                break
+            }
+            ComponentValue.Preserved(Token.Str(s)) => {
+                name = s.clone()
+                break
+            }
+            _ => {}
+        }
+    }
+    if name.len() == 0 {
+        return .None
+    }
+    let stops: Vec<KeyframeStop> = Vec.new()
+    if at.block is .Some(blk) {
+        let sub_rules = parse_rule_list_from_cvs(blk.view_of())
+        for i in 0..sub_rules.len() {
+            if sub_rules[i] is .Qualified(qr) {
+                let decls = parse_declarations_from_cvs(qr.block.view_of())
+                for j in 0..qr.prelude.len() {
+                    let off_opt: Option<f32> = match qr.prelude[j] {
+                        ComponentValue.Preserved(Token.Ident(s)) => {
+                            if vein_core.ascii_eq_ignore_case(s, "from") { .Some(0.0) }
+                            else if vein_core.ascii_eq_ignore_case(s, "to") { .Some(1.0) }
+                            else { .None }
+                        }
+                        ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+                            .Some((value / 100.0).to_f32())
+                        }
+                        _ => .None
+                    }
+                    if off_opt is .Some(offset) {
+                        stops.push(KeyframeStop { offset, declarations: decls.clone() })
+                    }
+                }
+            }
+        }
+    }
+    .Some(KeyframesRule { name, stops })
+}
+
+@derive(Eq, Show)
+pub struct ImportRule {
+    pub url: str
+    pub media: Vec<ComponentValue>
+}
+
+/// Parses an `@import` rule's URL and trailing media query prelude.
+pub fn parse_import_rule(at: AtRule) -> Option<ImportRule> {
+    let url = ""
+    let rest_start: u64 = 0
+    for i in 0..at.prelude.len() {
+        if cv_is_ws(at.prelude[i]) {
+            continue
+        }
+        match at.prelude[i] {
+            ComponentValue.Preserved(Token.Str(s)) => {
+                url = s.clone()
+                rest_start = i + 1
+                break
+            }
+            ComponentValue.Preserved(Token.Url(s)) => {
+                url = s.clone()
+                rest_start = i + 1
+                break
+            }
+            ComponentValue.Func { name, value } => {
+                if vein_core.ascii_eq_ignore_case(name, "url") {
+                    for k in 0..value.len() {
+                        if value[k] is .Preserved(Token.Str(s)) {
+                            url = s.clone()
+                            break
+                        }
+                    }
+                    rest_start = i + 1
+                    break
+                }
+                return .None
+            }
+            _ => return .None
+        }
+    }
+    if url.len() == 0 {
+        return .None
+    }
+    let media: Vec<ComponentValue> = Vec.new()
+    for i in rest_start..at.prelude.len() {
+        media.push(at.prelude[i].clone())
+    }
+    .Some(ImportRule { url, media })
+}
+
+@derive(Eq, Show)
+pub struct FontFaceRule {
+    pub family: str
+    pub src: str
+    pub weight: u16
+    pub italic: bool
+}
+
+/// Parses an `@font-face` rule into a `FontFaceRule`.
+pub fn parse_font_face_rule(at: AtRule) -> Option<FontFaceRule> {
+    if at.block is .None {
+        return .None
+    }
+    let family = ""
+    let src = ""
+    let weight: u16 = 400
+    let italic = false
+    if at.block is .Some(blk) {
+        let decls = parse_declarations_from_cvs(blk.view_of())
+        for i in 0..decls.len() {
+            let prop = vein_core.ascii_lower(decls[i].name)
+            if prop == "font-family" && decls[i].value.len() > 0 {
+                for j in 0..decls[i].value.len() {
+                    match decls[i].value[j] {
+                        ComponentValue.Preserved(Token.Str(s)) => { family = s.clone(); break }
+                        ComponentValue.Preserved(Token.Ident(s)) => { family = s.clone(); break }
+                        _ => {}
+                    }
+                }
+            } else if prop == "src" {
+                for j in 0..decls[i].value.len() {
+                    match decls[i].value[j] {
+                        ComponentValue.Preserved(Token.Url(u)) => { src = u.clone(); break }
+                        ComponentValue.Func { name, value } => {
+                            if vein_core.ascii_eq_ignore_case(name, "url") {
+                                for k in 0..value.len() {
+                                    if value[k] is .Preserved(Token.Str(u)) {
+                                        src = u.clone()
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if prop == "font-weight" && decls[i].value.len() > 0 {
+                match decls[i].value[0] {
+                    ComponentValue.Preserved(Token.Ident(s)) => {
+                        if vein_core.ascii_eq_ignore_case(s, "bold") { weight = 700 }
+                    }
+                    ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+                        weight = std.num.clamp(value.to_i32(), 1, 1000).to_u16()
+                    }
+                    _ => {}
+                }
+            } else if prop == "font-style" && decls[i].value.len() > 0 {
+                if decls[i].value[0] is .Preserved(Token.Ident(s)) {
+                    if vein_core.ascii_eq_ignore_case(s, "italic")
+                        || vein_core.ascii_eq_ignore_case(s, "oblique")
+                    {
+                        italic = true
+                    }
+                }
+            }
+        }
+    }
+    .Some(FontFaceRule { family, src, weight, italic })
+}
+
+// ============================================================================
+// `css-parsing-tests` JSON Serialization Helpers
+// ============================================================================
+
+pub fn cv_to_test_json(cv: ComponentValue) -> str {
+    match cv {
+        ComponentValue.Preserved(t) => token_to_test_json(t)
+        ComponentValue.SimpleBlock { kind, value } => {
+            let tag = match kind {
+                BlockKind.Brace => "\"{}\""
+                BlockKind.Bracket => "\"[]\""
+                BlockKind.Paren => "\"()\""
+            }
+            let out = "["
+            out.push(tag)
+            for i in 0..value.len() {
+                out.push(",")
+                out.push(cv_to_test_json(value[i]))
+            }
+            out.push("]")
+            out
+        }
+        ComponentValue.Func { name, value } => {
+            let out = "[\"function\","
+            out.push(json_escape_str(name))
+            for i in 0..value.len() {
+                out.push(",")
+                out.push(cv_to_test_json(value[i]))
+            }
+            out.push("]")
+            out
+        }
+    }
+}
+
+pub fn cvs_to_test_json(cvs: [ComponentValue]) -> str {
+    let out = "["
+    for i in 0..cvs.len() {
+        if i > 0 { out.push(",") }
+        out.push(cv_to_test_json(cvs[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn decl_to_test_json(d: Declaration) -> str {
+    let out = "[\"declaration\","
+    out.push(json_escape_str(d.name))
+    out.push(",")
+    out.push(cvs_to_test_json(d.value.view_of()))
+    out.push(",")
+    out.push(if d.important { "true" } else { "false" })
+    out.push("]")
+    out
+}
+
+pub fn rule_to_test_json(r: Rule) -> str {
+    match r {
+        Rule.At(at) => {
+            let out = "[\"at-rule\","
+            out.push(json_escape_str(at.name))
+            out.push(",")
+            out.push(cvs_to_test_json(at.prelude.view_of()))
+            out.push(",")
+            if at.block is .Some(blk) {
+                out.push(cvs_to_test_json(blk.view_of()))
+            } else {
+                out.push("null")
+            }
+            out.push("]")
+            out
+        }
+        Rule.Qualified(qr) => {
+            let out = "[\"qualified rule\","
+            out.push(cvs_to_test_json(qr.prelude.view_of()))
+            out.push(",")
+            out.push(cvs_to_test_json(qr.block.view_of()))
+            out.push("]")
+            out
+        }
+    }
+}
+
+pub fn stylesheet_to_test_json(sheet: Stylesheet) -> str {
+    let out = "["
+    for i in 0..sheet.rules.len() {
+        if i > 0 { out.push(",") }
+        out.push(rule_to_test_json(sheet.rules[i]))
+    }
+    out.push("]")
+    out
+}

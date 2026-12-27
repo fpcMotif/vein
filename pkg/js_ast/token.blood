@@ -1,0 +1,399 @@
+/// JavaScript ES2024+ token definitions, keyword metadata, and parse errors.
+namespace vein_js_ast
+
+/// Parse or lexical error with source span and 1-based line/column.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub message: str
+    pub span: vein_core.Span
+    pub line: u32
+    pub col: u32
+}
+
+pub fn ParseError.new(message: str, span: vein_core.Span, line: u32, col: u32) -> ParseError {
+    let bytes: [u8] = message
+    ParseError {
+        message: std.text.from_utf8_slice(bytes) ?? ""
+        span
+        line
+        col
+    }
+}
+
+pub fn ParseError.from_src(message: str, span: vein_core.Span, src: str) -> ParseError {
+    let (line, col) = vein_core.line_col_at(src, span.start)
+    let bytes: [u8] = message
+    ParseError {
+        message: std.text.from_utf8_slice(bytes) ?? ""
+        span
+        line
+        col
+    }
+}
+
+/// Complete ES2024+ lexical token kind.
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenKind {
+    Eof
+
+    // Identifiers & literals
+    Ident
+    PrivateIdent
+    IntLit
+    NumLit
+    BigIntLit
+    StrLit
+    RegexLit
+    TemplateNoSub
+    TemplateHead
+    TemplateMiddle
+    TemplateTail
+
+    // Reserved keywords
+    KwBreak
+    KwCase
+    KwCatch
+    KwClass
+    KwConst
+    KwContinue
+    KwDebugger
+    KwDefault
+    KwDelete
+    KwDo
+    KwElse
+    KwEnum
+    KwExport
+    KwExtends
+    KwFalse
+    KwFinally
+    KwFor
+    KwFunction
+    KwIf
+    KwImport
+    KwIn
+    KwInstanceof
+    KwNew
+    KwNull
+    KwReturn
+    KwSuper
+    KwSwitch
+    KwThis
+    KwThrow
+    KwTrue
+    KwTry
+    KwTypeof
+    KwVar
+    KwVoid
+    KwWhile
+    KwWith
+
+    // Contextual & strict-reserved keywords
+    KwLet
+    KwStatic
+    KwYield
+    KwAwait
+    KwAsync
+    KwOf
+    KwFrom
+    KwAs
+    KwGet
+    KwSet
+    KwTarget
+    KwMeta
+
+    // Delimiters & punctuators
+    LBrace
+    RBrace
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Dot
+    Spread
+    Semi
+    Comma
+    Colon
+    Question
+    QuestionDot
+    Arrow
+
+    // Operators
+    Lt
+    Gt
+    LtEq
+    GtEq
+    EqEq
+    NotEq
+    EqEqEq
+    NotEqEq
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    StarStar
+    PlusPlus
+    MinusMinus
+    Shl
+    Shr
+    UShr
+    Amp
+    Pipe
+    Caret
+    Bang
+    Tilde
+    AmpAmp
+    PipePipe
+    QuestionQuestion
+    Eq
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    StarStarEq
+    ShlEq
+    ShrEq
+    UShrEq
+    AmpEq
+    PipeEq
+    CaretEq
+    AmpAmpEq
+    PipePipeEq
+    QuestionQuestionEq
+}
+
+/// A scanned token carrying span, ASI metadata, and payload.
+pub struct Token {
+    pub kind: TokenKind
+    pub span: vein_core.Span
+    pub line_terminator_before: bool
+    pub has_escape: bool
+    pub legacy_octal: bool
+    pub atom: vein_core.AtomId
+    pub int_val: i64
+    pub num_val: f64
+    pub str_val: str
+    pub raw_val: str
+    pub cooked_valid: bool
+    /// Optional UTF-16 code units when a string/template literal contains lone surrogates (`0xD800..0xDFFF`).
+    pub utf16_units: Option<Vec<u16>>
+}
+
+pub fn Token.simple(kind: TokenKind, span: vein_core.Span, lt_before: bool) -> Token {
+    Token {
+        kind
+        span
+        line_terminator_before: lt_before
+        has_escape: false
+        legacy_octal: false
+        atom: vein_core.ATOM_EMPTY
+        int_val: 0
+        num_val: 0.0
+        str_val: ""
+        raw_val: ""
+        cooked_valid: true
+        utf16_units: .None
+    }
+}
+
+/// Returns the canonical keyword text for keyword `TokenKind`s, or `.None` for non-keywords.
+pub fn keyword_text(kind: TokenKind) -> Option<str> {
+    match kind {
+        .KwBreak => .Some("break")
+        .KwCase => .Some("case")
+        .KwCatch => .Some("catch")
+        .KwClass => .Some("class")
+        .KwConst => .Some("const")
+        .KwContinue => .Some("continue")
+        .KwDebugger => .Some("debugger")
+        .KwDefault => .Some("default")
+        .KwDelete => .Some("delete")
+        .KwDo => .Some("do")
+        .KwElse => .Some("else")
+        .KwEnum => .Some("enum")
+        .KwExport => .Some("export")
+        .KwExtends => .Some("extends")
+        .KwFalse => .Some("false")
+        .KwFinally => .Some("finally")
+        .KwFor => .Some("for")
+        .KwFunction => .Some("function")
+        .KwIf => .Some("if")
+        .KwImport => .Some("import")
+        .KwIn => .Some("in")
+        .KwInstanceof => .Some("instanceof")
+        .KwNew => .Some("new")
+        .KwNull => .Some("null")
+        .KwReturn => .Some("return")
+        .KwSuper => .Some("super")
+        .KwSwitch => .Some("switch")
+        .KwThis => .Some("this")
+        .KwThrow => .Some("throw")
+        .KwTrue => .Some("true")
+        .KwTry => .Some("try")
+        .KwTypeof => .Some("typeof")
+        .KwVar => .Some("var")
+        .KwVoid => .Some("void")
+        .KwWhile => .Some("while")
+        .KwWith => .Some("with")
+        .KwLet => .Some("let")
+        .KwStatic => .Some("static")
+        .KwYield => .Some("yield")
+        .KwAwait => .Some("await")
+        .KwAsync => .Some("async")
+        .KwOf => .Some("of")
+        .KwFrom => .Some("from")
+        .KwAs => .Some("as")
+        .KwGet => .Some("get")
+        .KwSet => .Some("set")
+        .KwTarget => .Some("target")
+        .KwMeta => .Some("meta")
+        _ => .None
+    }
+}
+
+/// Maps an unescaped identifier string to its keyword `TokenKind`, if any.
+pub fn lookup_keyword(s: str) -> Option<TokenKind> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n < 2 || n > 10 {
+        return .None
+    }
+    match bytes[0] {
+        97 => { // 'a'
+            if s == "as" { return .Some(.KwAs) }
+            if s == "async" { return .Some(.KwAsync) }
+            if s == "await" { return .Some(.KwAwait) }
+            .None
+        }
+        98 => if s == "break" { .Some(.KwBreak) } else { .None }
+        99 => { // 'c'
+            if s == "case" { return .Some(.KwCase) }
+            if s == "catch" { return .Some(.KwCatch) }
+            if s == "class" { return .Some(.KwClass) }
+            if s == "const" { return .Some(.KwConst) }
+            if s == "continue" { return .Some(.KwContinue) }
+            .None
+        }
+        100 => { // 'd'
+            if s == "debugger" { return .Some(.KwDebugger) }
+            if s == "default" { return .Some(.KwDefault) }
+            if s == "delete" { return .Some(.KwDelete) }
+            if s == "do" { return .Some(.KwDo) }
+            .None
+        }
+        101 => { // 'e'
+            if s == "else" { return .Some(.KwElse) }
+            if s == "enum" { return .Some(.KwEnum) }
+            if s == "export" { return .Some(.KwExport) }
+            if s == "extends" { return .Some(.KwExtends) }
+            .None
+        }
+        102 => { // 'f'
+            if s == "false" { return .Some(.KwFalse) }
+            if s == "finally" { return .Some(.KwFinally) }
+            if s == "for" { return .Some(.KwFor) }
+            if s == "from" { return .Some(.KwFrom) }
+            if s == "function" { return .Some(.KwFunction) }
+            .None
+        }
+        103 => if s == "get" { .Some(.KwGet) } else { .None }
+        105 => { // 'i'
+            if s == "if" { return .Some(.KwIf) }
+            if s == "import" { return .Some(.KwImport) }
+            if s == "in" { return .Some(.KwIn) }
+            if s == "instanceof" { return .Some(.KwInstanceof) }
+            .None
+        }
+        108 => if s == "let" { .Some(.KwLet) } else { .None }
+        109 => if s == "meta" { .Some(.KwMeta) } else { .None }
+        110 => { // 'n'
+            if s == "new" { return .Some(.KwNew) }
+            if s == "null" { return .Some(.KwNull) }
+            .None
+        }
+        111 => if s == "of" { .Some(.KwOf) } else { .None }
+        114 => if s == "return" { .Some(.KwReturn) } else { .None }
+        115 => { // 's'
+            if s == "set" { return .Some(.KwSet) }
+            if s == "static" { return .Some(.KwStatic) }
+            if s == "super" { return .Some(.KwSuper) }
+            if s == "switch" { return .Some(.KwSwitch) }
+            .None
+        }
+        116 => { // 't'
+            if s == "target" { return .Some(.KwTarget) }
+            if s == "this" { return .Some(.KwThis) }
+            if s == "throw" { return .Some(.KwThrow) }
+            if s == "true" { return .Some(.KwTrue) }
+            if s == "try" { return .Some(.KwTry) }
+            if s == "typeof" { return .Some(.KwTypeof) }
+            .None
+        }
+        118 => { // 'v'
+            if s == "var" { return .Some(.KwVar) }
+            if s == "void" { return .Some(.KwVoid) }
+            .None
+        }
+        119 => { // 'w'
+            if s == "while" { return .Some(.KwWhile) }
+            if s == "with" { return .Some(.KwWith) }
+            .None
+        }
+        121 => if s == "yield" { .Some(.KwYield) } else { .None }
+        _ => .None
+    }
+}
+
+/// True if `kind` is an unconditionally reserved ES2024 keyword (never a BindingIdentifier).
+pub fn is_reserved_keyword(kind: TokenKind) -> bool {
+    match kind {
+        .KwBreak | .KwCase | .KwCatch | .KwClass | .KwConst | .KwContinue
+        | .KwDebugger | .KwDefault | .KwDelete | .KwDo | .KwElse | .KwEnum
+        | .KwExport | .KwExtends | .KwFalse | .KwFinally | .KwFor | .KwFunction
+        | .KwIf | .KwImport | .KwIn | .KwInstanceof | .KwNew | .KwNull
+        | .KwReturn | .KwSuper | .KwSwitch | .KwThis | .KwThrow | .KwTrue
+        | .KwTry | .KwTypeof | .KwVar | .KwVoid | .KwWhile | .KwWith => true
+        _ => false
+    }
+}
+
+/// True if `s` is an unconditionally reserved word (used for escaped-keyword checks).
+pub fn is_reserved_word_str(s: str) -> bool {
+    if lookup_keyword(s) is .Some(k) {
+        is_reserved_keyword(k)
+    } else {
+        false
+    }
+}
+
+/// True if `s` is a strict-mode future reserved word (`implements`, `interface`, `let`, `package`, `private`, `protected`, `public`, `static`, `yield`).
+pub fn is_strict_reserved_word(s: str) -> bool {
+    s == "implements"
+        || s == "interface"
+        || s == "let"
+        || s == "package"
+        || s == "private"
+        || s == "protected"
+        || s == "public"
+        || s == "static"
+        || s == "yield"
+}
+
+/// True if `kind` can appear as an `IdentifierName` (property name, member access, export name).
+pub fn is_ident_name_kind(kind: TokenKind) -> bool {
+    if kind == .Ident {
+        return true
+    }
+    keyword_text(kind) is .Some(_)
+}
+
+/// True if `kind` is an assignment operator token (`=`, `+=`, `??=`, etc.).
+pub fn is_assign_op_kind(kind: TokenKind) -> bool {
+    match kind {
+        .Eq | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq | .StarStarEq
+        | .ShlEq | .ShrEq | .UShrEq | .AmpEq | .PipeEq | .CaretEq
+        | .AmpAmpEq | .PipePipeEq | .QuestionQuestionEq => true
+        _ => false
+    }
+}

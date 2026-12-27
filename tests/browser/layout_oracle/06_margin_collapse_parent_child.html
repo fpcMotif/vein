@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Parent-child margin collapse vs border/padding/BFC blocking</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .p1 { margin-top: 20px; }
+        .c1 { margin-top: 40px; height: 30px; }
+        .p2 { margin-top: 20px; padding-top: 1px; }
+        .c2 { margin-top: 40px; height: 30px; }
+        .p3 { margin-top: 20px; border-top: 2px solid #000; }
+        .c3 { margin-top: 40px; height: 30px; }
+        .p4 { margin-top: 20px; overflow: hidden; }
+        .c4 { margin-top: 40px; height: 30px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="p1" data-t="p1"><div class="c1" data-t="c1"></div></div>
+        <div class="p2" data-t="p2"><div class="c2" data-t="c2"></div></div>
+        <div class="p3" data-t="p3"><div class="c3" data-t="c3"></div></div>
+        <div class="p4" data-t="p4"><div class="c4" data-t="c4"></div></div>
+        
+</body>
+</html>

@@ -1,0 +1,14 @@
+PASS: initial length
+PASS: contains a
+PASS: contains z
+PASS: dedup add
+PASS: className sync
+PASS: after remove
+PASS: toggle off
+PASS: toggle on
+PASS: toggle force true
+PASS: toggle force false
+PASS: replace true
+PASS: replace missing
+PASS: final class
+DONE

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Script Execution Order</title></head>
+<body>
+<div id="first">1</div>
+<script>
+const log = [];
+log.push("s1:first=" + !!document.getElementById("first") + ":second=" + !!document.getElementById("second"));
+document.addEventListener("DOMContentLoaded", () => {
+  log.push("DCL:" + document.readyState);
+});
+window.addEventListener("load", () => {
+  log.push("load:" + document.readyState);
+  const expected = "s1:first=true:second=false,s2:second=true,DCL:interactive,load:complete";
+  if (log.join(",") === expected) {
+    console.log("PASS: script and lifecycle order");
+  } else {
+    console.log("FAIL: script and lifecycle order got=" + log.join(","));
+  }
+  console.log("DONE");
+});
+</script>
+<div id="second">2</div>
+<script>
+log.push("s2:second=" + !!document.getElementById("second"));
+</script>
+</body>
+</html>

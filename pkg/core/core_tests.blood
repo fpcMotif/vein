@@ -1,0 +1,302 @@
+namespace vein_core
+
+test "atom table preinterned constants match exact indices" {
+    let atoms = AtomTable.new()
+    assert atoms.len() == PREINTERNED_ATOM_COUNT
+    assert atoms.get(ATOM_EMPTY) == ""
+    assert atoms.intern("") == ATOM_EMPTY
+    assert atoms.intern("length") == ATOM_LENGTH
+    assert atoms.intern("prototype") == ATOM_PROTOTYPE
+    assert atoms.intern("constructor") == ATOM_CONSTRUCTOR
+    assert atoms.intern("toString") == ATOM_TO_STRING
+    assert atoms.intern("valueOf") == ATOM_VALUE_OF
+    assert atoms.intern("then") == ATOM_THEN
+    assert atoms.intern("next") == ATOM_NEXT
+    assert atoms.intern("value") == ATOM_VALUE
+    assert atoms.intern("done") == ATOM_DONE
+    assert atoms.intern("message") == ATOM_MESSAGE
+    assert atoms.intern("name") == ATOM_NAME
+    assert atoms.intern("stack") == ATOM_STACK
+    assert atoms.intern("exports") == ATOM_EXPORTS
+    assert atoms.intern("default") == ATOM_DEFAULT
+    assert atoms.intern("__proto__") == ATOM_PROTO
+    assert atoms.intern("arguments") == ATOM_ARGUMENTS
+    assert atoms.intern("caller") == ATOM_CALLER
+    assert atoms.intern("callee") == ATOM_CALLEE
+    assert atoms.intern("eval") == ATOM_EVAL
+    assert atoms.intern("undefined") == ATOM_UNDEFINED
+    assert atoms.intern("null") == ATOM_NULL
+    assert atoms.intern("true") == ATOM_TRUE
+    assert atoms.intern("false") == ATOM_FALSE
+    assert atoms.intern("NaN") == ATOM_NAN
+    assert atoms.intern("Infinity") == ATOM_INFINITY
+    assert atoms.intern("html") == ATOM_HTML
+    assert atoms.intern("head") == ATOM_HEAD
+    assert atoms.intern("body") == ATOM_BODY
+    assert atoms.intern("div") == ATOM_DIV
+    assert atoms.intern("span") == ATOM_SPAN
+    assert atoms.intern("p") == ATOM_P
+    assert atoms.intern("a") == ATOM_A
+    assert atoms.intern("script") == ATOM_SCRIPT
+    assert atoms.intern("style") == ATOM_STYLE
+    assert atoms.intern("link") == ATOM_LINK
+    assert atoms.intern("meta") == ATOM_META
+    assert atoms.intern("title") == ATOM_TITLE
+    assert atoms.intern("img") == ATOM_IMG
+    assert atoms.intern("table") == ATOM_TABLE
+    assert atoms.intern("tr") == ATOM_TR
+    assert atoms.intern("td") == ATOM_TD
+    assert atoms.intern("th") == ATOM_TH
+    assert atoms.intern("ul") == ATOM_UL
+    assert atoms.intern("ol") == ATOM_OL
+    assert atoms.intern("li") == ATOM_LI
+    assert atoms.intern("h1") == ATOM_H1
+    assert atoms.intern("h6") == ATOM_H6
+    assert atoms.intern("br") == ATOM_BR
+    assert atoms.intern("hr") == ATOM_HR
+    assert atoms.intern("input") == ATOM_INPUT
+    assert atoms.intern("button") == ATOM_BUTTON
+    assert atoms.intern("form") == ATOM_FORM
+    assert atoms.intern("template") == ATOM_TEMPLATE
+    assert atoms.intern("svg") == ATOM_SVG
+    assert atoms.intern("math") == ATOM_MATH
+    assert atoms.intern("id") == ATOM_ID
+    assert atoms.intern("class") == ATOM_CLASS
+    assert atoms.intern("href") == ATOM_HREF
+    assert atoms.intern("src") == ATOM_SRC
+    assert atoms.intern("type") == ATOM_TYPE
+    assert atoms.intern("rel") == ATOM_REL
+    assert atoms.intern("width") == ATOM_WIDTH
+    assert atoms.intern("height") == ATOM_HEIGHT
+    assert atoms.intern("alt") == ATOM_ALT
+    assert atoms.intern("hidden") == ATOM_HIDDEN
+    assert atoms.len() == PREINTERNED_ATOM_COUNT
+}
+
+test "atom table dynamic intern lookup and ascii lower" {
+    let atoms = AtomTable.new()
+    assert atoms.lookup("custom-widget") is .None
+    let a1 = atoms.intern("custom-widget")
+    let a2 = atoms.intern("custom-widget")
+    assert a1 == a2
+    assert atoms.lookup("custom-widget") == .Some(a1)
+    assert atoms.get(a1) == "custom-widget"
+    assert atoms.get_opt(a1) is .Some(v) && v == "custom-widget"
+    assert atoms.get_opt(AtomId { raw: 999999 }) is .None
+    assert atoms.intern_ascii_lower("DIV") == ATOM_DIV
+    assert atoms.intern_ascii_lower("Custom-Widget") == a1
+    let full = "prefix:custom-widget:suffix"
+    let slice: view str = full[7..20]
+    assert atoms.lookup(slice) == .Some(a1)
+    assert atoms.intern(slice) == a1
+    assert ascii_eq_ignore_case(slice, "CUSTOM-WIDGET")
+}
+
+test "property: atom interning is idempotent and round-trips" (seed: u64, mut t: std.Tape) {
+    let atoms = AtomTable.new()
+    let n = t.pick(24)
+    let ids: Vec<AtomId> = []
+    let names: Vec<str> = []
+    for i in 0..n {
+        let k = t.pick(12)
+        let s = "sym_$k"
+        let id = atoms.intern(s)
+        assert atoms.intern(s) == id
+        assert atoms.get(id) == s
+        assert atoms.lookup(s) == .Some(id)
+        ids.push(id)
+        names.push(s)
+    }
+    for i in 0..ids.len() {
+        assert atoms.get(ids[i]) == names[i]
+    }
+}
+
+test "span diagnostic and line_col_at" {
+    let s1 = Span.new(2, 5)
+    let s2 = Span.new(4, 10)
+    assert s1.len() == 3
+    assert !s1.is_empty()
+    assert Span.empty(7).is_empty()
+    let m = Span.merge(s1, s2)
+    assert m.start == 2 && m.end == 10
+
+    let src = "abc\ndef\r\nghi\rjkl"
+    assert line_col_at(src, 0) == (1, 1)
+    assert line_col_at(src, 3) == (1, 4)
+    assert line_col_at(src, 4) == (2, 1)
+    assert line_col_at(src, 7) == (2, 4)
+    assert line_col_at(src, 9) == (3, 1)
+    assert line_col_at(src, 13) == (4, 1)
+    assert line_col_at(src, 999) == (4, 4)
+
+    let diag = Diagnostic.from_src("unexpected token", Span.new(9, 12), src)
+    assert diag.line == 3 && diag.col == 1
+    assert diag.message == "unexpected token"
+}
+
+test "color geometry rect edges size" {
+    let c = Color.rgba(0x11, 0x22, 0x33, 0xff)
+    assert c.is_opaque()
+    assert !c.is_transparent()
+    assert c.to_u32_abgr() == 0xff332211u32
+    assert c.to_u32_argb() == 0xff112233u32
+    assert Color.from_u32_rgba(0x112233ffu32) == c
+    assert Color.transparent().is_transparent()
+    assert Color.black() == Color.rgb(0, 0, 0)
+    assert Color.white() == Color.rgb(255, 255, 255)
+
+    // 50% red over opaque white -> ~(255, 128, 128, 255)
+    let blended = Color.rgba(255, 0, 0, 128).blend_over(Color.white())
+    assert blended.a == 255
+    assert blended.r == 255
+    assert blended.g >= 126 && blended.g <= 128
+    assert blended.b >= 126 && blended.b <= 128
+
+    let sz = Size.new(100.0, 50.0)
+    assert sz.w == 100.0 && sz.h == 50.0
+    let e = Edges.new(10.0, 20.0, 30.0, 40.0)
+    assert e.horizontal() == 60.0 && e.vertical() == 40.0
+
+    let r1 = Rect.new(10.0, 20.0, 100.0, 50.0)
+    assert r1.right() == 110.0 && r1.bottom() == 70.0
+    assert r1.contains(10.0, 20.0)
+    assert !r1.contains(110.0, 20.0)
+    let r2 = Rect.new(50.0, 40.0, 100.0, 50.0)
+    let inter = Rect.intersect(r1, r2)
+    assert inter == Rect.new(50.0, 40.0, 60.0, 30.0)
+    let uni = Rect.union_rect(r1, r2)
+    assert uni == Rect.new(10.0, 20.0, 140.0, 70.0)
+    let inner = r1.inset(Edges.all(5.0))
+    assert inner == Rect.new(15.0, 25.0, 90.0, 40.0)
+    assert inner.outset(Edges.all(5.0)) == r1
+}
+
+test "ascii case helpers" {
+    assert ascii_lower("HeLLo-123_World!") == "hello-123_world!"
+    assert ascii_upper("HeLLo-123_World!") == "HELLO-123_WORLD!"
+    assert ascii_lower("already_lower") == "already_lower"
+    assert ascii_eq_ignore_case("Content-Type", "content-type")
+    assert !ascii_eq_ignore_case("Content-Type", "content-length")
+    assert ascii_lower("Café") == "café"
+}
+
+test "base64 rfc4648 vectors and errors" {
+    assert base64_encode([]) == ""
+    assert base64_encode(std.bytes.of_str("f").view_of()) == "Zg=="
+    assert base64_encode(std.bytes.of_str("fo").view_of()) == "Zm8="
+    assert base64_encode(std.bytes.of_str("foo").view_of()) == "Zm9v"
+    assert base64_encode(std.bytes.of_str("foob").view_of()) == "Zm9vYg=="
+    assert base64_encode(std.bytes.of_str("fooba").view_of()) == "Zm9vYmE="
+    assert base64_encode(std.bytes.of_str("foobar").view_of()) == "Zm9vYmFy"
+
+    let d1 = base64_decode("Zm9v YmFy\n")?
+    assert std.text.from_utf8(d1)? == "foobar"
+    let d2 = base64_decode("Zm9vYg")?
+    assert std.text.from_utf8(d2)? == "foob"
+    assert (try base64_decode("A")).is_err()
+    assert (try base64_decode("Zm9v!")).is_err()
+}
+
+test "property: base64 round-trip" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(64)
+    let data: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0..n {
+        data.push(t.pick(256).to_u8())
+    }
+    let enc = base64_encode(data.view_of())
+    let dec = base64_decode(enc)?
+    assert std.bytes.eq(data.view_of(), dec.view_of())
+}
+
+test "hex encode decode and property round-trip" (seed: u64, mut t: std.Tape) {
+    let v = hex_decode("deadBEEF00ff")?
+    assert hex_encode(v.view_of()) == "deadbeef00ff"
+    assert (try hex_decode("abc")).is_err()
+    assert (try hex_decode("zz")).is_err()
+
+    let n = t.pick(48)
+    let data: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0..n {
+        data.push(t.pick(256).to_u8())
+    }
+    let enc = hex_encode(data.view_of())
+    let dec = hex_decode(enc)?
+    assert std.bytes.eq(data.view_of(), dec.view_of())
+}
+
+test "crc32 standard and png iend vectors" {
+    assert crc32([]) == 0u32
+    assert crc32(std.bytes.of_str("123456789").view_of()) == 0xcbf4_3926u32
+    // Incremental update equals one-shot
+    let c1 = crc32_update(0u32, std.bytes.of_str("1234").view_of())
+    let c2 = crc32_update(c1, std.bytes.of_str("56789").view_of())
+    assert c2 == 0xcbf4_3926u32
+    // PNG IEND chunk CRC
+    assert crc32(std.bytes.of_str("IEND").view_of()) == 0xae42_6082u32
+}
+
+test "url parse resolve_relative to_str file data query" {
+    let u = Url.parse("HTTPS://Example.COM:8443/a/b/../c/index.html?x=1&name=hello+world%21#top")?
+    assert u.scheme == "https"
+    assert u.host == "example.com"
+    assert u.port == .Some(8443u16)
+    assert u.path == "/a/c/index.html"
+    assert u.query == .Some("x=1&name=hello+world%21")
+    assert u.fragment == .Some("top")
+    assert u.is_http()
+    assert !u.is_file()
+    assert !u.is_data()
+    assert u.to_str() == "https://example.com:8443/a/c/index.html?x=1&name=hello+world%21#top"
+
+    let params = u.parse_query_params()
+    assert params.len() == 2
+    assert params[0] == QueryParam { key: "x", value: "1" }
+    assert params[1] == QueryParam { key: "name", value: "hello world!" }
+
+    // Relative resolution
+    let r1 = u.resolve_relative("style.css")?
+    assert r1.to_str() == "https://example.com:8443/a/c/style.css"
+    let r2 = u.resolve_relative("../img/logo.png?v=2")?
+    assert r2.to_str() == "https://example.com:8443/a/img/logo.png?v=2"
+    let r3 = u.resolve_relative("/root.js")?
+    assert r3.to_str() == "https://example.com:8443/root.js"
+    let r4 = u.resolve_relative("//cdn.example.net/app.js")?
+    assert r4.to_str() == "https://cdn.example.net/app.js"
+    let r5 = u.resolve_relative("#section2")?
+    assert r5.fragment == .Some("section2")
+    assert r5.path == "/a/c/index.html"
+    let r6 = u.resolve_relative("?page=3")?
+    assert r6.query == .Some("page=3")
+    assert r6.fragment is .None
+
+    // IPv6 host
+    let v6 = Url.parse("http://[::1]:3000/api")?
+    assert v6.host == "[::1]"
+    assert v6.port == .Some(3000u16)
+    assert v6.path == "/api"
+
+    // file:// URL
+    let f = Url.parse("file:///tmp/hello%20world/index.html")?
+    assert f.is_file()
+    assert f.file_path() == .Some("/tmp/hello world/index.html")
+
+    // data: URLs (base64 and percent-encoded)
+    let d_b64 = Url.parse("data:text/html;base64,PGgxPkhpPC9oMT4=")?
+    assert d_b64.is_data()
+    let parsed_b64 = d_b64.parse_data_url()?
+    assert parsed_b64.mime_type == "text/html"
+    assert parsed_b64.is_base64
+    assert std.text.from_utf8(parsed_b64.data)? == "<h1>Hi</h1>"
+
+    let d_plain = Url.parse("data:,Hello%2C%20Vein%21")?
+    let parsed_plain = d_plain.parse_data_url()?
+    assert parsed_plain.mime_type == "text/plain;charset=US-ASCII"
+    assert !parsed_plain.is_base64
+    assert std.text.from_utf8(parsed_plain.data)? == "Hello, Vein!"
+
+    // Invalid URLs
+    assert (try Url.parse("")).is_err()
+    assert (try Url.parse("no-scheme-here")).is_err()
+    assert (try Url.parse("http://example.com:99999/")).is_err()
+}

@@ -1,0 +1,2670 @@
+/// ComputedStyle, CSS property types, shorthand expansion, length & `calc()`
+/// evaluation, CSS custom property `var()` substitution with cycle detection,
+/// and property application (`initial`, `inherit`, `unset`, `revert`).
+namespace vein_css
+
+// ============================================================================
+// Core Layout, Box, Flexbox, Grid, Visual & Typography Enums
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Display {
+    Block
+    Inline
+    InlineBlock
+    Flex
+    InlineFlex
+    Grid
+    InlineGrid
+    Table
+    TableRow
+    TableCell
+    TableRowGroup
+    TableHeaderGroup
+    TableFooterGroup
+    TableCaption
+    ListItem
+    None
+    Contents
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Position {
+    Static
+    Relative
+    Absolute
+    Fixed
+    Sticky
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Float {
+    None
+    Left
+    Right
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Clear {
+    None
+    Left
+    Right
+    Both
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ZIndex {
+    Auto
+    Int(i32)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Overflow {
+    Visible
+    Hidden
+    Scroll
+    Auto
+    Clip
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Visibility {
+    Visible
+    Hidden
+    Collapse
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BoxSizing {
+    ContentBox
+    BorderBox
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BorderStyle {
+    None
+    Hidden
+    Solid
+    Dashed
+    Dotted
+    Double
+    Groove
+    Ridge
+    Inset
+    Outset
+}
+
+@derive(Copy, Eq, Show)
+pub enum LengthVal {
+    Auto
+    Px(f32)
+    Percent(f32)
+    Calc { px: f32, percent: f32 }
+    MinContent
+    MaxContent
+    FitContent
+    NoneVal
+}
+
+/// Resolves a `LengthVal` against a percentage reference base in px.
+/// Returns `fallback` for `Auto` / intrinsic keywords / `NoneVal`.
+@inline
+pub fn LengthVal.resolve_or(lv: LengthVal, ref_px: f32, fallback: f32) -> f32 {
+    match lv {
+        LengthVal.Px(px) => px
+        LengthVal.Percent(pct) => (pct / 100.0) * ref_px
+        LengthVal.Calc { px, percent } => px + (percent / 100.0) * ref_px
+        _ => fallback
+    }
+}
+
+/// Resolves a `LengthVal` if definite (`Px`, `Percent`, `Calc`), else `.None`.
+@inline
+pub fn LengthVal.resolve_opt(lv: LengthVal, ref_px: f32) -> Option<f32> {
+    match lv {
+        LengthVal.Px(px) => .Some(px)
+        LengthVal.Percent(pct) => .Some((pct / 100.0) * ref_px)
+        LengthVal.Calc { px, percent } => .Some(px + (percent / 100.0) * ref_px)
+        _ => .None
+    }
+}
+
+@inline
+pub fn LengthVal.is_auto(lv: LengthVal) -> bool {
+    lv is .Auto
+}
+
+@derive(Copy, Eq, Show)
+pub struct EdgeLengths {
+    pub top: LengthVal
+    pub right: LengthVal
+    pub bottom: LengthVal
+    pub left: LengthVal
+}
+
+pub fn EdgeLengths.zero() -> EdgeLengths {
+    EdgeLengths {
+        top: LengthVal.Px(0.0)
+        right: LengthVal.Px(0.0)
+        bottom: LengthVal.Px(0.0)
+        left: LengthVal.Px(0.0)
+    }
+}
+
+pub fn EdgeLengths.all(v: LengthVal) -> EdgeLengths {
+    EdgeLengths { top: v, right: v, bottom: v, left: v }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EdgeBorderStyle {
+    pub top: BorderStyle
+    pub right: BorderStyle
+    pub bottom: BorderStyle
+    pub left: BorderStyle
+}
+
+pub fn EdgeBorderStyle.none() -> EdgeBorderStyle {
+    EdgeBorderStyle {
+        top: BorderStyle.None
+        right: BorderStyle.None
+        bottom: BorderStyle.None
+        left: BorderStyle.None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EdgeColor {
+    pub top: vein_core.Color
+    pub right: vein_core.Color
+    pub bottom: vein_core.Color
+    pub left: vein_core.Color
+}
+
+pub fn EdgeColor.all(c: vein_core.Color) -> EdgeColor {
+    EdgeColor { top: c, right: c, bottom: c, left: c }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CornerRadii {
+    pub top_left: f32
+    pub top_right: f32
+    pub bottom_right: f32
+    pub bottom_left: f32
+}
+
+pub fn CornerRadii.zero() -> CornerRadii {
+    CornerRadii { top_left: 0.0, top_right: 0.0, bottom_right: 0.0, bottom_left: 0.0 }
+}
+
+// Flexbox enums
+@derive(Copy, Eq, Hash, Show)
+pub enum FlexDirection {
+    Row
+    RowReverse
+    Column
+    ColumnReverse
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FlexWrap {
+    NoWrap
+    Wrap
+    WrapReverse
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum JustifyContent {
+    FlexStart
+    FlexEnd
+    Center
+    SpaceBetween
+    SpaceAround
+    SpaceEvenly
+    Start
+    End
+    Stretch
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AlignItems {
+    Stretch
+    FlexStart
+    FlexEnd
+    Center
+    Baseline
+    Start
+    End
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AlignSelf {
+    Auto
+    Stretch
+    FlexStart
+    FlexEnd
+    Center
+    Baseline
+    Start
+    End
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AlignContent {
+    Stretch
+    FlexStart
+    FlexEnd
+    Center
+    SpaceBetween
+    SpaceAround
+    SpaceEvenly
+    Start
+    End
+}
+
+// Grid enums
+@derive(Copy, Eq, Show)
+pub enum GridTrackSize {
+    Px(f32)
+    Percent(f32)
+    Fr(f32)
+    Auto
+    MinContent
+    MaxContent
+    MinMax { min_px: f32, max_val: f32, max_is_fr: bool, max_is_percent: bool, max_is_auto: bool }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GridAutoFlow {
+    Row
+    Column
+    RowDense
+    ColumnDense
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GridLine {
+    Auto
+    Line(i32)
+    Span(i32)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BorderCollapse {
+    Separate
+    Collapse
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TableLayout {
+    Auto
+    Fixed
+}
+
+// Typography & Visual enums
+@derive(Copy, Eq, Hash, Show)
+pub enum FontStyle {
+    Normal
+    Italic
+    Oblique
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineHeight {
+    Normal
+    Number(f32)
+    Px(f32)
+}
+
+@inline
+pub fn LineHeight.resolve(lh: LineHeight, font_size: f32) -> f32 {
+    match lh {
+        LineHeight.Normal => font_size * 1.2
+        LineHeight.Number(n) => font_size * n
+        LineHeight.Px(px) => px
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TextAlign {
+    Start
+    End
+    Left
+    Right
+    Center
+    Justify
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TextDecoration {
+    None
+    Underline
+    Overline
+    LineThrough
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WhiteSpace {
+    Normal
+    NoWrap
+    Pre
+    PreWrap
+    PreLine
+    BreakSpaces
+}
+
+@derive(Copy, Eq, Show)
+pub enum VerticalAlign {
+    Baseline
+    Sub
+    Super
+    TextTop
+    TextBottom
+    Middle
+    Top
+    Bottom
+    Px(f32)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ListStyleType {
+    Disc
+    Circle
+    Square
+    Decimal
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoxShadow {
+    pub offset_x: f32
+    pub offset_y: f32
+    pub blur_radius: f32
+    pub spread_radius: f32
+    pub color: vein_core.Color
+    pub inset: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradientStop {
+    pub color: vein_core.Color
+    pub position: Option<f32>
+}
+
+@derive(Eq, Show)
+pub struct LinearGradient {
+    pub angle_deg: f32
+    pub stops: Vec<GradientStop>
+}
+
+// ============================================================================
+// ComputedStyle
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ComputedStyle {
+    // Display, positioning, visibility
+    pub display: Display
+    pub position: Position
+    pub float_mode: Float
+    pub clear: Clear
+    pub z_index: ZIndex
+    pub overflow_x: Overflow
+    pub overflow_y: Overflow
+    pub visibility: Visibility
+    pub opacity: f32
+    pub box_sizing: BoxSizing
+
+    // Box dimensions & spacing
+    pub width: LengthVal
+    pub height: LengthVal
+    pub min_width: LengthVal
+    pub max_width: LengthVal
+    pub min_height: LengthVal
+    pub max_height: LengthVal
+    pub margin: EdgeLengths
+    pub padding: EdgeLengths
+    pub border_width: vein_core.Edges
+    pub border_style: EdgeBorderStyle
+    pub border_color: EdgeColor
+    pub border_radius: CornerRadii
+    pub top: LengthVal
+    pub right: LengthVal
+    pub bottom: LengthVal
+    pub left: LengthVal
+
+    // Flexbox
+    pub flex_direction: FlexDirection
+    pub flex_wrap: FlexWrap
+    pub justify_content: JustifyContent
+    pub align_items: AlignItems
+    pub align_self: AlignSelf
+    pub align_content: AlignContent
+    pub flex_grow: f32
+    pub flex_shrink: f32
+    pub flex_basis: LengthVal
+    pub order: i32
+    pub row_gap: LengthVal
+    pub column_gap: LengthVal
+
+    // Grid & Table
+    pub grid_template_columns: Vec<GridTrackSize>
+    pub grid_template_rows: Vec<GridTrackSize>
+    pub grid_template_areas: Vec<Vec<str>>
+    pub grid_auto_rows: Vec<GridTrackSize>
+    pub grid_auto_columns: Vec<GridTrackSize>
+    pub grid_auto_flow: GridAutoFlow
+    pub grid_area: Option<str>
+    pub grid_column_start: GridLine
+    pub grid_column_end: GridLine
+    pub grid_row_start: GridLine
+    pub grid_row_end: GridLine
+    pub justify_items: AlignItems
+    pub justify_self: AlignSelf
+    pub border_collapse: BorderCollapse
+    pub table_layout: TableLayout
+
+    // Visual & Typography
+    pub color: vein_core.Color
+    pub background_color: vein_core.Color
+    pub font_size: f32
+    pub font_weight: u16
+    pub font_style: FontStyle
+    pub font_family: Vec<str>
+    pub line_height: LineHeight
+    pub text_align: TextAlign
+    pub text_decoration: TextDecoration
+    pub white_space: WhiteSpace
+    pub letter_spacing: f32
+    pub vertical_align: VerticalAlign
+    pub list_style_type: ListStyleType
+    pub box_shadows: Vec<BoxShadow>
+    pub background_gradient: Option<LinearGradient>
+    pub content: Option<str>
+}
+
+/// Returns the CSS initial `ComputedStyle` (used for the root element before cascade).
+pub fn ComputedStyle.initial() -> ComputedStyle {
+    let default_families: Vec<str> = Vec.new()
+    default_families.push("sans-serif")
+    ComputedStyle {
+        display: Display.Inline
+        position: Position.Static
+        float_mode: Float.None
+        clear: Clear.None
+        z_index: ZIndex.Auto
+        overflow_x: Overflow.Visible
+        overflow_y: Overflow.Visible
+        visibility: Visibility.Visible
+        opacity: 1.0
+        box_sizing: BoxSizing.ContentBox
+
+        width: LengthVal.Auto
+        height: LengthVal.Auto
+        min_width: LengthVal.Auto
+        max_width: LengthVal.NoneVal
+        min_height: LengthVal.Auto
+        max_height: LengthVal.NoneVal
+        margin: EdgeLengths.zero()
+        padding: EdgeLengths.zero()
+        border_width: vein_core.Edges.zero()
+        border_style: EdgeBorderStyle.none()
+        border_color: EdgeColor.all(vein_core.Color.black())
+        border_radius: CornerRadii.zero()
+        top: LengthVal.Auto
+        right: LengthVal.Auto
+        bottom: LengthVal.Auto
+        left: LengthVal.Auto
+
+        flex_direction: FlexDirection.Row
+        flex_wrap: FlexWrap.NoWrap
+        justify_content: JustifyContent.FlexStart
+        align_items: AlignItems.Stretch
+        align_self: AlignSelf.Auto
+        align_content: AlignContent.Stretch
+        flex_grow: 0.0
+        flex_shrink: 1.0
+        flex_basis: LengthVal.Auto
+        order: 0
+        row_gap: LengthVal.Px(0.0)
+        column_gap: LengthVal.Px(0.0)
+
+        grid_template_columns: Vec.new()
+        grid_template_rows: Vec.new()
+        grid_template_areas: Vec.new()
+        grid_auto_rows: Vec.new()
+        grid_auto_columns: Vec.new()
+        grid_auto_flow: GridAutoFlow.Row
+        grid_area: .None
+        grid_column_start: GridLine.Auto
+        grid_column_end: GridLine.Auto
+        grid_row_start: GridLine.Auto
+        grid_row_end: GridLine.Auto
+        justify_items: AlignItems.Stretch
+        justify_self: AlignSelf.Auto
+        border_collapse: BorderCollapse.Separate
+        table_layout: TableLayout.Auto
+
+        color: vein_core.Color.black()
+        background_color: vein_core.Color.transparent()
+        font_size: 16.0
+        font_weight: 400
+        font_style: FontStyle.Normal
+        font_family: default_families
+        line_height: LineHeight.Normal
+        text_align: TextAlign.Start
+        text_decoration: TextDecoration.None
+        white_space: WhiteSpace.Normal
+        letter_spacing: 0.0
+        vertical_align: VerticalAlign.Baseline
+        list_style_type: ListStyleType.Disc
+        box_shadows: Vec.new()
+        background_gradient: .None
+        content: .None
+    }
+}
+
+/// Creates a child's starting `ComputedStyle` by inheriting CSS-inherited properties
+/// from `parent` and resetting non-inherited properties to their CSS initial values.
+pub fn ComputedStyle.inherit_from(parent: ComputedStyle) -> ComputedStyle {
+    let s = ComputedStyle.initial()
+    s.color = parent.color
+    s.border_color = EdgeColor.all(parent.color)
+    s.font_size = parent.font_size
+    s.font_weight = parent.font_weight
+    s.font_style = parent.font_style
+    s.font_family = parent.font_family.clone()
+    s.line_height = parent.line_height
+    s.text_align = parent.text_align
+    s.white_space = parent.white_space
+    s.letter_spacing = parent.letter_spacing
+    s.visibility = parent.visibility
+    s.list_style_type = parent.list_style_type
+    s.border_collapse = parent.border_collapse
+    s
+}
+
+/// Computes effective border widths (0px on any side whose border-style is `None` or `Hidden`).
+pub fn ComputedStyle.used_border_width(s: ComputedStyle) -> vein_core.Edges {
+    let t = if (s.border_style.top is .None) || (s.border_style.top is .Hidden) { 0.0 } else { s.border_width.top }
+    let r = if (s.border_style.right is .None) || (s.border_style.right is .Hidden) { 0.0 } else { s.border_width.right }
+    let b = if (s.border_style.bottom is .None) || (s.border_style.bottom is .Hidden) { 0.0 } else { s.border_width.bottom }
+    let l = if (s.border_style.left is .None) || (s.border_style.left is .Hidden) { 0.0 } else { s.border_width.left }
+    vein_core.Edges { top: t, right: r, bottom: b, left: l }
+}
+
+// ============================================================================
+// Length Unit Resolution & Recursive `calc()` / `min()` / `max()` / `clamp()`
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct LengthContext {
+    pub font_size: f32
+    pub root_font_size: f32
+    pub viewport_width: f32
+    pub viewport_height: f32
+}
+
+pub fn LengthContext.default() -> LengthContext {
+    LengthContext {
+        font_size: 16.0
+        root_font_size: 16.0
+        viewport_width: 1280.0
+        viewport_height: 800.0
+    }
+}
+
+/// Resolves a CSS length dimension `(value, unit)` to CSS pixels.
+pub fn resolve_length_unit(value: f64, unit: str, ctx: LengthContext) -> Option<f32> {
+    let u = vein_core.ascii_lower(unit)
+    if u == "px" { return .Some(value.to_f32()) }
+    if u == "em" { return .Some((value * ctx.font_size.to_f64()).to_f32()) }
+    if u == "rem" { return .Some((value * ctx.root_font_size.to_f64()).to_f32()) }
+    if u == "vw" { return .Some((value * ctx.viewport_width.to_f64() / 100.0).to_f32()) }
+    if u == "vh" { return .Some((value * ctx.viewport_height.to_f64() / 100.0).to_f32()) }
+    if u == "vmin" {
+        let m = std.f32.min(ctx.viewport_width, ctx.viewport_height).to_f64()
+        return .Some((value * m / 100.0).to_f32())
+    }
+    if u == "vmax" {
+        let m = std.f32.max(ctx.viewport_width, ctx.viewport_height).to_f64()
+        return .Some((value * m / 100.0).to_f32())
+    }
+    if u == "pt" { return .Some((value * 96.0 / 72.0).to_f32()) }
+    if u == "pc" { return .Some((value * 16.0).to_f32()) }
+    if u == "in" { return .Some((value * 96.0).to_f32()) }
+    if u == "cm" { return .Some((value * 96.0 / 2.54).to_f32()) }
+    if u == "mm" { return .Some((value * 96.0 / 25.4).to_f32()) }
+    if u == "q" { return .Some((value * 96.0 / 101.6).to_f32()) }
+    if u == "ch" { return .Some((value * ctx.font_size.to_f64() * 0.5).to_f32()) }
+    if u == "ex" { return .Some((value * ctx.font_size.to_f64() * 0.5).to_f32()) }
+    .None
+}
+
+/// Internal intermediate value during `calc()` evaluation: `px + pct%` or scalar number.
+@derive(Copy, Eq, Show)
+priv struct CalcTerm {
+    px: f64
+    pct: f64
+    is_number: bool
+}
+
+priv fn calc_to_length_val(t: CalcTerm) -> Option<LengthVal> {
+    if t.is_number {
+        if t.px == 0.0 {
+            return .Some(LengthVal.Px(0.0))
+        }
+        return .None
+    }
+    if t.pct == 0.0 {
+        return .Some(LengthVal.Px(t.px.to_f32()))
+    }
+    if t.px == 0.0 {
+        return .Some(LengthVal.Percent(t.pct.to_f32()))
+    }
+    .Some(LengthVal.Calc { px: t.px.to_f32(), percent: t.pct.to_f32() })
+}
+
+priv fn calc_add(a: CalcTerm, b: CalcTerm) -> Option<CalcTerm> {
+    if a.is_number && b.is_number {
+        return .Some(CalcTerm { px: a.px + b.px, pct: 0.0, is_number: true })
+    }
+    if a.is_number || b.is_number {
+        return .None
+    }
+    .Some(CalcTerm { px: a.px + b.px, pct: a.pct + b.pct, is_number: false })
+}
+
+priv fn calc_sub(a: CalcTerm, b: CalcTerm) -> Option<CalcTerm> {
+    if a.is_number && b.is_number {
+        return .Some(CalcTerm { px: a.px - b.px, pct: 0.0, is_number: true })
+    }
+    if a.is_number || b.is_number {
+        return .None
+    }
+    .Some(CalcTerm { px: a.px - b.px, pct: a.pct - b.pct, is_number: false })
+}
+
+priv fn calc_mul(a: CalcTerm, b: CalcTerm) -> Option<CalcTerm> {
+    if a.is_number && b.is_number {
+        return .Some(CalcTerm { px: a.px * b.px, pct: 0.0, is_number: true })
+    }
+    if a.is_number {
+        return .Some(CalcTerm { px: b.px * a.px, pct: b.pct * a.px, is_number: false })
+    }
+    if b.is_number {
+        return .Some(CalcTerm { px: a.px * b.px, pct: a.pct * b.px, is_number: false })
+    }
+    .None
+}
+
+priv fn calc_div(a: CalcTerm, b: CalcTerm) -> Option<CalcTerm> {
+    if !b.is_number || b.px == 0.0 {
+        return .None
+    }
+    if a.is_number {
+        return .Some(CalcTerm { px: a.px / b.px, pct: 0.0, is_number: true })
+    }
+    .Some(CalcTerm { px: a.px / b.px, pct: a.pct / b.px, is_number: false })
+}
+
+priv fn eval_calc_sum(cvs: [ComponentValue], mut pos: u64, ctx: LengthContext, depth: u32) -> Option<CalcTerm> {
+    if depth > 32 {
+        return .None
+    }
+    let .Some(acc) = eval_calc_product(cvs, mut pos, ctx, depth) else { return .None }
+    loop {
+        while pos < cvs.len() && cv_is_ws(cvs[pos]) {
+            pos += 1
+        }
+        if pos >= cvs.len() {
+            break
+        }
+        let is_plus = cv_is_delim(cvs[pos], 43)
+        let is_minus = cv_is_delim(cvs[pos], 45)
+        if !is_plus && !is_minus {
+            break
+        }
+        pos += 1
+        let .Some(rhs) = eval_calc_product(cvs, mut pos, ctx, depth) else { return .None }
+        if is_plus {
+            let .Some(res) = calc_add(acc, rhs) else { return .None }
+            acc = res
+        } else {
+            let .Some(res) = calc_sub(acc, rhs) else { return .None }
+            acc = res
+        }
+    }
+    .Some(acc)
+}
+
+priv fn eval_calc_product(cvs: [ComponentValue], mut pos: u64, ctx: LengthContext, depth: u32) -> Option<CalcTerm> {
+    let .Some(acc) = eval_calc_atom(cvs, mut pos, ctx, depth) else { return .None }
+    loop {
+        while pos < cvs.len() && cv_is_ws(cvs[pos]) {
+            pos += 1
+        }
+        if pos >= cvs.len() {
+            break
+        }
+        let is_mul = cv_is_delim(cvs[pos], 42)
+        let is_div = cv_is_delim(cvs[pos], 47)
+        if !is_mul && !is_div {
+            break
+        }
+        pos += 1
+        let .Some(rhs) = eval_calc_atom(cvs, mut pos, ctx, depth) else { return .None }
+        if is_mul {
+            let .Some(res) = calc_mul(acc, rhs) else { return .None }
+            acc = res
+        } else {
+            let .Some(res) = calc_div(acc, rhs) else { return .None }
+            acc = res
+        }
+    }
+    .Some(acc)
+}
+
+priv fn eval_calc_atom(cvs: [ComponentValue], mut pos: u64, ctx: LengthContext, depth: u32) -> Option<CalcTerm> {
+    while pos < cvs.len() && cv_is_ws(cvs[pos]) {
+        pos += 1
+    }
+    if pos >= cvs.len() {
+        return .None
+    }
+    match cvs[pos] {
+        ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+            pos += 1
+            .Some(CalcTerm { px: value, pct: 0.0, is_number: true })
+        }
+        ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+            pos += 1
+            .Some(CalcTerm { px: 0.0, pct: value, is_number: false })
+        }
+        ComponentValue.Preserved(Token.Dimension { repr: _, value, kind: _, unit }) => {
+            pos += 1
+            let .Some(px) = resolve_length_unit(value, unit, ctx) else { return .None }
+            .Some(CalcTerm { px: px.to_f64(), pct: 0.0, is_number: false })
+        }
+        ComponentValue.SimpleBlock { kind: BlockKind.Paren, value } => {
+            pos += 1
+            let sub_pos: u64 = 0
+            let .Some(res) = eval_calc_sum(value.view_of(), mut sub_pos, ctx, depth + 1) else {
+                return .None
+            }
+            while sub_pos < value.len() && cv_is_ws(value[sub_pos]) {
+                sub_pos += 1
+            }
+            if sub_pos != value.len() {
+                return .None
+            }
+            .Some(res)
+        }
+        ComponentValue.Func { name, value } => {
+            pos += 1
+            let low = vein_core.ascii_lower(name)
+            if low == "calc" {
+                let sub_pos: u64 = 0
+                let .Some(res) = eval_calc_sum(value.view_of(), mut sub_pos, ctx, depth + 1) else {
+                    return .None
+                }
+                return .Some(res)
+            }
+            if low == "min" || low == "max" || low == "clamp" {
+                return eval_math_fn(low, value.view_of(), ctx, depth + 1)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn eval_math_fn(fn_name: str, args: [ComponentValue], ctx: LengthContext, depth: u32) -> Option<CalcTerm> {
+    let terms: Vec<CalcTerm> = Vec.new()
+    let start: u64 = 0
+    for i in 0..args.len() {
+        if args[i] is .Preserved(Token.Comma) {
+            let p: u64 = 0
+            let .Some(t) = eval_calc_sum(args[start..i], mut p, ctx, depth) else { return .None }
+            terms.push(t)
+            start = i + 1
+        }
+    }
+    if start < args.len() {
+        let p: u64 = 0
+        let .Some(t) = eval_calc_sum(args[start..args.len()], mut p, ctx, depth) else { return .None }
+        terms.push(t)
+    }
+    if terms.len() == 0 {
+        return .None
+    }
+    if fn_name == "min" {
+        let best = terms[0]
+        for i in 1..terms.len() {
+            if terms[i].px < best.px {
+                best = terms[i]
+            }
+        }
+        return .Some(best)
+    }
+    if fn_name == "max" {
+        let best = terms[0]
+        for i in 1..terms.len() {
+            if terms[i].px > best.px {
+                best = terms[i]
+            }
+        }
+        return .Some(best)
+    }
+    if fn_name == "clamp" && terms.len() == 3 {
+        let lo = terms[0]
+        let mid = terms[1]
+        let hi = terms[2]
+        if mid.px < lo.px { return .Some(lo) }
+        if mid.px > hi.px { return .Some(hi) }
+        return .Some(mid)
+    }
+    .None
+}
+
+/// Evaluates a CSS `calc(...)`, `min(...)`, `max(...)`, or `clamp(...)` expression string.
+pub fn eval_calc(expr: str, ctx: LengthContext) -> Option<LengthVal> {
+    let cvs = parse_component_value_list(expr)
+    let pos: u64 = 0
+    let .Some(t) = eval_calc_sum(cvs.view_of(), mut pos, ctx, 0) else { return .None }
+    while pos < cvs.len() && cv_is_ws(cvs[pos]) {
+        pos += 1
+    }
+    if pos != cvs.len() {
+        return .None
+    }
+    calc_to_length_val(t)
+}
+
+/// Parses a single `ComponentValue` into a `LengthVal`.
+pub fn parse_length_cv(cv: ComponentValue, ctx: LengthContext, allow_auto: bool) -> Option<LengthVal> {
+    match cv {
+        ComponentValue.Preserved(Token.Ident(s)) => {
+            let low = vein_core.ascii_lower(s)
+            if allow_auto && low == "auto" { return .Some(LengthVal.Auto) }
+            if low == "none" { return .Some(LengthVal.NoneVal) }
+            if low == "min-content" { return .Some(LengthVal.MinContent) }
+            if low == "max-content" { return .Some(LengthVal.MaxContent) }
+            if low == "fit-content" { return .Some(LengthVal.FitContent) }
+            .None
+        }
+        ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+            if value == 0.0 {
+                return .Some(LengthVal.Px(0.0))
+            }
+            .None
+        }
+        ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+            .Some(LengthVal.Percent(value.to_f32()))
+        }
+        ComponentValue.Preserved(Token.Dimension { repr: _, value, kind: _, unit }) => {
+            let .Some(px) = resolve_length_unit(value, unit, ctx) else { return .None }
+            .Some(LengthVal.Px(px))
+        }
+        ComponentValue.Func { name, value } => {
+            let low = vein_core.ascii_lower(name)
+            if low == "calc" {
+                let pos: u64 = 0
+                let .Some(t) = eval_calc_sum(value.view_of(), mut pos, ctx, 0) else { return .None }
+                return calc_to_length_val(t)
+            }
+            if low == "min" || low == "max" || low == "clamp" {
+                let .Some(t) = eval_math_fn(low, value.view_of(), ctx, 0) else { return .None }
+                return calc_to_length_val(t)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_border_width_cv(cv: ComponentValue, ctx: LengthContext) -> Option<f32> {
+    if cv is .Preserved(Token.Ident(s)) {
+        let low = vein_core.ascii_lower(s)
+        if low == "thin" { return .Some(1.0) }
+        if low == "medium" { return .Some(3.0) }
+        if low == "thick" { return .Some(5.0) }
+        return .None
+    }
+    if parse_length_cv(cv, ctx, false) is .Some(lv) {
+        if lv is .Px(px) {
+            return .Some(if px < 0.0 { 0.0 } else { px })
+        }
+    }
+    .None
+}
+
+priv fn parse_border_style_cv(cv: ComponentValue) -> Option<BorderStyle> {
+    if cv is .Preserved(Token.Ident(s)) {
+        return match vein_core.ascii_lower(s) {
+            "none" => .Some(BorderStyle.None)
+            "hidden" => .Some(BorderStyle.Hidden)
+            "solid" => .Some(BorderStyle.Solid)
+            "dashed" => .Some(BorderStyle.Dashed)
+            "dotted" => .Some(BorderStyle.Dotted)
+            "double" => .Some(BorderStyle.Double)
+            "groove" => .Some(BorderStyle.Groove)
+            "ridge" => .Some(BorderStyle.Ridge)
+            "inset" => .Some(BorderStyle.Inset)
+            "outset" => .Some(BorderStyle.Outset)
+            _ => .None
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// CSS Custom Properties & `var(--name, fallback)` Substitution + Cycle Guard
+// ============================================================================
+
+priv const MAX_VAR_DEPTH: u32 = 32
+
+/// Substitutes all `var(--name[, fallback])` calls in `cvs` using `custom_props`.
+/// Returns `.None` if an undefined variable has no fallback OR a cycle is detected.
+pub fn substitute_vars(
+    cvs: [ComponentValue],
+    custom_props: Map<str, Vec<ComponentValue>>
+) -> Option<Vec<ComponentValue>> {
+    let visited: Set<str> = Set.new()
+    substitute_vars_inner(cvs, custom_props, mut visited, 0)
+}
+
+/// Checks if a component value list contains any `var(...)` call (fast path skip).
+pub fn cvs_contains_var(cvs: [ComponentValue]) -> bool {
+    for i in 0..cvs.len() {
+        match cvs[i] {
+            ComponentValue.Func { name, value } => {
+                if vein_core.ascii_eq_ignore_case(name, "var") {
+                    return true
+                }
+                if cvs_contains_var(value.view_of()) {
+                    return true
+                }
+            }
+            ComponentValue.SimpleBlock { kind: _, value } => {
+                if cvs_contains_var(value.view_of()) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn substitute_vars_inner(
+    cvs: [ComponentValue],
+    custom_props: Map<str, Vec<ComponentValue>>,
+    mut visited: Set<str>,
+    depth: u32
+) -> Option<Vec<ComponentValue>> {
+    if depth >= MAX_VAR_DEPTH {
+        return .None
+    }
+    let out: Vec<ComponentValue> = Vec.with_capacity(cvs.len())
+    for i in 0..cvs.len() {
+        match cvs[i] {
+            ComponentValue.Func { name, value } => {
+                if vein_core.ascii_eq_ignore_case(name, "var") {
+                    let .Some(expanded) = expand_var_call(value.view_of(), custom_props, mut visited, depth + 1) else {
+                        return .None
+                    }
+                    for k in 0..expanded.len() {
+                        out.push(expanded[k].clone())
+                    }
+                } else {
+                    let .Some(sub_args) = substitute_vars_inner(value.view_of(), custom_props, mut visited, depth + 1) else {
+                        return .None
+                    }
+                    out.push(ComponentValue.Func { name: name.clone(), value: sub_args })
+                }
+            }
+            ComponentValue.SimpleBlock { kind, value } => {
+                let .Some(sub_vals) = substitute_vars_inner(value.view_of(), custom_props, mut visited, depth + 1) else {
+                    return .None
+                }
+                out.push(ComponentValue.SimpleBlock { kind, value: sub_vals })
+            }
+            other => {
+                out.push(other.clone())
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn expand_var_call(
+    args: [ComponentValue],
+    custom_props: Map<str, Vec<ComponentValue>>,
+    mut visited: Set<str>,
+    depth: u32
+) -> Option<Vec<ComponentValue>> {
+    let pos: u64 = 0
+    while pos < args.len() && cv_is_ws(args[pos]) {
+        pos += 1
+    }
+    if pos >= args.len() {
+        return .None
+    }
+    let var_name = match args[pos] {
+        ComponentValue.Preserved(Token.Ident(n)) => {
+            if !is_custom_property(n) {
+                return .None
+            }
+            n.clone()
+        }
+        _ => return .None
+    }
+    pos += 1
+    while pos < args.len() && cv_is_ws(args[pos]) {
+        pos += 1
+    }
+
+    // Optional `, fallback`
+    let has_fallback = false
+    let fb_start: u64 = args.len()
+    if pos < args.len() {
+        if args[pos] is .Preserved(Token.Comma) {
+            has_fallback = true
+            fb_start = pos + 1
+        } else {
+            return .None
+        }
+    }
+
+    // Cycle check: if `var_name` is already on the resolution stack, fail immediately!
+    if visited.contains(var_name) {
+        return .None
+    }
+
+    // Look up custom property value.
+    if custom_props.get_view(var_name) is .Some(raw_val) {
+        visited.insert(var_name.clone())
+        let resolved = substitute_vars_inner(raw_val.view_of(), custom_props, mut visited, depth + 1)
+        let _ = visited.remove(var_name)
+        if resolved is .Some(vals) {
+            return .Some(vals)
+        }
+        // Property was invalid (e.g., cycle); fall through to fallback if provided.
+        if has_fallback {
+            return substitute_vars_inner(args[fb_start..args.len()], custom_props, mut visited, depth + 1)
+        }
+        return .None
+    }
+
+    // Property not defined: use fallback if present.
+    if has_fallback {
+        return substitute_vars_inner(args[fb_start..args.len()], custom_props, mut visited, depth + 1)
+    }
+    .None
+}
+
+// ============================================================================
+// Shorthand Expansion
+// ============================================================================
+
+priv fn make_decl(name: str, move value: Vec<ComponentValue>, important: bool) -> Declaration {
+    Declaration { name: name.clone(), value, important }
+}
+
+priv fn make_single_decl(name: str, cv: ComponentValue, important: bool) -> Declaration {
+    let v: Vec<ComponentValue> = Vec.with_capacity(1)
+    v.push(cv.clone())
+    Declaration { name: name.clone(), value: v, important }
+}
+
+priv struct SideNames {
+    top: str
+    right: str
+    bottom: str
+    left: str
+}
+
+/// Expands a 1/2/3/4-value box shorthand (`top`, `right`, `bottom`, `left`).
+priv fn expand_4_sides(
+    sides: SideNames,
+    cvs: [ComponentValue],
+    important: bool
+) -> Vec<Declaration> {
+    let idxs = collect_non_ws_indices(cvs)
+    let out: Vec<Declaration> = Vec.new()
+    if idxs.len() == 1 {
+        let v0 = cvs[idxs[0]]
+        out.push(make_single_decl(sides.top, v0, important))
+        out.push(make_single_decl(sides.right, v0, important))
+        out.push(make_single_decl(sides.bottom, v0, important))
+        out.push(make_single_decl(sides.left, v0, important))
+    } else if idxs.len() == 2 {
+        let v0 = cvs[idxs[0]]
+        let v1 = cvs[idxs[1]]
+        out.push(make_single_decl(sides.top, v0, important))
+        out.push(make_single_decl(sides.right, v1, important))
+        out.push(make_single_decl(sides.bottom, v0, important))
+        out.push(make_single_decl(sides.left, v1, important))
+    } else if idxs.len() == 3 {
+        let v0 = cvs[idxs[0]]
+        let v1 = cvs[idxs[1]]
+        let v2 = cvs[idxs[2]]
+        out.push(make_single_decl(sides.top, v0, important))
+        out.push(make_single_decl(sides.right, v1, important))
+        out.push(make_single_decl(sides.bottom, v2, important))
+        out.push(make_single_decl(sides.left, v1, important))
+    } else if idxs.len() == 4 {
+        out.push(make_single_decl(sides.top, cvs[idxs[0]], important))
+        out.push(make_single_decl(sides.right, cvs[idxs[1]], important))
+        out.push(make_single_decl(sides.bottom, cvs[idxs[2]], important))
+        out.push(make_single_decl(sides.left, cvs[idxs[3]], important))
+    }
+    out
+}
+
+/// Expands a border side shorthand (`border-top`, `border-right`, etc.) or `border`.
+priv fn expand_border_side(
+    width_prop: str,
+    style_prop: str,
+    color_prop: str,
+    cvs: [ComponentValue],
+    important: bool
+) -> Vec<Declaration> {
+    let idxs = collect_non_ws_indices(cvs)
+    let out: Vec<Declaration> = Vec.new()
+    let has_width = false
+    let has_style = false
+    let has_color = false
+    let dummy_ctx = LengthContext.default()
+
+    for k in 0..idxs.len() {
+        let cv = cvs[idxs[k]]
+        if !has_style && (parse_border_style_cv(cv) is .Some(_)) {
+            out.push(make_single_decl(style_prop, cv, important))
+            has_style = true
+        } else if !has_width && (parse_border_width_cv(cv, dummy_ctx) is .Some(_)) {
+            out.push(make_single_decl(width_prop, cv, important))
+            has_width = true
+        } else if !has_color && (parse_color_cv(cv) is .Some(_)) {
+            out.push(make_single_decl(color_prop, cv, important))
+            has_color = true
+        }
+    }
+    // CSS spec: omitted width/style/color reset to medium / none / currentcolor.
+    if !has_width {
+        out.push(make_single_decl(width_prop, ComponentValue.Preserved(Token.Ident("medium")), important))
+    }
+    if !has_style {
+        out.push(make_single_decl(style_prop, ComponentValue.Preserved(Token.Ident("none")), important))
+    }
+    if !has_color {
+        out.push(make_single_decl(color_prop, ComponentValue.Preserved(Token.Ident("currentcolor")), important))
+    }
+    out
+}
+
+/// Expands CSS shorthand declarations into their constituent longhand declarations.
+/// Non-shorthand declarations (and custom properties `--*`) pass through unchanged.
+pub fn expand_shorthand(decl: Declaration) -> Vec<Declaration> {
+    let prop = vein_core.ascii_lower(decl.name)
+    let important = decl.important
+    let cvs = decl.value.view_of()
+
+    // Global CSS keywords (`initial`/`inherit`/`unset`/`revert`) apply directly to all longhands
+    // or pass through for non-shorthands.
+    let idxs = collect_non_ws_indices(cvs)
+    if idxs.len() == 0 {
+        let out: Vec<Declaration> = Vec.new()
+        out.push(decl.clone())
+        return out
+    }
+
+    if prop == "margin" {
+        return expand_4_sides(SideNames { top: "margin-top", right: "margin-right", bottom: "margin-bottom", left: "margin-left" }, cvs, important)
+    }
+    if prop == "padding" {
+        return expand_4_sides(SideNames { top: "padding-top", right: "padding-right", bottom: "padding-bottom", left: "padding-left" }, cvs, important)
+    }
+    if prop == "inset" {
+        return expand_4_sides(SideNames { top: "top", right: "right", bottom: "bottom", left: "left" }, cvs, important)
+    }
+    if prop == "border-width" {
+        return expand_4_sides(SideNames { top: "border-top-width", right: "border-right-width", bottom: "border-bottom-width", left: "border-left-width" }, cvs, important)
+    }
+    if prop == "border-style" {
+        return expand_4_sides(SideNames { top: "border-top-style", right: "border-right-style", bottom: "border-bottom-style", left: "border-left-style" }, cvs, important)
+    }
+    if prop == "border-color" {
+        return expand_4_sides(SideNames { top: "border-top-color", right: "border-right-color", bottom: "border-bottom-color", left: "border-left-color" }, cvs, important)
+    }
+    if prop == "border-radius" {
+        return expand_4_sides(
+            SideNames {
+                top: "border-top-left-radius"
+                right: "border-top-right-radius"
+                bottom: "border-bottom-right-radius"
+                left: "border-bottom-left-radius"
+            },
+            cvs,
+            important
+        )
+    }
+    if prop == "border-top" {
+        return expand_border_side("border-top-width", "border-top-style", "border-top-color", cvs, important)
+    }
+    if prop == "border-right" {
+        return expand_border_side("border-right-width", "border-right-style", "border-right-color", cvs, important)
+    }
+    if prop == "border-bottom" {
+        return expand_border_side("border-bottom-width", "border-bottom-style", "border-bottom-color", cvs, important)
+    }
+    if prop == "border-left" {
+        return expand_border_side("border-left-width", "border-left-style", "border-left-color", cvs, important)
+    }
+    if prop == "border" {
+        let out: Vec<Declaration> = Vec.new()
+        let sides = [
+            ("border-top-width", "border-top-style", "border-top-color"),
+            ("border-right-width", "border-right-style", "border-right-color"),
+            ("border-bottom-width", "border-bottom-style", "border-bottom-color"),
+            ("border-left-width", "border-left-style", "border-left-color"),
+        ]
+        for s in 0..4 {
+            let (wp, sp, cp) = sides[s]
+            let expanded = expand_border_side(wp, sp, cp, cvs, important)
+            for j in 0..expanded.len() {
+                out.push(expanded[j].clone())
+            }
+        }
+        return out
+    }
+    if prop == "overflow" {
+        let out: Vec<Declaration> = Vec.new()
+        if idxs.len() == 1 {
+            out.push(make_single_decl("overflow-x", cvs[idxs[0]], important))
+            out.push(make_single_decl("overflow-y", cvs[idxs[0]], important))
+        } else if idxs.len() >= 2 {
+            out.push(make_single_decl("overflow-x", cvs[idxs[0]], important))
+            out.push(make_single_decl("overflow-y", cvs[idxs[1]], important))
+        }
+        return out
+    }
+    if prop == "gap" {
+        let out: Vec<Declaration> = Vec.new()
+        if idxs.len() == 1 {
+            out.push(make_single_decl("row-gap", cvs[idxs[0]], important))
+            out.push(make_single_decl("column-gap", cvs[idxs[0]], important))
+        } else if idxs.len() >= 2 {
+            out.push(make_single_decl("row-gap", cvs[idxs[0]], important))
+            out.push(make_single_decl("column-gap", cvs[idxs[1]], important))
+        }
+        return out
+    }
+    if prop == "flex-flow" {
+        let out: Vec<Declaration> = Vec.new()
+        for k in 0..idxs.len() {
+            let cv = cvs[idxs[k]]
+            if cv is .Preserved(Token.Ident(s)) {
+                let low = vein_core.ascii_lower(s)
+                if low == "row" || low == "row-reverse" || low == "column" || low == "column-reverse" {
+                    out.push(make_single_decl("flex-direction", cv, important))
+                } else if low == "nowrap" || low == "wrap" || low == "wrap-reverse" {
+                    out.push(make_single_decl("flex-wrap", cv, important))
+                }
+            }
+        }
+        return out
+    }
+    if prop == "flex" {
+        let out: Vec<Declaration> = Vec.new()
+        let zero_num = ComponentValue.Preserved(Token.Number { repr: "0", value: 0.0, kind: NumberKind.Integer })
+        let one_num = ComponentValue.Preserved(Token.Number { repr: "1", value: 1.0, kind: NumberKind.Integer })
+        let zero_pct = ComponentValue.Preserved(Token.Percentage { repr: "0", value: 0.0, kind: NumberKind.Integer })
+        let auto_kw = ComponentValue.Preserved(Token.Ident("auto"))
+        if idxs.len() == 1 {
+            let cv = cvs[idxs[0]]
+            if cv_is_ident_ci(cv, "none") {
+                out.push(make_single_decl("flex-grow", zero_num, important))
+                out.push(make_single_decl("flex-shrink", zero_num, important))
+                out.push(make_single_decl("flex-basis", auto_kw, important))
+                return out
+            }
+            if cv_is_ident_ci(cv, "auto") {
+                out.push(make_single_decl("flex-grow", one_num, important))
+                out.push(make_single_decl("flex-shrink", one_num, important))
+                out.push(make_single_decl("flex-basis", auto_kw, important))
+                return out
+            }
+            if cv_is_ident_ci(cv, "initial") {
+                out.push(make_single_decl("flex-grow", zero_num, important))
+                out.push(make_single_decl("flex-shrink", one_num, important))
+                out.push(make_single_decl("flex-basis", auto_kw, important))
+                return out
+            }
+            if cv is .Preserved(Token.Number { repr: _, value: _, kind: _ }) {
+                out.push(make_single_decl("flex-grow", cv, important))
+                out.push(make_single_decl("flex-shrink", one_num, important))
+                out.push(make_single_decl("flex-basis", zero_pct, important))
+                return out
+            }
+            // Single length/percentage -> flex-basis
+            out.push(make_single_decl("flex-grow", one_num, important))
+            out.push(make_single_decl("flex-shrink", one_num, important))
+            out.push(make_single_decl("flex-basis", cv, important))
+            return out
+        }
+        if idxs.len() == 2 {
+            out.push(make_single_decl("flex-grow", cvs[idxs[0]], important))
+            if cvs[idxs[1]] is .Preserved(Token.Number { repr: _, value: _, kind: _ }) {
+                out.push(make_single_decl("flex-shrink", cvs[idxs[1]], important))
+                out.push(make_single_decl("flex-basis", zero_pct, important))
+            } else {
+                out.push(make_single_decl("flex-shrink", one_num, important))
+                out.push(make_single_decl("flex-basis", cvs[idxs[1]], important))
+            }
+            return out
+        }
+        if idxs.len() >= 3 {
+            out.push(make_single_decl("flex-grow", cvs[idxs[0]], important))
+            out.push(make_single_decl("flex-shrink", cvs[idxs[1]], important))
+            out.push(make_single_decl("flex-basis", cvs[idxs[2]], important))
+            return out
+        }
+        return out
+    }
+    if prop == "background" {
+        let out: Vec<Declaration> = Vec.new()
+        let found_color = false
+        let found_grad = false
+        for k in 0..idxs.len() {
+            let cv = cvs[idxs[k]]
+            if !found_color && (parse_color_cv(cv) is .Some(_)) {
+                out.push(make_single_decl("background-color", cv, important))
+                found_color = true
+            } else if !found_grad {
+                if cv is .Func { name, value: _ } {
+                    if vein_core.ascii_eq_ignore_case(name, "linear-gradient") {
+                        out.push(make_single_decl("background-image", cv, important))
+                        found_grad = true
+                    }
+                }
+            }
+        }
+        if !found_color {
+            out.push(make_single_decl("background-color", ComponentValue.Preserved(Token.Ident("transparent")), important))
+        }
+        if !found_grad {
+            out.push(make_single_decl("background-image", ComponentValue.Preserved(Token.Ident("none")), important))
+        }
+        return out
+    }
+    if prop == "font" {
+        return expand_font_shorthand(cvs, important)
+    }
+    if prop == "grid-column" || prop == "grid-row" {
+        let start_prop = if prop == "grid-column" { "grid-column-start" } else { "grid-row-start" }
+        let end_prop = if prop == "grid-column" { "grid-column-end" } else { "grid-row-end" }
+        let slash_idx: Option<u64> = .None
+        for i in 0..cvs.len() {
+            if cv_is_delim(cvs[i], 47) {
+                slash_idx = .Some(i)
+                break
+            }
+        }
+        let out: Vec<Declaration> = Vec.new()
+        if slash_idx is .Some(si) {
+            let lhs: Vec<ComponentValue> = Vec.new()
+            for i in 0..si { lhs.push(cvs[i].clone()) }
+            let rhs: Vec<ComponentValue> = Vec.new()
+            for i in (si + 1)..cvs.len() { rhs.push(cvs[i].clone()) }
+            out.push(make_decl(start_prop, move lhs, important))
+            out.push(make_decl(end_prop, move rhs, important))
+        } else {
+            let lhs: Vec<ComponentValue> = Vec.new()
+            for i in 0..cvs.len() { lhs.push(cvs[i].clone()) }
+            out.push(make_decl(start_prop, move lhs, important))
+            out.push(make_single_decl(end_prop, ComponentValue.Preserved(Token.Ident("auto")), important))
+        }
+        return out
+    }
+    if prop == "place-items" {
+        let out: Vec<Declaration> = Vec.new()
+        if idxs.len() == 1 {
+            out.push(make_single_decl("align-items", cvs[idxs[0]], important))
+            out.push(make_single_decl("justify-items", cvs[idxs[0]], important))
+        } else if idxs.len() >= 2 {
+            out.push(make_single_decl("align-items", cvs[idxs[0]], important))
+            out.push(make_single_decl("justify-items", cvs[idxs[1]], important))
+        }
+        return out
+    }
+    if prop == "place-content" {
+        let out: Vec<Declaration> = Vec.new()
+        if idxs.len() == 1 {
+            out.push(make_single_decl("align-content", cvs[idxs[0]], important))
+            out.push(make_single_decl("justify-content", cvs[idxs[0]], important))
+        } else if idxs.len() >= 2 {
+            out.push(make_single_decl("align-content", cvs[idxs[0]], important))
+            out.push(make_single_decl("justify-content", cvs[idxs[1]], important))
+        }
+        return out
+    }
+    if prop == "place-self" {
+        let out: Vec<Declaration> = Vec.new()
+        if idxs.len() == 1 {
+            out.push(make_single_decl("align-self", cvs[idxs[0]], important))
+            out.push(make_single_decl("justify-self", cvs[idxs[0]], important))
+        } else if idxs.len() >= 2 {
+            out.push(make_single_decl("align-self", cvs[idxs[0]], important))
+            out.push(make_single_decl("justify-self", cvs[idxs[1]], important))
+        }
+        return out
+    }
+    if prop == "list-style" {
+        let out: Vec<Declaration> = Vec.new()
+        for k in 0..idxs.len() {
+            let cv = cvs[idxs[k]]
+            if cv is .Preserved(Token.Ident(s)) {
+                let low = vein_core.ascii_lower(s)
+                if low == "disc" || low == "circle" || low == "square" || low == "decimal" || low == "none" {
+                    out.push(make_single_decl("list-style-type", cv, important))
+                }
+            }
+        }
+        return out
+    }
+
+    // Not a shorthand: return as-is.
+    let out: Vec<Declaration> = Vec.with_capacity(1)
+    out.push(decl.clone())
+    out
+}
+
+priv fn expand_font_shorthand(cvs: [ComponentValue], important: bool) -> Vec<Declaration> {
+    let out: Vec<Declaration> = Vec.new()
+    let idxs = collect_non_ws_indices(cvs)
+    let k: u64 = 0
+    // Optional font-style / font-weight before font-size
+    while k < idxs.len() {
+        let cv = cvs[idxs[k]]
+        if cv is .Preserved(Token.Ident(s)) {
+            let low = vein_core.ascii_lower(s)
+            if low == "italic" || low == "oblique" {
+                out.push(make_single_decl("font-style", cv, important))
+                k += 1
+                continue
+            }
+            if low == "bold" || low == "bolder" || low == "lighter" {
+                out.push(make_single_decl("font-weight", cv, important))
+                k += 1
+                continue
+            }
+            if low == "normal" {
+                k += 1
+                continue
+            }
+        } else if cv is .Preserved(Token.Number { repr: _, value: _, kind: _ }) {
+            out.push(make_single_decl("font-weight", cv, important))
+            k += 1
+            continue
+        }
+        break
+    }
+    if k < idxs.len() {
+        out.push(make_single_decl("font-size", cvs[idxs[k]], important))
+        k += 1
+    }
+    // Optional `/ line-height`
+    if k + 1 < idxs.len() && cv_is_delim(cvs[idxs[k]], 47) {
+        out.push(make_single_decl("line-height", cvs[idxs[k + 1]], important))
+        k += 2
+    }
+    // Remaining tokens -> font-family
+    if k < idxs.len() {
+        let fam_start = idxs[k]
+        let fam: Vec<ComponentValue> = Vec.new()
+        for i in fam_start..cvs.len() {
+            fam.push(cvs[i].clone())
+        }
+        out.push(make_decl("font-family", move fam, important))
+    }
+    out
+}
+
+// ============================================================================
+// Property Value Parsing & Application onto `ComputedStyle`
+// ============================================================================
+
+priv fn is_inherited_property(prop: str) -> bool {
+    prop == "color"
+        || prop == "font-size"
+        || prop == "font-weight"
+        || prop == "font-style"
+        || prop == "font-family"
+        || prop == "line-height"
+        || prop == "text-align"
+        || prop == "white-space"
+        || prop == "letter-spacing"
+        || prop == "visibility"
+        || prop == "list-style-type"
+        || prop == "border-collapse"
+}
+
+/// Parses `grid-template-areas: "hdr hdr" "nav main" "ftr ftr"` into a 2D row-major matrix of cell names.
+/// `.` (or `...`) represents an empty cell (`"."`).
+priv fn parse_grid_template_areas(cvs: [ComponentValue]) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = Vec.new()
+    let idxs = collect_non_ws_indices(cvs)
+    if idxs.len() == 1 && cv_is_ident_ci(cvs[idxs[0]], "none") {
+        return rows
+    }
+    for k in 0..idxs.len() {
+        if cvs[idxs[k]] is .Preserved(Token.Str(row_str)) {
+            let cells: Vec<str> = Vec.new()
+            let rb: [u8] = row_str
+            let i: u64 = 0
+            while i < rb.len() {
+                while i < rb.len() && (rb[i] == 32 || rb[i] == 9 || rb[i] == 10 || rb[i] == 13) {
+                    i += 1
+                }
+                if i >= rb.len() {
+                    break
+                }
+                if rb[i] == 46 {
+                    // One or more '.' -> single empty cell "."
+                    while i < rb.len() && rb[i] == 46 {
+                        i += 1
+                    }
+                    cells.push(".")
+                } else {
+                    let start = i
+                    while i < rb.len() && rb[i] != 32 && rb[i] != 9 && rb[i] != 10 && rb[i] != 13 && rb[i] != 46 {
+                        i += 1
+                    }
+                    let cell_v: view str = row_str[start..i]
+                    let owned: str = std.text.from_utf8_slice(cell_v) ?? ""
+                    if owned.len() > 0 {
+                        cells.push(owned)
+                    }
+                }
+            }
+            if cells.len() > 0 {
+                rows.push(move cells)
+            }
+        }
+    }
+    rows
+}
+
+/// Parses a `grid-template-columns`/`rows` value (including `repeat(N, ...)` and `minmax(a, b)`).
+priv fn parse_grid_tracks(cvs: [ComponentValue], ctx: LengthContext) -> Vec<GridTrackSize> {
+    let out: Vec<GridTrackSize> = Vec.new()
+    let idxs = collect_non_ws_indices(cvs)
+    if idxs.len() == 1 && cv_is_ident_ci(cvs[idxs[0]], "none") {
+        return out
+    }
+    for k in 0..idxs.len() {
+        let cv = cvs[idxs[k]]
+        match cv {
+            ComponentValue.Func { name, value } => {
+                let low = vein_core.ascii_lower(name)
+                if low == "repeat" {
+                    // repeat(count, track...)
+                    let comma_pos: Option<u64> = .None
+                    for i in 0..value.len() {
+                        if value[i] is .Preserved(Token.Comma) {
+                            comma_pos = .Some(i)
+                            break
+                        }
+                    }
+                    if comma_pos is .Some(ci) {
+                        let c_idxs = collect_non_ws_indices(value[0..ci])
+                        let count: i32 = 1
+                        if c_idxs.len() == 1 {
+                            if value[c_idxs[0]] is .Preserved(Token.Number { repr: _, value: nv, kind: _ }) {
+                                count = std.num.clamp(nv.to_i32(), 1, 64)
+                            }
+                        }
+                        let sub_tracks = parse_grid_tracks(value[ci + 1..value.len()], ctx)
+                        for _ in 0..count {
+                            for st in 0..sub_tracks.len() {
+                                out.push(sub_tracks[st])
+                            }
+                        }
+                    }
+                } else if low == "minmax" {
+                    let comma_pos: Option<u64> = .None
+                    for i in 0..value.len() {
+                        if value[i] is .Preserved(Token.Comma) {
+                            comma_pos = .Some(i)
+                            break
+                        }
+                    }
+                    if comma_pos is .Some(ci) {
+                        let min_tracks = parse_grid_tracks(value[0..ci], ctx)
+                        let max_tracks = parse_grid_tracks(value[ci + 1..value.len()], ctx)
+                        let min_px: f32 = if min_tracks.len() > 0 {
+                            match min_tracks[0] {
+                                GridTrackSize.Px(p) => p
+                                _ => 0.0
+                            }
+                        } else { 0.0 }
+                        if max_tracks.len() > 0 {
+                            match max_tracks[0] {
+                                GridTrackSize.Fr(f) => out.push(GridTrackSize.MinMax {
+                                    min_px, max_val: f, max_is_fr: true, max_is_percent: false, max_is_auto: false
+                                })
+                                GridTrackSize.Percent(p) => out.push(GridTrackSize.MinMax {
+                                    min_px, max_val: p, max_is_fr: false, max_is_percent: true, max_is_auto: false
+                                })
+                                GridTrackSize.Px(p) => out.push(GridTrackSize.MinMax {
+                                    min_px, max_val: p, max_is_fr: false, max_is_percent: false, max_is_auto: false
+                                })
+                                _ => out.push(GridTrackSize.MinMax {
+                                    min_px, max_val: 0.0, max_is_fr: false, max_is_percent: false, max_is_auto: true
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            ComponentValue.Preserved(Token.Dimension { repr: _, value, kind: _, unit }) => {
+                if vein_core.ascii_eq_ignore_case(unit, "fr") {
+                    out.push(GridTrackSize.Fr(value.to_f32()))
+                } else if resolve_length_unit(value, unit, ctx) is .Some(px) {
+                    out.push(GridTrackSize.Px(px))
+                }
+            }
+            ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+                out.push(GridTrackSize.Percent(value.to_f32()))
+            }
+            ComponentValue.Preserved(Token.Ident(s)) => {
+                let low = vein_core.ascii_lower(s)
+                if low == "auto" { out.push(GridTrackSize.Auto) }
+                else if low == "min-content" { out.push(GridTrackSize.MinContent) }
+                else if low == "max-content" { out.push(GridTrackSize.MaxContent) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn parse_grid_line(cvs: [ComponentValue]) -> Option<GridLine> {
+    let idxs = collect_non_ws_indices(cvs)
+    if idxs.len() == 0 {
+        return .None
+    }
+    if idxs.len() == 1 {
+        if cv_is_ident_ci(cvs[idxs[0]], "auto") {
+            return .Some(GridLine.Auto)
+        }
+        if cvs[idxs[0]] is .Preserved(Token.Number { repr: _, value, kind }) {
+            if kind is .Integer {
+                return .Some(GridLine.Line(value.to_i32()))
+            }
+        }
+        return .None
+    }
+    if idxs.len() == 2 && cv_is_ident_ci(cvs[idxs[0]], "span") {
+        if cvs[idxs[1]] is .Preserved(Token.Number { repr: _, value, kind }) {
+            if kind is .Integer && value > 0.0 {
+                return .Some(GridLine.Span(value.to_i32()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_box_shadows(cvs: [ComponentValue], ctx: LengthContext, current_color: vein_core.Color) -> Vec<BoxShadow> {
+    let out: Vec<BoxShadow> = Vec.new()
+    let idxs = collect_non_ws_indices(cvs)
+    if idxs.len() == 1 && cv_is_ident_ci(cvs[idxs[0]], "none") {
+        return out
+    }
+    let start: u64 = 0
+    for i in 0..cvs.len() {
+        if cvs[i] is .Preserved(Token.Comma) {
+            if parse_single_shadow(cvs[start..i], ctx, current_color) is .Some(sh) {
+                out.push(sh)
+            }
+            start = i + 1
+        }
+    }
+    if start < cvs.len() {
+        if parse_single_shadow(cvs[start..cvs.len()], ctx, current_color) is .Some(sh) {
+            out.push(sh)
+        }
+    }
+    out
+}
+
+priv fn parse_single_shadow(cvs: [ComponentValue], ctx: LengthContext, current_color: vein_core.Color) -> Option<BoxShadow> {
+    let idxs = collect_non_ws_indices(cvs)
+    let nums: Vec<f32> = Vec.new()
+    let color = current_color
+    let inset = false
+    for k in 0..idxs.len() {
+        let cv = cvs[idxs[k]]
+        if cv_is_ident_ci(cv, "inset") {
+            inset = true
+        } else if parse_color_cv(cv) is .Some(c) {
+            color = c.resolve(current_color)
+        } else if parse_length_cv(cv, ctx, false) is .Some(lv) {
+            if lv is .Px(px) {
+                nums.push(px)
+            }
+        }
+    }
+    if nums.len() < 2 {
+        return .None
+    }
+    .Some(BoxShadow {
+        offset_x: nums[0]
+        offset_y: nums[1]
+        blur_radius: if nums.len() >= 3 { nums[2] } else { 0.0 }
+        spread_radius: if nums.len() >= 4 { nums[3] } else { 0.0 }
+        color
+        inset
+    })
+}
+
+priv fn parse_linear_gradient(args: [ComponentValue], current_color: vein_core.Color) -> Option<LinearGradient> {
+    // Split args by comma.
+    let segs: Vec<(u64, u64)> = Vec.new()
+    let start: u64 = 0
+    for i in 0..args.len() {
+        if args[i] is .Preserved(Token.Comma) {
+            segs.push((start, i))
+            start = i + 1
+        }
+    }
+    if start < args.len() {
+        segs.push((start, args.len()))
+    }
+    if segs.len() < 2 {
+        return .None
+    }
+
+    let angle_deg: f32 = 180.0
+    let first_stop_seg: u64 = 0
+
+    // Check if first segment is an angle or `to <side>`.
+    let (s0, e0) = segs[0]
+    let idxs0 = collect_non_ws_indices(args[s0..e0])
+    if idxs0.len() == 1 {
+        if args[s0 + idxs0[0]] is .Preserved(Token.Dimension { repr: _, value, kind: _, unit }) {
+            let u = vein_core.ascii_lower(unit)
+            if u == "deg" { angle_deg = value.to_f32(); first_stop_seg = 1 }
+            else if u == "turn" { angle_deg = (value * 360.0).to_f32(); first_stop_seg = 1 }
+            else if u == "rad" { angle_deg = (value * 180.0 / std.f64.PI).to_f32(); first_stop_seg = 1 }
+            else if u == "grad" { angle_deg = (value * 0.9).to_f32(); first_stop_seg = 1 }
+        }
+    } else if idxs0.len() >= 2 && cv_is_ident_ci(args[s0 + idxs0[0]], "to") {
+        let dir1 = match args[s0 + idxs0[1]] {
+            ComponentValue.Preserved(Token.Ident(s)) => vein_core.ascii_lower(s)
+            _ => ""
+        }
+        if idxs0.len() == 2 {
+            if dir1 == "top" { angle_deg = 0.0; first_stop_seg = 1 }
+            else if dir1 == "right" { angle_deg = 90.0; first_stop_seg = 1 }
+            else if dir1 == "bottom" { angle_deg = 180.0; first_stop_seg = 1 }
+            else if dir1 == "left" { angle_deg = 270.0; first_stop_seg = 1 }
+        } else if idxs0.len() == 3 {
+            let dir2 = match args[s0 + idxs0[2]] {
+                ComponentValue.Preserved(Token.Ident(s)) => vein_core.ascii_lower(s)
+                _ => ""
+            }
+            let combined = dir1
+            combined.push("-")
+            combined.push(dir2)
+            if combined == "top-right" || combined == "right-top" { angle_deg = 45.0; first_stop_seg = 1 }
+            else if combined == "bottom-right" || combined == "right-bottom" { angle_deg = 135.0; first_stop_seg = 1 }
+            else if combined == "bottom-left" || combined == "left-bottom" { angle_deg = 225.0; first_stop_seg = 1 }
+            else if combined == "top-left" || combined == "left-top" { angle_deg = 315.0; first_stop_seg = 1 }
+        }
+    }
+
+    let stops: Vec<GradientStop> = Vec.new()
+    for si in first_stop_seg..segs.len() {
+        let (a, b) = segs[si]
+        let idxs = collect_non_ws_indices(args[a..b])
+        if idxs.len() == 0 {
+            continue
+        }
+        let .Some(c) = parse_color_cv(args[a + idxs[0]]) else { return .None }
+        let pos_opt: Option<f32> = .None
+        if idxs.len() >= 2 {
+            if args[a + idxs[1]] is .Preserved(Token.Percentage { repr: _, value, kind: _ }) {
+                pos_opt = .Some((value / 100.0).to_f32())
+            }
+        }
+        stops.push(GradientStop { color: c.resolve(current_color), position: pos_opt })
+    }
+    if stops.len() < 2 {
+        return .None
+    }
+    .Some(LinearGradient { angle_deg, stops })
+}
+
+priv fn parse_font_family(cvs: [ComponentValue]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = ""
+    for i in 0..cvs.len() {
+        match cvs[i] {
+            ComponentValue.Preserved(Token.Comma) => {
+                if cur.len() > 0 {
+                    out.push(cur)
+                    cur = ""
+                }
+            }
+            ComponentValue.Preserved(Token.Str(s)) => {
+                if s.len() > 0 {
+                    out.push(s.clone())
+                }
+            }
+            ComponentValue.Preserved(Token.Ident(s)) => {
+                if cur.len() > 0 {
+                    cur.push(" ")
+                }
+                cur.push(s)
+            }
+            _ => {}
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur)
+    }
+    out
+}
+
+/// Applies a single CSS longhand property declaration onto `style`.
+/// Supports CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`).
+pub fn apply_longhand_property(
+    mut style: ComputedStyle,
+    parent: ComputedStyle,
+    prop_name: str,
+    cvs: [ComponentValue],
+    ctx: LengthContext
+) {
+    let prop = vein_core.ascii_lower(prop_name)
+    let idxs = collect_non_ws_indices(cvs)
+    if idxs.len() == 0 {
+        return
+    }
+
+    // Handle CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`).
+    if idxs.len() == 1 {
+        if cvs[idxs[0]] is .Preserved(Token.Ident(kw)) {
+            let low = vein_core.ascii_lower(kw)
+            if low == "initial" {
+                let init = ComputedStyle.initial()
+                copy_property_from(mut style, init, prop)
+                return
+            }
+            if low == "inherit" {
+                copy_property_from(mut style, parent, prop)
+                return
+            }
+            if low == "unset" || low == "revert" {
+                if is_inherited_property(prop) {
+                    copy_property_from(mut style, parent, prop)
+                } else {
+                    let init = ComputedStyle.initial()
+                    copy_property_from(mut style, init, prop)
+                }
+                return
+            }
+        }
+    }
+
+    let first = cvs[idxs[0]]
+
+    // Display & Positioning
+    if prop == "display" {
+        if first is .Preserved(Token.Ident(s)) {
+            let d_opt: Option<Display> = match vein_core.ascii_lower(s) {
+                "block" => .Some(Display.Block)
+                "inline" => .Some(Display.Inline)
+                "inline-block" => .Some(Display.InlineBlock)
+                "flex" => .Some(Display.Flex)
+                "inline-flex" => .Some(Display.InlineFlex)
+                "grid" => .Some(Display.Grid)
+                "inline-grid" => .Some(Display.InlineGrid)
+                "table" => .Some(Display.Table)
+                "table-row" => .Some(Display.TableRow)
+                "table-cell" => .Some(Display.TableCell)
+                "table-row-group" => .Some(Display.TableRowGroup)
+                "table-header-group" => .Some(Display.TableHeaderGroup)
+                "table-footer-group" => .Some(Display.TableFooterGroup)
+                "table-caption" => .Some(Display.TableCaption)
+                "list-item" => .Some(Display.ListItem)
+                "none" => .Some(Display.None)
+                "contents" => .Some(Display.Contents)
+                _ => .None
+            }
+            if d_opt is .Some(d) { style.display = d }
+        }
+        return
+    }
+    if prop == "position" {
+        if first is .Preserved(Token.Ident(s)) {
+            let p_opt: Option<Position> = match vein_core.ascii_lower(s) {
+                "static" => .Some(Position.Static)
+                "relative" => .Some(Position.Relative)
+                "absolute" => .Some(Position.Absolute)
+                "fixed" => .Some(Position.Fixed)
+                "sticky" => .Some(Position.Sticky)
+                _ => .None
+            }
+            if p_opt is .Some(p) { style.position = p }
+        }
+        return
+    }
+    if prop == "float" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "none" => style.float_mode = Float.None
+                "left" => style.float_mode = Float.Left
+                "right" => style.float_mode = Float.Right
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "clear" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "none" => style.clear = Clear.None
+                "left" => style.clear = Clear.Left
+                "right" => style.clear = Clear.Right
+                "both" => style.clear = Clear.Both
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "z-index" {
+        if cv_is_ident_ci(first, "auto") {
+            style.z_index = ZIndex.Auto
+        } else if first is .Preserved(Token.Number { repr: _, value, kind }) {
+            if kind is .Integer {
+                style.z_index = ZIndex.Int(value.to_i32())
+            }
+        }
+        return
+    }
+    if prop == "overflow-x" || prop == "overflow-y" {
+        if first is .Preserved(Token.Ident(s)) {
+            let ov_opt: Option<Overflow> = match vein_core.ascii_lower(s) {
+                "visible" => .Some(Overflow.Visible)
+                "hidden" => .Some(Overflow.Hidden)
+                "scroll" => .Some(Overflow.Scroll)
+                "auto" => .Some(Overflow.Auto)
+                "clip" => .Some(Overflow.Clip)
+                _ => .None
+            }
+            if ov_opt is .Some(ov) {
+                if prop == "overflow-x" { style.overflow_x = ov } else { style.overflow_y = ov }
+            }
+        }
+        return
+    }
+    if prop == "visibility" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "visible" => style.visibility = Visibility.Visible
+                "hidden" => style.visibility = Visibility.Hidden
+                "collapse" => style.visibility = Visibility.Collapse
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "opacity" {
+        match first {
+            ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+                style.opacity = std.f32.clamp(value.to_f32(), 0.0, 1.0)
+            }
+            ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+                style.opacity = std.f32.clamp((value / 100.0).to_f32(), 0.0, 1.0)
+            }
+            _ => {}
+        }
+        return
+    }
+    if prop == "box-sizing" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "content-box" => style.box_sizing = BoxSizing.ContentBox
+                "border-box" => style.box_sizing = BoxSizing.BorderBox
+                _ => {}
+            }
+        }
+        return
+    }
+
+    // Box dimensions & spacing
+    if prop == "width" {
+        if parse_length_cv(first, ctx, true) is .Some(lv) { style.width = lv }
+        return
+    }
+    if prop == "height" {
+        if parse_length_cv(first, ctx, true) is .Some(lv) { style.height = lv }
+        return
+    }
+    if prop == "min-width" {
+        if parse_length_cv(first, ctx, true) is .Some(lv) { style.min_width = lv }
+        return
+    }
+    if prop == "max-width" {
+        if parse_length_cv(first, ctx, false) is .Some(lv) { style.max_width = lv }
+        return
+    }
+    if prop == "min-height" {
+        if parse_length_cv(first, ctx, true) is .Some(lv) { style.min_height = lv }
+        return
+    }
+    if prop == "max-height" {
+        if parse_length_cv(first, ctx, false) is .Some(lv) { style.max_height = lv }
+        return
+    }
+    if prop == "margin-top" { if parse_length_cv(first, ctx, true) is .Some(lv) { style.margin.top = lv }; return }
+    if prop == "margin-right" { if parse_length_cv(first, ctx, true) is .Some(lv) { style.margin.right = lv }; return }
+    if prop == "margin-bottom" { if parse_length_cv(first, ctx, true) is .Some(lv) { style.margin.bottom = lv }; return }
+    if prop == "margin-left" { if parse_length_cv(first, ctx, true) is .Some(lv) { style.margin.left = lv }; return }
+
+    if prop == "padding-top" { if parse_length_cv(first, ctx, false) is .Some(lv) { style.padding.top = lv }; return }
+    if prop == "padding-right" { if parse_length_cv(first, ctx, false) is .Some(lv) { style.padding.right = lv }; return }
+    if prop == "padding-bottom" { if parse_length_cv(first, ctx, false) is .Some(lv) { style.padding.bottom = lv }; return }
+    if prop == "padding-left" { if parse_length_cv(first, ctx, false) is .Some(lv) { style.padding.left = lv }; return }
+
+    if prop == "top" { if parse_length_cv(first, ctx, true) is .Some(lv) { style.top = lv }; return }
+    if prop == "right" { if parse_length_cv(first, ctx, true) is .Some(lv) { style.right = lv }; return }
+    if prop == "bottom" { if parse_length_cv(first, ctx, true) is .Some(lv) { style.bottom = lv }; return }
+    if prop == "left" { if parse_length_cv(first, ctx, true) is .Some(lv) { style.left = lv }; return }
+
+    // Borders
+    if prop == "border-top-width" { if parse_border_width_cv(first, ctx) is .Some(w) { style.border_width.top = w }; return }
+    if prop == "border-right-width" { if parse_border_width_cv(first, ctx) is .Some(w) { style.border_width.right = w }; return }
+    if prop == "border-bottom-width" { if parse_border_width_cv(first, ctx) is .Some(w) { style.border_width.bottom = w }; return }
+    if prop == "border-left-width" { if parse_border_width_cv(first, ctx) is .Some(w) { style.border_width.left = w }; return }
+
+    if prop == "border-top-style" { if parse_border_style_cv(first) is .Some(bs) { style.border_style.top = bs }; return }
+    if prop == "border-right-style" { if parse_border_style_cv(first) is .Some(bs) { style.border_style.right = bs }; return }
+    if prop == "border-bottom-style" { if parse_border_style_cv(first) is .Some(bs) { style.border_style.bottom = bs }; return }
+    if prop == "border-left-style" { if parse_border_style_cv(first) is .Some(bs) { style.border_style.left = bs }; return }
+
+    if prop == "border-top-color" { if parse_color_cv(first) is .Some(c) { style.border_color.top = c.resolve(style.color) }; return }
+    if prop == "border-right-color" { if parse_color_cv(first) is .Some(c) { style.border_color.right = c.resolve(style.color) }; return }
+    if prop == "border-bottom-color" { if parse_color_cv(first) is .Some(c) { style.border_color.bottom = c.resolve(style.color) }; return }
+    if prop == "border-left-color" { if parse_color_cv(first) is .Some(c) { style.border_color.left = c.resolve(style.color) }; return }
+
+    if prop == "border-top-left-radius" {
+        if parse_length_cv(first, ctx, false) is .Some(lv) {
+            if lv is .Px(r) { style.border_radius.top_left = if r < 0.0 { 0.0 } else { r } }
+        }
+        return
+    }
+    if prop == "border-top-right-radius" {
+        if parse_length_cv(first, ctx, false) is .Some(lv) {
+            if lv is .Px(r) { style.border_radius.top_right = if r < 0.0 { 0.0 } else { r } }
+        }
+        return
+    }
+    if prop == "border-bottom-right-radius" {
+        if parse_length_cv(first, ctx, false) is .Some(lv) {
+            if lv is .Px(r) { style.border_radius.bottom_right = if r < 0.0 { 0.0 } else { r } }
+        }
+        return
+    }
+    if prop == "border-bottom-left-radius" {
+        if parse_length_cv(first, ctx, false) is .Some(lv) {
+            if lv is .Px(r) { style.border_radius.bottom_left = if r < 0.0 { 0.0 } else { r } }
+        }
+        return
+    }
+
+    // Flexbox
+    if prop == "flex-direction" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "row" => style.flex_direction = FlexDirection.Row
+                "row-reverse" => style.flex_direction = FlexDirection.RowReverse
+                "column" => style.flex_direction = FlexDirection.Column
+                "column-reverse" => style.flex_direction = FlexDirection.ColumnReverse
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "flex-wrap" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "nowrap" => style.flex_wrap = FlexWrap.NoWrap
+                "wrap" => style.flex_wrap = FlexWrap.Wrap
+                "wrap-reverse" => style.flex_wrap = FlexWrap.WrapReverse
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "justify-content" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "flex-start" => style.justify_content = JustifyContent.FlexStart
+                "flex-end" => style.justify_content = JustifyContent.FlexEnd
+                "center" => style.justify_content = JustifyContent.Center
+                "space-between" => style.justify_content = JustifyContent.SpaceBetween
+                "space-around" => style.justify_content = JustifyContent.SpaceAround
+                "space-evenly" => style.justify_content = JustifyContent.SpaceEvenly
+                "start" => style.justify_content = JustifyContent.Start
+                "end" => style.justify_content = JustifyContent.End
+                "stretch" => style.justify_content = JustifyContent.Stretch
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "align-items" || prop == "justify-items" {
+        if first is .Preserved(Token.Ident(s)) {
+            let ai_opt: Option<AlignItems> = match vein_core.ascii_lower(s) {
+                "stretch" => .Some(AlignItems.Stretch)
+                "flex-start" => .Some(AlignItems.FlexStart)
+                "flex-end" => .Some(AlignItems.FlexEnd)
+                "center" => .Some(AlignItems.Center)
+                "baseline" => .Some(AlignItems.Baseline)
+                "start" => .Some(AlignItems.Start)
+                "end" => .Some(AlignItems.End)
+                _ => .None
+            }
+            if ai_opt is .Some(ai) {
+                if prop == "align-items" { style.align_items = ai } else { style.justify_items = ai }
+            }
+        }
+        return
+    }
+    if prop == "align-self" || prop == "justify-self" {
+        if first is .Preserved(Token.Ident(s)) {
+            let as_opt: Option<AlignSelf> = match vein_core.ascii_lower(s) {
+                "auto" => .Some(AlignSelf.Auto)
+                "stretch" => .Some(AlignSelf.Stretch)
+                "flex-start" => .Some(AlignSelf.FlexStart)
+                "flex-end" => .Some(AlignSelf.FlexEnd)
+                "center" => .Some(AlignSelf.Center)
+                "baseline" => .Some(AlignSelf.Baseline)
+                "start" => .Some(AlignSelf.Start)
+                "end" => .Some(AlignSelf.End)
+                _ => .None
+            }
+            if as_opt is .Some(al) {
+                if prop == "align-self" { style.align_self = al } else { style.justify_self = al }
+            }
+        }
+        return
+    }
+    if prop == "align-content" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "stretch" => style.align_content = AlignContent.Stretch
+                "flex-start" => style.align_content = AlignContent.FlexStart
+                "flex-end" => style.align_content = AlignContent.FlexEnd
+                "center" => style.align_content = AlignContent.Center
+                "space-between" => style.align_content = AlignContent.SpaceBetween
+                "space-around" => style.align_content = AlignContent.SpaceAround
+                "space-evenly" => style.align_content = AlignContent.SpaceEvenly
+                "start" => style.align_content = AlignContent.Start
+                "end" => style.align_content = AlignContent.End
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "flex-grow" {
+        if first is .Preserved(Token.Number { repr: _, value, kind: _ }) {
+            if value >= 0.0 { style.flex_grow = value.to_f32() }
+        }
+        return
+    }
+    if prop == "flex-shrink" {
+        if first is .Preserved(Token.Number { repr: _, value, kind: _ }) {
+            if value >= 0.0 { style.flex_shrink = value.to_f32() }
+        }
+        return
+    }
+    if prop == "flex-basis" {
+        if parse_length_cv(first, ctx, true) is .Some(lv) { style.flex_basis = lv }
+        return
+    }
+    if prop == "order" {
+        if first is .Preserved(Token.Number { repr: _, value, kind }) {
+            if kind is .Integer { style.order = value.to_i32() }
+        }
+        return
+    }
+    if prop == "row-gap" {
+        if parse_length_cv(first, ctx, false) is .Some(lv) { style.row_gap = lv }
+        return
+    }
+    if prop == "column-gap" {
+        if parse_length_cv(first, ctx, false) is .Some(lv) { style.column_gap = lv }
+        return
+    }
+
+    // Grid & Table
+    if prop == "grid-template-columns" {
+        style.grid_template_columns = parse_grid_tracks(cvs, ctx)
+        return
+    }
+    if prop == "grid-template-rows" {
+        style.grid_template_rows = parse_grid_tracks(cvs, ctx)
+        return
+    }
+    if prop == "grid-template-areas" {
+        style.grid_template_areas = parse_grid_template_areas(cvs)
+        return
+    }
+    if prop == "grid-auto-rows" {
+        style.grid_auto_rows = parse_grid_tracks(cvs, ctx)
+        return
+    }
+    if prop == "grid-auto-columns" {
+        style.grid_auto_columns = parse_grid_tracks(cvs, ctx)
+        return
+    }
+    if prop == "grid-auto-flow" {
+        let has_col = false
+        let has_dense = false
+        for k in 0..idxs.len() {
+            if cv_is_ident_ci(cvs[idxs[k]], "column") { has_col = true }
+            if cv_is_ident_ci(cvs[idxs[k]], "dense") { has_dense = true }
+        }
+        if has_col && has_dense { style.grid_auto_flow = GridAutoFlow.ColumnDense }
+        else if has_col { style.grid_auto_flow = GridAutoFlow.Column }
+        else if has_dense { style.grid_auto_flow = GridAutoFlow.RowDense }
+        else { style.grid_auto_flow = GridAutoFlow.Row }
+        return
+    }
+    if prop == "grid-area" {
+        // Either a single named area (`grid-area: hdr`) or `/`-separated line specs (`rs / cs / re / ce`).
+        let has_slash = for i in 0..cvs.len() {
+            if cv_is_delim(cvs[i], 47) { break true }
+        } else { false }
+        if !has_slash && idxs.len() == 1 {
+            if first is .Preserved(Token.Ident(s)) {
+                if vein_core.ascii_eq_ignore_case(s, "auto") {
+                    style.grid_area = .None
+                } else {
+                    style.grid_area = .Some(s.clone())
+                }
+                return
+            }
+        }
+        // Split by `/` into up to 4 parts: row-start / col-start / row-end / col-end.
+        let parts: Vec<(u64, u64)> = Vec.new()
+        let pstart: u64 = 0
+        for i in 0..cvs.len() {
+            if cv_is_delim(cvs[i], 47) {
+                parts.push((pstart, i))
+                pstart = i + 1
+            }
+        }
+        if pstart < cvs.len() { parts.push((pstart, cvs.len())) }
+        if parts.len() >= 1 {
+            let (a, b) = parts[0]
+            if parse_grid_line(cvs[a..b]) is .Some(gl) { style.grid_row_start = gl }
+        }
+        if parts.len() >= 2 {
+            let (a, b) = parts[1]
+            if parse_grid_line(cvs[a..b]) is .Some(gl) { style.grid_column_start = gl }
+        }
+        if parts.len() >= 3 {
+            let (a, b) = parts[2]
+            if parse_grid_line(cvs[a..b]) is .Some(gl) { style.grid_row_end = gl }
+        }
+        if parts.len() >= 4 {
+            let (a, b) = parts[3]
+            if parse_grid_line(cvs[a..b]) is .Some(gl) { style.grid_column_end = gl }
+        }
+        return
+    }
+    if prop == "grid-column-start" { if parse_grid_line(cvs) is .Some(gl) { style.grid_column_start = gl }; return }
+    if prop == "grid-column-end" { if parse_grid_line(cvs) is .Some(gl) { style.grid_column_end = gl }; return }
+    if prop == "grid-row-start" { if parse_grid_line(cvs) is .Some(gl) { style.grid_row_start = gl }; return }
+    if prop == "grid-row-end" { if parse_grid_line(cvs) is .Some(gl) { style.grid_row_end = gl }; return }
+    if prop == "border-collapse" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "separate" => style.border_collapse = BorderCollapse.Separate
+                "collapse" => style.border_collapse = BorderCollapse.Collapse
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "table-layout" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "auto" => style.table_layout = TableLayout.Auto
+                "fixed" => style.table_layout = TableLayout.Fixed
+                _ => {}
+            }
+        }
+        return
+    }
+
+    // Visual & Typography
+    if prop == "color" {
+        if parse_color_cv(first) is .Some(c) {
+            style.color = c.resolve(parent.color)
+        }
+        return
+    }
+    if prop == "background-color" {
+        if parse_color_cv(first) is .Some(c) {
+            style.background_color = c.resolve(style.color)
+        }
+        return
+    }
+    if prop == "background-image" {
+        if cv_is_ident_ci(first, "none") {
+            style.background_gradient = .None
+        } else if first is .Func { name, value } {
+            if vein_core.ascii_eq_ignore_case(name, "linear-gradient") {
+                style.background_gradient = parse_linear_gradient(value.view_of(), style.color)
+            }
+        }
+        return
+    }
+    if prop == "font-size" {
+        match first {
+            ComponentValue.Preserved(Token.Ident(s)) => {
+                let sz_opt: Option<f32> = match vein_core.ascii_lower(s) {
+                    "xx-small" => .Some(9.0)
+                    "x-small" => .Some(10.0)
+                    "small" => .Some(13.0)
+                    "medium" => .Some(16.0)
+                    "large" => .Some(18.0)
+                    "x-large" => .Some(24.0)
+                    "xx-large" => .Some(32.0)
+                    "smaller" => .Some(parent.font_size * 0.8333)
+                    "larger" => .Some(parent.font_size * 1.2)
+                    _ => .None
+                }
+                if sz_opt is .Some(sz) { style.font_size = sz }
+            }
+            ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+                if value >= 0.0 {
+                    style.font_size = (parent.font_size.to_f64() * value / 100.0).to_f32()
+                }
+            }
+            _ => {
+                // For font-size, `em` resolves against parent font-size!
+                let fs_ctx = LengthContext {
+                    font_size: parent.font_size
+                    root_font_size: ctx.root_font_size
+                    viewport_width: ctx.viewport_width
+                    viewport_height: ctx.viewport_height
+                }
+                if parse_length_cv(first, fs_ctx, false) is .Some(lv) {
+                    let resolved = lv.resolve_or(parent.font_size, parent.font_size)
+                    if resolved >= 0.0 { style.font_size = resolved }
+                }
+            }
+        }
+        return
+    }
+    if prop == "font-weight" {
+        match first {
+            ComponentValue.Preserved(Token.Ident(s)) => {
+                match vein_core.ascii_lower(s) {
+                    "normal" => style.font_weight = 400
+                    "bold" => style.font_weight = 700
+                    "bolder" => style.font_weight = if parent.font_weight < 400 { 400 } else if parent.font_weight < 600 { 700 } else { 900 }
+                    "lighter" => style.font_weight = if parent.font_weight > 700 { 700 } else if parent.font_weight > 500 { 400 } else { 100 }
+                    _ => {}
+                }
+            }
+            ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+                style.font_weight = std.num.clamp(value.to_i32(), 1, 1000).to_u16()
+            }
+            _ => {}
+        }
+        return
+    }
+    if prop == "font-style" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "normal" => style.font_style = FontStyle.Normal
+                "italic" => style.font_style = FontStyle.Italic
+                "oblique" => style.font_style = FontStyle.Oblique
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "font-family" {
+        let fams = parse_font_family(cvs)
+        if fams.len() > 0 {
+            style.font_family = move fams
+        }
+        return
+    }
+    if prop == "line-height" {
+        match first {
+            ComponentValue.Preserved(Token.Ident(s)) => {
+                if vein_core.ascii_eq_ignore_case(s, "normal") {
+                    style.line_height = LineHeight.Normal
+                }
+            }
+            ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
+                if value >= 0.0 { style.line_height = LineHeight.Number(value.to_f32()) }
+            }
+            ComponentValue.Preserved(Token.Percentage { repr: _, value, kind: _ }) => {
+                if value >= 0.0 {
+                    style.line_height = LineHeight.Px((style.font_size.to_f64() * value / 100.0).to_f32())
+                }
+            }
+            _ => {
+                if parse_length_cv(first, ctx, false) is .Some(lv) {
+                    if lv is .Px(px) { style.line_height = LineHeight.Px(px) }
+                }
+            }
+        }
+        return
+    }
+    if prop == "text-align" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "start" => style.text_align = TextAlign.Start
+                "end" => style.text_align = TextAlign.End
+                "left" => style.text_align = TextAlign.Left
+                "right" => style.text_align = TextAlign.Right
+                "center" => style.text_align = TextAlign.Center
+                "justify" => style.text_align = TextAlign.Justify
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "text-decoration" || prop == "text-decoration-line" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "none" => style.text_decoration = TextDecoration.None
+                "underline" => style.text_decoration = TextDecoration.Underline
+                "overline" => style.text_decoration = TextDecoration.Overline
+                "line-through" => style.text_decoration = TextDecoration.LineThrough
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "white-space" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "normal" => style.white_space = WhiteSpace.Normal
+                "nowrap" => style.white_space = WhiteSpace.NoWrap
+                "pre" => style.white_space = WhiteSpace.Pre
+                "pre-wrap" => style.white_space = WhiteSpace.PreWrap
+                "pre-line" => style.white_space = WhiteSpace.PreLine
+                "break-spaces" => style.white_space = WhiteSpace.BreakSpaces
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "letter-spacing" {
+        if cv_is_ident_ci(first, "normal") {
+            style.letter_spacing = 0.0
+        } else if parse_length_cv(first, ctx, false) is .Some(lv) {
+            if lv is .Px(px) { style.letter_spacing = px }
+        }
+        return
+    }
+    if prop == "vertical-align" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "baseline" => style.vertical_align = VerticalAlign.Baseline
+                "sub" => style.vertical_align = VerticalAlign.Sub
+                "super" => style.vertical_align = VerticalAlign.Super
+                "text-top" => style.vertical_align = VerticalAlign.TextTop
+                "text-bottom" => style.vertical_align = VerticalAlign.TextBottom
+                "middle" => style.vertical_align = VerticalAlign.Middle
+                "top" => style.vertical_align = VerticalAlign.Top
+                "bottom" => style.vertical_align = VerticalAlign.Bottom
+                _ => {}
+            }
+        } else if parse_length_cv(first, ctx, false) is .Some(lv) {
+            if lv is .Px(px) { style.vertical_align = VerticalAlign.Px(px) }
+        }
+        return
+    }
+    if prop == "list-style-type" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "disc" => style.list_style_type = ListStyleType.Disc
+                "circle" => style.list_style_type = ListStyleType.Circle
+                "square" => style.list_style_type = ListStyleType.Square
+                "decimal" => style.list_style_type = ListStyleType.Decimal
+                "none" => style.list_style_type = ListStyleType.None
+                _ => {}
+            }
+        }
+        return
+    }
+    if prop == "box-shadow" {
+        style.box_shadows = parse_box_shadows(cvs, ctx, style.color)
+        return
+    }
+    if prop == "content" {
+        if cv_is_ident_ci(first, "none") || cv_is_ident_ci(first, "normal") {
+            style.content = .None
+            return
+        }
+        let acc = ""
+        let got_str = false
+        for k in 0..idxs.len() {
+            if cvs[idxs[k]] is .Preserved(Token.Str(s)) {
+                acc.push(s)
+                got_str = true
+            }
+        }
+        if got_str {
+            style.content = .Some(acc)
+        }
+        return
+    }
+}
+
+priv fn copy_property_from(mut dst: ComputedStyle, src: ComputedStyle, prop: str) {
+    match prop {
+        "display" => dst.display = src.display
+        "position" => dst.position = src.position
+        "float" => dst.float_mode = src.float_mode
+        "clear" => dst.clear = src.clear
+        "z-index" => dst.z_index = src.z_index
+        "overflow-x" => dst.overflow_x = src.overflow_x
+        "overflow-y" => dst.overflow_y = src.overflow_y
+        "visibility" => dst.visibility = src.visibility
+        "opacity" => dst.opacity = src.opacity
+        "box-sizing" => dst.box_sizing = src.box_sizing
+        "width" => dst.width = src.width
+        "height" => dst.height = src.height
+        "min-width" => dst.min_width = src.min_width
+        "max-width" => dst.max_width = src.max_width
+        "min-height" => dst.min_height = src.min_height
+        "max-height" => dst.max_height = src.max_height
+        "margin-top" => dst.margin.top = src.margin.top
+        "margin-right" => dst.margin.right = src.margin.right
+        "margin-bottom" => dst.margin.bottom = src.margin.bottom
+        "margin-left" => dst.margin.left = src.margin.left
+        "padding-top" => dst.padding.top = src.padding.top
+        "padding-right" => dst.padding.right = src.padding.right
+        "padding-bottom" => dst.padding.bottom = src.padding.bottom
+        "padding-left" => dst.padding.left = src.padding.left
+        "border-top-width" => dst.border_width.top = src.border_width.top
+        "border-right-width" => dst.border_width.right = src.border_width.right
+        "border-bottom-width" => dst.border_width.bottom = src.border_width.bottom
+        "border-left-width" => dst.border_width.left = src.border_width.left
+        "border-top-style" => dst.border_style.top = src.border_style.top
+        "border-right-style" => dst.border_style.right = src.border_style.right
+        "border-bottom-style" => dst.border_style.bottom = src.border_style.bottom
+        "border-left-style" => dst.border_style.left = src.border_style.left
+        "border-top-color" => dst.border_color.top = src.border_color.top
+        "border-right-color" => dst.border_color.right = src.border_color.right
+        "border-bottom-color" => dst.border_color.bottom = src.border_color.bottom
+        "border-left-color" => dst.border_color.left = src.border_color.left
+        "border-top-left-radius" => dst.border_radius.top_left = src.border_radius.top_left
+        "border-top-right-radius" => dst.border_radius.top_right = src.border_radius.top_right
+        "border-bottom-right-radius" => dst.border_radius.bottom_right = src.border_radius.bottom_right
+        "border-bottom-left-radius" => dst.border_radius.bottom_left = src.border_radius.bottom_left
+        "top" => dst.top = src.top
+        "right" => dst.right = src.right
+        "bottom" => dst.bottom = src.bottom
+        "left" => dst.left = src.left
+        "flex-direction" => dst.flex_direction = src.flex_direction
+        "flex-wrap" => dst.flex_wrap = src.flex_wrap
+        "justify-content" => dst.justify_content = src.justify_content
+        "align-items" => dst.align_items = src.align_items
+        "align-self" => dst.align_self = src.align_self
+        "align-content" => dst.align_content = src.align_content
+        "flex-grow" => dst.flex_grow = src.flex_grow
+        "flex-shrink" => dst.flex_shrink = src.flex_shrink
+        "flex-basis" => dst.flex_basis = src.flex_basis
+        "order" => dst.order = src.order
+        "row-gap" => dst.row_gap = src.row_gap
+        "column-gap" => dst.column_gap = src.column_gap
+        "grid-template-columns" => dst.grid_template_columns = src.grid_template_columns.clone()
+        "grid-template-rows" => dst.grid_template_rows = src.grid_template_rows.clone()
+        "grid-template-areas" => dst.grid_template_areas = src.grid_template_areas.clone()
+        "grid-auto-rows" => dst.grid_auto_rows = src.grid_auto_rows.clone()
+        "grid-auto-columns" => dst.grid_auto_columns = src.grid_auto_columns.clone()
+        "grid-auto-flow" => dst.grid_auto_flow = src.grid_auto_flow
+        "grid-area" => dst.grid_area = src.grid_area.clone()
+        "grid-column-start" => dst.grid_column_start = src.grid_column_start
+        "grid-column-end" => dst.grid_column_end = src.grid_column_end
+        "grid-row-start" => dst.grid_row_start = src.grid_row_start
+        "grid-row-end" => dst.grid_row_end = src.grid_row_end
+        "justify-items" => dst.justify_items = src.justify_items
+        "justify-self" => dst.justify_self = src.justify_self
+        "border-collapse" => dst.border_collapse = src.border_collapse
+        "table-layout" => dst.table_layout = src.table_layout
+        "color" => dst.color = src.color
+        "background-color" => dst.background_color = src.background_color
+        "background-image" => dst.background_gradient = src.background_gradient.clone()
+        "font-size" => dst.font_size = src.font_size
+        "font-weight" => dst.font_weight = src.font_weight
+        "font-style" => dst.font_style = src.font_style
+        "font-family" => dst.font_family = src.font_family.clone()
+        "line-height" => dst.line_height = src.line_height
+        "text-align" => dst.text_align = src.text_align
+        "text-decoration" => dst.text_decoration = src.text_decoration
+        "white-space" => dst.white_space = src.white_space
+        "letter-spacing" => dst.letter_spacing = src.letter_spacing
+        "vertical-align" => dst.vertical_align = src.vertical_align
+        "list-style-type" => dst.list_style_type = src.list_style_type
+        "box-shadow" => dst.box_shadows = src.box_shadows.clone()
+        "content" => dst.content = src.content.clone()
+        _ => {}
+    }
+}

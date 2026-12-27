@@ -1,0 +1,1010 @@
+/// Full Promises/A+ & ES2024 `Promise` implementation using `Vm.enqueue_microtask`.
+namespace vein_js_vm
+
+// ============================================================================
+// Initialization & Dispatch
+// ============================================================================
+
+priv fn init_promise_builtin(mut vm: Vm) {
+    let p_proto = vm.promise_proto
+    ext_define_method_len(mut vm, p_proto, "then", FN_PROMISE_THEN, 2)
+    ext_define_method_len(mut vm, p_proto, "catch", FN_PROMISE_CATCH, 1)
+    ext_define_method_len(mut vm, p_proto, "finally", FN_PROMISE_FINALLY, 1)
+    let tag_key = ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "toStringTag")))
+    vm.define_prop(p_proto, vm.atoms.intern(tag_key), JsValue.from_str(vm.alloc_string("Promise")), ATTR_CONFIGURABLE)
+
+    // 1. Bytecode Promise constructor (executes `executor(resolve, reject)` via Op.Call so HostCalls yield!)
+    let ctor_proto = FunctionProto.new(vm.atoms.intern("Promise"), 1, 10)
+    let _ = ctor_proto.chunk.emit(.LoadThis { dst: 1 }, 0)
+    let _ = ctor_proto.chunk.emit(.LoadNewTarget { dst: 2 }, 0)
+    let _ = ctor_proto.chunk.emit(.GetUpval { dst: 3, idx: 0 }, 0)
+    let _ = ctor_proto.chunk.emit(.Move { dst: 4, src: 1 }, 0)
+    let _ = ctor_proto.chunk.emit(.Move { dst: 5, src: 2 }, 0)
+    let _ = ctor_proto.chunk.emit(.Move { dst: 6, src: 0 }, 0)
+    let _ = ctor_proto.chunk.emit(.Call { dst: 7, callee: 3, arg_base: 4, argc: 3 }, 0)
+    let _ = ctor_proto.chunk.emit(.LoadInt { dst: 8, val: 0 }, 0)
+    let _ = ctor_proto.chunk.emit(.GetElem { dst: 1, obj: 7, key: 8 }, 0)
+    let _ = ctor_proto.chunk.emit(.LoadInt { dst: 8, val: 1 }, 0)
+    let _ = ctor_proto.chunk.emit(.GetElem { dst: 4, obj: 7, key: 8 }, 0)
+    let _ = ctor_proto.chunk.emit(.LoadInt { dst: 8, val: 2 }, 0)
+    let _ = ctor_proto.chunk.emit(.GetElem { dst: 5, obj: 7, key: 8 }, 0)
+    let ctor_h = ctor_proto.chunk.add_handler(ExceptionHandler {
+        try_start: 14
+        try_end: 15
+        catch_pc: .Some(17)
+        catch_reg: 6
+        finally_pc: .None
+    })
+    let _ = ctor_proto.chunk.emit(.EnterTry { handler_idx: ctor_h }, 0)
+    let _ = ctor_proto.chunk.emit(.Call { dst: 8, callee: 0, arg_base: 4, argc: 2 }, 0)
+    let _ = ctor_proto.chunk.emit(.LeaveTry, 0)
+    let _ = ctor_proto.chunk.emit(.Return { src: 1 }, 0)
+    let _ = ctor_proto.chunk.emit(.Call { dst: 8, callee: 5, arg_base: 6, argc: 1 }, 0)
+    let _ = ctor_proto.chunk.emit(.Return { src: 1 }, 0)
+    let ctor_pid = vm.add_proto(move ctor_proto)
+
+    let prep_fn = vm.alloc_native_fn(FN_PROMISE_CTOR_PREPARE)
+    let u_prep = vm.heap.alloc_upvalue(0)
+    vm.heap.upvalues[u_prep.raw.to_u64()].data = UpvalueData { is_open: false, stack_slot: 0, closed: JsValue.from_obj(prep_fn) }
+    let p_ctor = vm.alloc_closure(ctor_pid, [u_prep])
+    ext_set_ctor_meta(mut vm, p_ctor, "Promise", 1)
+    vm.define_prop(p_ctor, vein_core.ATOM_PROTOTYPE, JsValue.from_obj(p_proto), ATTR_READONLY)
+    vm.define_prop(p_proto, vein_core.ATOM_CONSTRUCTOR, JsValue.from_obj(p_ctor), ATTR_METHOD)
+    ext_define_method_len(mut vm, p_ctor, "resolve", FN_PROMISE_RESOLVE, 1)
+    ext_define_method_len(mut vm, p_ctor, "reject", FN_PROMISE_REJECT, 1)
+    ext_define_method_len(mut vm, p_ctor, "all", FN_PROMISE_ALL, 1)
+    ext_define_method_len(mut vm, p_ctor, "race", FN_PROMISE_RACE, 1)
+    ext_define_method_len(mut vm, p_ctor, "allSettled", FN_PROMISE_ALL_SETTLED, 1)
+    ext_define_method_len(mut vm, p_ctor, "any", FN_PROMISE_ANY, 1)
+    ext_define_method_len(mut vm, p_ctor, "withResolvers", FN_PROMISE_WITH_RESOLVERS, 0)
+
+    // 2. Bytecode Promise reaction runner (allows HostCalls inside .then/.catch/.finally handlers!)
+    let react_proto = FunctionProto.new(vein_core.ATOM_EMPTY, 4, 10)
+    react_proto.is_arrow = true
+    let react_h = react_proto.chunk.add_handler(ExceptionHandler {
+        try_start: 1
+        try_end: 2
+        catch_pc: .Some(8)
+        catch_reg: 4
+        finally_pc: .None
+    })
+    let _ = react_proto.chunk.emit(.EnterTry { handler_idx: react_h }, 0)
+    let _ = react_proto.chunk.emit(.Call { dst: 4, callee: 0, arg_base: 2, argc: 1 }, 0)
+    let _ = react_proto.chunk.emit(.LeaveTry, 0)
+    let _ = react_proto.chunk.emit(.Move { dst: 5, src: 1 }, 0)
+    let _ = react_proto.chunk.emit(.Move { dst: 6, src: 4 }, 0)
+    let _ = react_proto.chunk.emit(.LoadFalse { dst: 7 }, 0)
+    let _ = react_proto.chunk.emit(.Call { dst: 8, callee: 3, arg_base: 5, argc: 3 }, 0)
+    let _ = react_proto.chunk.emit(.Return { src: 8 }, 0)
+    let _ = react_proto.chunk.emit(.Move { dst: 5, src: 1 }, 0)
+    let _ = react_proto.chunk.emit(.Move { dst: 6, src: 4 }, 0)
+    let _ = react_proto.chunk.emit(.LoadTrue { dst: 7 }, 0)
+    let _ = react_proto.chunk.emit(.Call { dst: 8, callee: 3, arg_base: 5, argc: 3 }, 0)
+    let _ = react_proto.chunk.emit(.Return { src: 8 }, 0)
+    let react_pid = vm.add_proto(move react_proto)
+    let react_runner = vm.alloc_closure(react_pid, [])
+    ext_set_intrinsic(mut vm, "__promise_react_runner__", JsValue.from_obj(react_runner))
+    ext_set_intrinsic(mut vm, "__promise_settle_fn__", JsValue.from_obj(vm.alloc_native_fn(FN_PROMISE_SETTLE_CHILD)))
+
+    // 3. Bytecode Promise thenable runner (calls `then_fn.apply(thenable, [res, rej])` via CallSpread!)
+    let thenable_proto = FunctionProto.new(vein_core.ATOM_EMPTY, 4, 9)
+    thenable_proto.is_arrow = true
+    let _ = thenable_proto.chunk.emit(.NewArr { dst: 4, start: 2, count: 2 }, 0)
+    let thenable_h = thenable_proto.chunk.add_handler(ExceptionHandler {
+        try_start: 2
+        try_end: 3
+        catch_pc: .Some(5)
+        catch_reg: 6
+        finally_pc: .None
+    })
+    let _ = thenable_proto.chunk.emit(.EnterTry { handler_idx: thenable_h }, 0)
+    let _ = thenable_proto.chunk.emit(.CallSpread { dst: 5, callee: 0, this_reg: 1, args_arr: 4 }, 0)
+    let _ = thenable_proto.chunk.emit(.LeaveTry, 0)
+    let _ = thenable_proto.chunk.emit(.Return { src: 5 }, 0)
+    let _ = thenable_proto.chunk.emit(.Call { dst: 7, callee: 3, arg_base: 6, argc: 1 }, 0)
+    let _ = thenable_proto.chunk.emit(.Return { src: 7 }, 0)
+    let thenable_pid = vm.add_proto(move thenable_proto)
+    let thenable_runner = vm.alloc_closure(thenable_pid, [])
+    ext_set_intrinsic(mut vm, "__promise_thenable_runner__", JsValue.from_obj(thenable_runner))
+
+    // 4. Bytecode Promise.prototype.finally runner (allows HostCalls inside onFinally!)
+    let fin_proto = FunctionProto.new(vein_core.ATOM_EMPTY, 1, 8)
+    fin_proto.is_arrow = true
+    let _ = fin_proto.chunk.emit(.GetUpval { dst: 1, idx: 0 }, 0)
+    let _ = fin_proto.chunk.emit(.Call { dst: 3, callee: 1, arg_base: 3, argc: 0 }, 0)
+    let _ = fin_proto.chunk.emit(.GetUpval { dst: 2, idx: 1 }, 0)
+    let _ = fin_proto.chunk.emit(.Move { dst: 4, src: 0 }, 0)
+    let _ = fin_proto.chunk.emit(.GetUpval { dst: 5, idx: 2 }, 0)
+    let _ = fin_proto.chunk.emit(.Call { dst: 6, callee: 2, arg_base: 3, argc: 3 }, 0)
+    let _ = fin_proto.chunk.emit(.Return { src: 6 }, 0)
+    let fin_pid = vm.add_proto(move fin_proto)
+    ext_set_intrinsic(mut vm, "__promise_finally_pid__", JsValue.from_i32(fin_pid.raw.to_i32()))
+    ext_set_intrinsic(mut vm, "__promise_finally_finish_fn__", JsValue.from_obj(vm.alloc_native_fn(FN_PROMISE_FINALLY_FINISH)))
+
+    ext_define_species_getter(mut vm, p_ctor)
+    ext_set_intrinsic(mut vm, "Promise", JsValue.from_obj(p_ctor))
+    ext_set_intrinsic(mut vm, "Promise.prototype", JsValue.from_obj(p_proto))
+    ext_set_global_builtin(mut vm, "Promise", JsValue.from_obj(p_ctor))
+}
+
+priv fn dispatch_promise_builtin(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match fn_id {
+        FN_PROMISE_CTOR => promise_ctor(mut vm, this_val, args)
+        FN_PROMISE_CTOR_PREPARE => promise_ctor_prepare(mut vm, args)
+        FN_PROMISE_SETTLE_CHILD => promise_settle_child_cb(mut vm, args)
+        FN_PROMISE_FINALLY_FINISH => promise_finally_finish_cb(mut vm, args)
+        FN_PROMISE_SPECIES_GETTER => .Ok(this_val)
+        FN_PROMISE_THEN => promise_then_builtin(mut vm, this_val, args)
+        FN_PROMISE_CATCH => promise_catch_builtin(mut vm, this_val, args)
+        FN_PROMISE_FINALLY => promise_finally_builtin(mut vm, this_val, args)
+        FN_PROMISE_RESOLVE => promise_static_resolve(mut vm, this_val, args)
+        FN_PROMISE_REJECT => promise_static_reject(mut vm, this_val, args)
+        FN_PROMISE_ALL => promise_static_all(mut vm, this_val, args)
+        FN_PROMISE_RACE => promise_static_race(mut vm, this_val, args)
+        FN_PROMISE_ALL_SETTLED => promise_static_all_settled(mut vm, this_val, args)
+        FN_PROMISE_ANY => promise_static_any(mut vm, this_val, args)
+        FN_PROMISE_WITH_RESOLVERS => promise_static_with_resolvers(mut vm, this_val)
+        FN_PROMISE_INTERNAL_RESOLVE => promise_internal_resolve_cb(mut vm, args)
+        FN_PROMISE_INTERNAL_REJECT => promise_internal_reject_cb(mut vm, args)
+        FN_PROMISE_REACTION_JOB => promise_reaction_job(mut vm, args)
+        FN_PROMISE_THENABLE_JOB => promise_thenable_job(mut vm, args)
+        FN_PROMISE_FINALLY_THEN => promise_finally_then_cb(mut vm, args)
+        FN_PROMISE_FINALLY_CATCH => promise_finally_catch_cb(mut vm, args)
+        FN_PROMISE_ALL_ON_FULFILL => promise_all_on_fulfill_cb(mut vm, args)
+        FN_PROMISE_ALL_SETTLED_ON_FULFILL => promise_all_settled_cb(mut vm, args, true)
+        FN_PROMISE_ALL_SETTLED_ON_REJECT => promise_all_settled_cb(mut vm, args, false)
+        FN_PROMISE_ANY_ON_REJECT => promise_any_on_reject_cb(mut vm, args)
+        FN_PROMISE_CAPABILITY_EXECUTOR => promise_capability_executor_cb(mut vm, args)
+        FN_PROMISE_VALUE_THUNK => {
+            // args[0] = state (value to return)
+            let v = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+            .Ok(v)
+        }
+        FN_PROMISE_THROW_THUNK => {
+            // args[0] = state (reason to rethrow)
+            let r = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+            .Err(r)
+        }
+        _ => ext_type_err(mut vm, "Unknown Promise builtin")
+    }
+}
+
+// ============================================================================
+// Core Promise Mechanics (Resolution, Fulfillment, Rejection, Microtasks)
+// ============================================================================
+
+pub fn alloc_new_promise(mut vm: Vm) -> ObjId {
+    vm.heap.alloc_promise(.Some(vm.promise_proto))
+}
+
+priv fn promise_upgrade_obj(mut vm: Vm, oid: ObjId) -> ObjId {
+    let data = PromiseData { state: .Pending, reactions: [], handled: false }
+    let idx = if vm.heap.free_promises.len() > 0 {
+        let last = vm.heap.free_promises.len() - 1
+        let i = vm.heap.free_promises[last]
+        vm.heap.free_promises.truncate(last)
+        vm.heap.promises[i.to_u64()] = move data
+        i
+    } else {
+        let i = vm.heap.promises.len().to_u32()
+        vm.heap.promises.push(move data)
+        i
+    }
+    vm.heap.objects[oid.raw.to_u64()].obj.kind = .Promise(idx)
+    oid
+}
+
+priv fn promise_ctor_prepare(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let this_val = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let new_target = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let executor = if args.len() > 2 { args[2] } else { JS_UNDEFINED }
+    if new_target.is_undefined() {
+        return ext_type_err(mut vm, "Promise constructor cannot be invoked without 'new'")
+    }
+    if !ext_is_callable(vm, executor) {
+        return ext_type_err(mut vm, "Promise resolver is not a function")
+    }
+    let p_obj = if this_val.is_obj() && vm.heap.objects[this_val.as_obj().raw.to_u64()].obj.kind is .Ordinary {
+        promise_upgrade_obj(mut vm, this_val.as_obj())
+    } else {
+        alloc_new_promise(mut vm)
+    }
+    vm.push_temp_root(JsValue.from_obj(p_obj))
+    let (res_fn, rej_fn) = promise_make_resolving_pair(mut vm, p_obj)
+    vm.push_temp_root(JsValue.from_obj(res_fn))
+    vm.push_temp_root(JsValue.from_obj(rej_fn))
+    let out = vm.alloc_array([JsValue.from_obj(p_obj), JsValue.from_obj(res_fn), JsValue.from_obj(rej_fn)])
+    vm.pop_temp_root()
+    vm.pop_temp_root()
+    vm.pop_temp_root()
+    .Ok(JsValue.from_obj(out))
+}
+
+priv fn promise_settle_child_cb(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if args.len() < 3 { return .Ok(JS_UNDEFINED) }
+    let child_val = args[0]
+    let val = args[1]
+    let is_reject = args[2].as_bool()
+    if child_val.is_obj() {
+        if is_reject {
+            promise_reject(mut vm, child_val.as_obj(), val)
+        } else {
+            promise_resolve_value(mut vm, child_val.as_obj(), val)
+        }
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+priv fn promise_make_resolving_pair(mut vm: Vm, promise_obj: ObjId) -> (ObjId, ObjId) {
+    vm.push_temp_root(JsValue.from_obj(promise_obj))
+    let guard = vm.alloc_object_with_proto(.None)
+    vm.push_temp_root(JsValue.from_obj(guard))
+    let a_p = vm.atoms.intern("p")
+    let a_done = vm.atoms.intern("done")
+    vm.define_prop(guard, a_p, JsValue.from_obj(promise_obj), ATTR_DEFAULT)
+    vm.define_prop(guard, a_done, JS_FALSE, ATTR_DEFAULT)
+    let res_fn = ext_make_closure(mut vm, FN_PROMISE_INTERNAL_RESOLVE, JsValue.from_obj(guard))
+    vm.push_temp_root(JsValue.from_obj(res_fn))
+    let rej_fn = ext_make_closure(mut vm, FN_PROMISE_INTERNAL_REJECT, JsValue.from_obj(guard))
+    vm.pop_temp_root()
+    vm.pop_temp_root()
+    vm.pop_temp_root()
+    (res_fn, rej_fn)
+}
+
+priv fn promise_enqueue_reaction(mut vm: Vm, reaction: PromiseReaction, is_fulfill: bool, val: JsValue) {
+    let child_val = match reaction.child_promise {
+        .Some(c) => JsValue.from_obj(c)
+        .None => JS_UNDEFINED
+    }
+    let handler = if is_fulfill { reaction.on_fulfilled } else { reaction.on_rejected }
+    if ext_is_callable(vm, handler) {
+        let runner = ext_get_intrinsic(mut vm, "__promise_react_runner__")
+        let settle = ext_get_intrinsic(mut vm, "__promise_settle_fn__")
+        if runner.is_obj() && settle.is_obj() {
+            let args: Vec<JsValue> = [handler, child_val, val, settle]
+            vm.enqueue_microtask(runner, JS_UNDEFINED, move args)
+            return
+        }
+    }
+    // Non-callable pass-through (pure native, never invokes user code or HostCall)
+    let job_fn = vm.alloc_native_fn(FN_PROMISE_REACTION_JOB)
+    let args: Vec<JsValue> = [
+        handler,
+        child_val,
+        JsValue.from_bool(is_fulfill),
+        val,
+    ]
+    vm.enqueue_microtask(JsValue.from_obj(job_fn), JS_UNDEFINED, move args)
+}
+
+pub fn promise_fulfill(mut vm: Vm, promise_obj: ObjId, val: JsValue) {
+    let kind = vm.heap.objects[promise_obj.raw.to_u64()].obj.kind
+    let .Promise(pi) = kind else { return }
+    if !(vm.heap.promises[pi.to_u64()].state is .Pending) {
+        return
+    }
+    vm.heap.promises[pi.to_u64()].state = .Fulfilled(val)
+    let rlen = vm.heap.promises[pi.to_u64()].reactions.len()
+    let reacts: Vec<PromiseReaction> = Vec.with_capacity(rlen)
+    for i in 0..rlen {
+        reacts.push(vm.heap.promises[pi.to_u64()].reactions[i])
+    }
+    vm.heap.promises[pi.to_u64()].reactions.clear()
+    for i in 0..reacts.len() {
+        promise_enqueue_reaction(mut vm, reacts[i], true, val)
+    }
+}
+
+pub fn promise_reject(mut vm: Vm, promise_obj: ObjId, reason: JsValue) {
+    let kind = vm.heap.objects[promise_obj.raw.to_u64()].obj.kind
+    let .Promise(pi) = kind else { return }
+    if !(vm.heap.promises[pi.to_u64()].state is .Pending) {
+        return
+    }
+    vm.heap.promises[pi.to_u64()].state = .Rejected(reason)
+    let rlen = vm.heap.promises[pi.to_u64()].reactions.len()
+    let reacts: Vec<PromiseReaction> = Vec.with_capacity(rlen)
+    for i in 0..rlen {
+        reacts.push(vm.heap.promises[pi.to_u64()].reactions[i])
+    }
+    vm.heap.promises[pi.to_u64()].reactions.clear()
+    for i in 0..reacts.len() {
+        promise_enqueue_reaction(mut vm, reacts[i], false, reason)
+    }
+}
+
+/// Resolves `promise_obj` with `resolution`, performing full Promises/A+ thenable unwrapping.
+pub fn promise_resolve_value(mut vm: Vm, promise_obj: ObjId, resolution: JsValue) {
+    if resolution.is_obj() && resolution.as_obj() == promise_obj {
+        let err = vm.alloc_error("TypeError", "Chaining cycle detected for promise")
+        promise_reject(mut vm, promise_obj, JsValue.from_obj(err))
+        return
+    }
+    if !resolution.is_obj() {
+        promise_fulfill(mut vm, promise_obj, resolution)
+        return
+    }
+    let res_oid = resolution.as_obj()
+    // Read `.then` (supports getters & Proxy get traps!)
+    let then_prop = match vm.get_prop_checked(resolution, res_oid, vein_core.ATOM_THEN) {
+        .Ok(v) => v
+        .Err(e) => {
+            promise_reject(mut vm, promise_obj, e)
+            return
+        }
+    }
+    if !ext_is_callable(vm, then_prop) {
+        promise_fulfill(mut vm, promise_obj, resolution)
+        return
+    }
+    // Enqueue PromiseResolveThenableJob via bytecode runner so custom thenables yield HostCall cleanly
+    let runner = ext_get_intrinsic(mut vm, "__promise_thenable_runner__")
+    if runner.is_obj() {
+        let (res_fn, rej_fn) = promise_make_resolving_pair(mut vm, promise_obj)
+        let args: Vec<JsValue> = [then_prop, resolution, JsValue.from_obj(res_fn), JsValue.from_obj(rej_fn)]
+        vm.enqueue_microtask(runner, JS_UNDEFINED, move args)
+        return
+    }
+    let job_fn = vm.alloc_native_fn(FN_PROMISE_THENABLE_JOB)
+    let args: Vec<JsValue> = [JsValue.from_obj(promise_obj), resolution, then_prop]
+    vm.enqueue_microtask(JsValue.from_obj(job_fn), JS_UNDEFINED, move args)
+}
+
+priv fn promise_internal_resolve_cb(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    // args[0] = guard obj, args[1] = resolution value
+    if args.len() == 0 || !args[0].is_obj() { return .Ok(JS_UNDEFINED) }
+    let guard = args[0].as_obj()
+    let a_done = vm.atoms.intern("done")
+    if vm.get_prop_readonly(guard, a_done).as_bool() {
+        return .Ok(JS_UNDEFINED)
+    }
+    let _ = vm.set_prop(guard, a_done, JS_TRUE)
+    let a_p = vm.atoms.intern("p")
+    let p_val = vm.get_prop_readonly(guard, a_p)
+    let res_val = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    if p_val.is_obj() {
+        promise_resolve_value(mut vm, p_val.as_obj(), res_val)
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+priv fn promise_internal_reject_cb(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if args.len() == 0 || !args[0].is_obj() { return .Ok(JS_UNDEFINED) }
+    let guard = args[0].as_obj()
+    let a_done = vm.atoms.intern("done")
+    if vm.get_prop_readonly(guard, a_done).as_bool() {
+        return .Ok(JS_UNDEFINED)
+    }
+    let _ = vm.set_prop(guard, a_done, JS_TRUE)
+    let a_p = vm.atoms.intern("p")
+    let p_val = vm.get_prop_readonly(guard, a_p)
+    let reason = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    if p_val.is_obj() {
+        promise_reject(mut vm, p_val.as_obj(), reason)
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+priv fn promise_thenable_job(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if args.len() < 3 || !args[0].is_obj() { return .Ok(JS_UNDEFINED) }
+    let p_obj = args[0].as_obj()
+    let thenable = args[1]
+    let then_fn = args[2]
+    let (res_fn, rej_fn) = promise_make_resolving_pair(mut vm, p_obj)
+    let call_res = ext_call(mut vm, then_fn, thenable, [JsValue.from_obj(res_fn), JsValue.from_obj(rej_fn)])
+    if call_res is .Err(e) {
+        let _ = ext_call(mut vm, JsValue.from_obj(rej_fn), JS_UNDEFINED, [e])
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+priv fn promise_reaction_job(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    // args = [handler, child_promise_or_undef, is_fulfill_bool, value_or_reason]
+    if args.len() < 4 { return .Ok(JS_UNDEFINED) }
+    let handler = args[0]
+    let child_val = args[1]
+    let is_fulfill = args[2].as_bool()
+    let arg_val = args[3]
+
+    if !ext_is_callable(vm, handler) {
+        if child_val.is_obj() {
+            if is_fulfill {
+                promise_resolve_value(mut vm, child_val.as_obj(), arg_val)
+            } else {
+                promise_reject(mut vm, child_val.as_obj(), arg_val)
+            }
+        }
+        return .Ok(JS_UNDEFINED)
+    }
+    match ext_call(mut vm, handler, JS_UNDEFINED, [arg_val]) {
+        .Ok(ret) => {
+            if child_val.is_obj() {
+                promise_resolve_value(mut vm, child_val.as_obj(), ret)
+            }
+        }
+        .Err(err) => {
+            if child_val.is_obj() {
+                promise_reject(mut vm, child_val.as_obj(), err)
+            }
+        }
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+// ============================================================================
+// Promise Constructor & Prototype Methods
+// ============================================================================
+
+priv fn promise_ctor(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let executor = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    if !ext_is_callable(vm, executor) {
+        return ext_type_err(mut vm, "Promise resolver is not a function")
+    }
+    let p_obj = if ext_can_upgrade_this(vm, this_val, vm.promise_proto) is .Some(tid) {
+        let data = PromiseData { state: .Pending, reactions: [], handled: false }
+        let idx = if vm.heap.free_promises.len() > 0 {
+            let last = vm.heap.free_promises.len() - 1
+            let i = vm.heap.free_promises[last]
+            vm.heap.free_promises.truncate(last)
+            vm.heap.promises[i.to_u64()] = move data
+            i
+        } else {
+            let i = vm.heap.promises.len().to_u32()
+            vm.heap.promises.push(move data)
+            i
+        }
+        vm.heap.objects[tid.raw.to_u64()].obj.kind = .Promise(idx)
+        tid
+    } else {
+        alloc_new_promise(mut vm)
+    }
+    let (res_fn, rej_fn) = promise_make_resolving_pair(mut vm, p_obj)
+    let res = ext_call(mut vm, executor, JS_UNDEFINED, [JsValue.from_obj(res_fn), JsValue.from_obj(rej_fn)])
+    if res is .Err(e) {
+        let _ = ext_call(mut vm, JsValue.from_obj(rej_fn), JS_UNDEFINED, [e])
+    }
+    .Ok(JsValue.from_obj(p_obj))
+}
+
+pub fn promise_perform_then(
+    mut vm: Vm,
+    promise_obj: ObjId,
+    on_fulfilled: JsValue,
+    on_rejected: JsValue,
+    child_promise: Option<ObjId>,
+) -> Result<(), JsValue> {
+    let kind = vm.heap.objects[promise_obj.raw.to_u64()].obj.kind
+    let .Promise(pi) = kind else {
+        let err = vm.alloc_error("TypeError", "Promise.prototype.then called on non-Promise")
+        return .Err(JsValue.from_obj(err))
+    }
+    let reaction = PromiseReaction {
+        on_fulfilled: if ext_is_callable(vm, on_fulfilled) { on_fulfilled } else { JS_UNDEFINED }
+        on_rejected: if ext_is_callable(vm, on_rejected) { on_rejected } else { JS_UNDEFINED }
+        child_promise
+    }
+    let state = vm.heap.promises[pi.to_u64()].state
+    vm.heap.promises[pi.to_u64()].handled = true
+    match state {
+        .Pending => vm.heap.promises[pi.to_u64()].reactions.push(reaction)
+        .Fulfilled(v) => promise_enqueue_reaction(mut vm, reaction, true, v)
+        .Rejected(r) => promise_enqueue_reaction(mut vm, reaction, false, r)
+    }
+    .Ok(())
+}
+
+priv fn promise_species_ctor(mut vm: Vm, this_val: JsValue, p_obj: ObjId) -> Result<JsValue, JsValue> {
+    let default_ctor = ext_get_intrinsic(mut vm, "Promise")
+    let c = match vm.get_prop_checked(this_val, p_obj, vein_core.ATOM_CONSTRUCTOR) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if c.is_undefined() {
+        return .Ok(default_ctor)
+    }
+    if !c.is_obj() {
+        return ext_type_err(mut vm, "Promise constructor property is not an object")
+    }
+    let sp_key = ext_to_prop_key(vm, JsValue.from_sym(ext_get_well_known_sym(mut vm, "species")))
+    let sp_atom = vm.atoms.intern(sp_key)
+    let s = match vm.get_prop_checked(c, c.as_obj(), sp_atom) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if s.is_nullish() {
+        return .Ok(default_ctor)
+    }
+    if !ext_is_constructor(vm, s) {
+        return ext_type_err(mut vm, "Promise species is not a constructor")
+    }
+    .Ok(s)
+}
+
+priv fn promise_then_builtin(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if !this_val.is_obj() {
+        return ext_type_err(mut vm, "Promise.prototype.then called on non-Promise")
+    }
+    let p_obj = this_val.as_obj()
+    if !(vm.heap.objects[p_obj.raw.to_u64()].obj.kind is .Promise(_)) {
+        return ext_type_err(mut vm, "Promise.prototype.then called on non-Promise")
+    }
+    let on_ful = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let on_rej = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let species = match promise_species_ctor(mut vm, this_val, p_obj) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let child = if promise_is_builtin_ctor(mut vm, species) {
+        alloc_new_promise(mut vm)
+    } else {
+        let (cap_p, cap_res, cap_rej) = match promise_new_capability(mut vm, species) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let inner = alloc_new_promise(mut vm)
+        match promise_perform_then(mut vm, p_obj, on_ful, on_rej, .Some(inner)) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        let _ = promise_perform_then(mut vm, inner, cap_res, cap_rej, .None)
+        return .Ok(cap_p)
+    }
+    match promise_perform_then(mut vm, p_obj, on_ful, on_rej, .Some(child)) {
+        .Ok(_) => .Ok(JsValue.from_obj(child))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn promise_catch_builtin(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let on_rej = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    promise_then_builtin(mut vm, this_val, [JS_UNDEFINED, on_rej])
+}
+
+priv fn promise_make_finally_closure(mut vm: Vm, on_finally: JsValue, is_reject: bool) -> ObjId {
+    let pid_val = ext_get_intrinsic(mut vm, "__promise_finally_pid__")
+    let finish_fn = ext_get_intrinsic(mut vm, "__promise_finally_finish_fn__")
+    let pid = ProtoId { raw: pid_val.as_i32().to_u32() }
+    let u0 = vm.heap.alloc_upvalue(0)
+    vm.heap.upvalues[u0.raw.to_u64()].data = UpvalueData { is_open: false, stack_slot: 0, closed: on_finally }
+    let u1 = vm.heap.alloc_upvalue(0)
+    vm.heap.upvalues[u1.raw.to_u64()].data = UpvalueData { is_open: false, stack_slot: 0, closed: finish_fn }
+    let u2 = vm.heap.alloc_upvalue(0)
+    vm.heap.upvalues[u2.raw.to_u64()].data = UpvalueData { is_open: false, stack_slot: 0, closed: JsValue.from_bool(is_reject) }
+    let cls = vm.alloc_closure(pid, [u0, u1, u2])
+    vm.define_prop(cls, vein_core.ATOM_LENGTH, JsValue.from_i32(1), ATTR_CONFIGURABLE)
+    vm.define_prop(cls, vein_core.ATOM_NAME, JsValue.from_str(vm.alloc_string("")), ATTR_CONFIGURABLE)
+    cls
+}
+
+priv fn promise_finally_builtin(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let on_finally = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    if !ext_is_callable(vm, on_finally) {
+        return promise_then_builtin(mut vm, this_val, [on_finally, on_finally])
+    }
+    let then_cb = promise_make_finally_closure(mut vm, on_finally, false)
+    let catch_cb = promise_make_finally_closure(mut vm, on_finally, true)
+    promise_then_builtin(mut vm, this_val, [JsValue.from_obj(then_cb), JsValue.from_obj(catch_cb)])
+}
+
+priv fn promise_finally_finish_cb(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let fin_res = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let val_or_reason = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let is_reject = if args.len() > 2 { args[2].as_bool() } else { false }
+    let p = promise_wrap_resolved(mut vm, fin_res)
+    let thunk = ext_make_closure(
+        mut vm,
+        if is_reject { FN_PROMISE_THROW_THUNK } else { FN_PROMISE_VALUE_THUNK },
+        val_or_reason,
+    )
+    promise_then_builtin(mut vm, JsValue.from_obj(p), [JsValue.from_obj(thunk)])
+}
+
+priv fn promise_finally_then_cb(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    // args[0] = onFinally, args[1] = resolved value
+    let on_fin = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let val = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let fin_res = match ext_call(mut vm, on_fin, JS_UNDEFINED, []) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let p = promise_wrap_resolved(mut vm, fin_res)
+    let thunk = ext_make_closure(mut vm, FN_PROMISE_VALUE_THUNK, val)
+    promise_then_builtin(mut vm, JsValue.from_obj(p), [JsValue.from_obj(thunk)])
+}
+
+priv fn promise_finally_catch_cb(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    // args[0] = onFinally, args[1] = rejected reason
+    let on_fin = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let reason = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let fin_res = match ext_call(mut vm, on_fin, JS_UNDEFINED, []) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let p = promise_wrap_resolved(mut vm, fin_res)
+    let thunk = ext_make_closure(mut vm, FN_PROMISE_THROW_THUNK, reason)
+    promise_then_builtin(mut vm, JsValue.from_obj(p), [JsValue.from_obj(thunk)])
+}
+
+// ============================================================================
+// Static Promise Combinators (resolve, reject, all, race, allSettled, any, withResolvers)
+// ============================================================================
+
+pub fn promise_wrap_resolved(mut vm: Vm, val: JsValue) -> ObjId {
+    if val.is_obj() {
+        let oid = val.as_obj()
+        if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Promise(_) {
+            return oid
+        }
+    }
+    let p = alloc_new_promise(mut vm)
+    promise_resolve_value(mut vm, p, val)
+    p
+}
+
+priv fn promise_capability_executor_cb(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    // args[0] = capability record, args[1] = resolve, args[2] = reject
+    if args.len() == 0 || !args[0].is_obj() { return .Ok(JS_UNDEFINED) }
+    let rec = args[0].as_obj()
+    let a_res = vm.atoms.intern("resolve")
+    let a_rej = vm.atoms.intern("reject")
+    if !vm.get_prop_readonly(rec, a_res).is_undefined() || !vm.get_prop_readonly(rec, a_rej).is_undefined() {
+        return ext_type_err(mut vm, "Promise capability executor already called")
+    }
+    let res = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let rej = if args.len() > 2 { args[2] } else { JS_UNDEFINED }
+    vm.define_prop(rec, a_res, res, ATTR_DEFAULT)
+    vm.define_prop(rec, a_rej, rej, ATTR_DEFAULT)
+    .Ok(JS_UNDEFINED)
+}
+
+/// ECMA-262 §27.2.1.5 `NewPromiseCapability(C)` — returns `(promise, resolve, reject)`.
+priv fn promise_new_capability(mut vm: Vm, c_val: JsValue) -> Result<(JsValue, JsValue, JsValue), JsValue> {
+    if !ext_is_constructor(vm, c_val) {
+        return ext_type_err(mut vm, "Promise constructor is not a constructor")
+    }
+    let rec = vm.alloc_object_with_proto(.None)
+    let a_res = vm.atoms.intern("resolve")
+    let a_rej = vm.atoms.intern("reject")
+    vm.define_prop(rec, a_res, JS_UNDEFINED, ATTR_DEFAULT)
+    vm.define_prop(rec, a_rej, JS_UNDEFINED, ATTR_DEFAULT)
+    let exec_fn = ext_make_closure_arity(mut vm, FN_PROMISE_CAPABILITY_EXECUTOR, JsValue.from_obj(rec), 2)
+    let arg_arr = vm.alloc_array([JsValue.from_obj(exec_fn)])
+    let promise = match reflect_construct(mut vm, [c_val, JsValue.from_obj(arg_arr), c_val]) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let res = vm.get_prop_readonly(rec, a_res)
+    let rej = vm.get_prop_readonly(rec, a_rej)
+    if !ext_is_callable(vm, res) || !ext_is_callable(vm, rej) {
+        return ext_type_err(mut vm, "Promise resolve or reject function is not callable")
+    }
+    .Ok((promise, res, rej))
+}
+
+priv fn promise_is_builtin_ctor(mut vm: Vm, this_val: JsValue) -> bool {
+    if this_val.is_undefined() { return true }
+    let builtin = ext_get_intrinsic(mut vm, "Promise")
+    this_val == builtin
+}
+
+priv fn promise_static_resolve(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let val = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    if !this_val.is_undefined() && !this_val.is_obj() {
+        return ext_type_err(mut vm, "Promise.resolve called on non-object")
+    }
+    if promise_is_builtin_ctor(mut vm, this_val) {
+        let p = promise_wrap_resolved(mut vm, val)
+        return .Ok(JsValue.from_obj(p))
+    }
+    if val.is_obj() {
+        let oid = val.as_obj()
+        if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Promise(_) {
+            let ctor = match vm.get_prop_checked(val, oid, vein_core.ATOM_CONSTRUCTOR) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if ctor == this_val { return .Ok(val) }
+        }
+    }
+    let (p, res, _) = match promise_new_capability(mut vm, this_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let _ = match ext_call(mut vm, res, JS_UNDEFINED, [val]) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(p)
+}
+
+priv fn promise_static_reject(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    let reason = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    if !this_val.is_undefined() && !this_val.is_obj() {
+        return ext_type_err(mut vm, "Promise.reject called on non-object")
+    }
+    if promise_is_builtin_ctor(mut vm, this_val) {
+        let p = alloc_new_promise(mut vm)
+        promise_reject(mut vm, p, reason)
+        return .Ok(JsValue.from_obj(p))
+    }
+    let (p, _, rej) = match promise_new_capability(mut vm, this_val) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let _ = match ext_call(mut vm, rej, JS_UNDEFINED, [reason]) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(p)
+}
+
+priv fn promise_static_with_resolvers(mut vm: Vm, this_val: JsValue) -> Result<JsValue, JsValue> {
+    if !this_val.is_undefined() && !this_val.is_obj() {
+        return ext_type_err(mut vm, "Promise.withResolvers called on non-object")
+    }
+    if !promise_is_builtin_ctor(mut vm, this_val) {
+        let (p, res, rej) = match promise_new_capability(mut vm, this_val) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let out = vm.alloc_object()
+        vm.define_prop(out, vm.atoms.intern("promise"), p, ATTR_DEFAULT)
+        vm.define_prop(out, vm.atoms.intern("resolve"), res, ATTR_DEFAULT)
+        vm.define_prop(out, vm.atoms.intern("reject"), rej, ATTR_DEFAULT)
+        return .Ok(JsValue.from_obj(out))
+    }
+    let p = alloc_new_promise(mut vm)
+    let (res_fn, rej_fn) = promise_make_resolving_pair(mut vm, p)
+    let out = vm.alloc_object()
+    let a_p = vm.atoms.intern("promise")
+    let a_res = vm.atoms.intern("resolve")
+    let a_rej = vm.atoms.intern("reject")
+    vm.define_prop(out, a_p, JsValue.from_obj(p), ATTR_DEFAULT)
+    vm.define_prop(out, a_res, JsValue.from_obj(res_fn), ATTR_DEFAULT)
+    vm.define_prop(out, a_rej, JsValue.from_obj(rej_fn), ATTR_DEFAULT)
+    .Ok(JsValue.from_obj(out))
+}
+
+priv fn promise_combinator_check_this(mut vm: Vm, this_val: JsValue) -> Result<(), JsValue> {
+    if !this_val.is_undefined() && !this_val.is_obj() {
+        return ext_type_err(mut vm, "Promise combinator called on non-object")
+    }
+    if !promise_is_builtin_ctor(mut vm, this_val) {
+        let _ = match promise_new_capability(mut vm, this_val) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+priv fn promise_static_all(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match promise_combinator_check_this(mut vm, this_val) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let out_p = alloc_new_promise(mut vm)
+    let iterable = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let items = match ext_collect_iterable(mut vm, iterable) {
+        .Ok(v) => v
+        .Err(e) => {
+            promise_reject(mut vm, out_p, e)
+            return .Ok(JsValue.from_obj(out_p))
+        }
+    }
+    if items.len() == 0 {
+        let empty = vm.alloc_array([])
+        promise_fulfill(mut vm, out_p, JsValue.from_obj(empty))
+        return .Ok(JsValue.from_obj(out_p))
+    }
+    let count = items.len()
+    let results_elems: Vec<JsValue> = Vec.with_capacity(count)
+    for _i in 0..count { results_elems.push(JS_UNDEFINED) }
+    let results_arr = vm.alloc_array(move results_elems)
+    let shared = vm.alloc_object_with_proto(.None)
+    let a_rem = vm.atoms.intern("rem")
+    let a_arr = vm.atoms.intern("arr")
+    let a_out = vm.atoms.intern("out")
+    vm.define_prop(shared, a_rem, JsValue.from_i32(count.to_i32()), ATTR_DEFAULT)
+    vm.define_prop(shared, a_arr, JsValue.from_obj(results_arr), ATTR_DEFAULT)
+    vm.define_prop(shared, a_out, JsValue.from_obj(out_p), ATTR_DEFAULT)
+
+    let (_, rej_fn) = promise_make_resolving_pair(mut vm, out_p)
+    let a_shared = vm.atoms.intern("s")
+    let a_idx = vm.atoms.intern("i")
+    let a_called = vm.atoms.intern("c")
+    for i in 0..count {
+        let item_p = promise_wrap_resolved(mut vm, items[i])
+        let slot = vm.alloc_object_with_proto(.None)
+        vm.define_prop(slot, a_shared, JsValue.from_obj(shared), ATTR_DEFAULT)
+        vm.define_prop(slot, a_idx, JsValue.from_i32(i.to_i32()), ATTR_DEFAULT)
+        vm.define_prop(slot, a_called, JS_FALSE, ATTR_DEFAULT)
+        let on_ful = ext_make_closure(mut vm, FN_PROMISE_ALL_ON_FULFILL, JsValue.from_obj(slot))
+        let _ = promise_perform_then(mut vm, item_p, JsValue.from_obj(on_ful), JsValue.from_obj(rej_fn), .None)
+    }
+    .Ok(JsValue.from_obj(out_p))
+}
+
+priv fn promise_all_on_fulfill_cb(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if args.len() == 0 || !args[0].is_obj() { return .Ok(JS_UNDEFINED) }
+    let slot = args[0].as_obj()
+    let val = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let a_called = vm.atoms.intern("c")
+    if vm.get_prop_readonly(slot, a_called).as_bool() { return .Ok(JS_UNDEFINED) }
+    let _ = vm.set_prop(slot, a_called, JS_TRUE)
+    let shared = vm.get_prop_readonly(slot, vm.atoms.intern("s")).as_obj()
+    let idx = vm.get_prop_readonly(slot, vm.atoms.intern("i")).as_i32()
+    let arr_val = vm.get_prop_readonly(shared, vm.atoms.intern("arr"))
+    let _ = vm.set_elem(arr_val, JsValue.from_i32(idx), val)
+    let a_rem = vm.atoms.intern("rem")
+    let rem = vm.get_prop_readonly(shared, a_rem).as_i32() - 1
+    let _ = vm.set_prop(shared, a_rem, JsValue.from_i32(rem))
+    if rem == 0 {
+        let out_p = vm.get_prop_readonly(shared, vm.atoms.intern("out")).as_obj()
+        promise_fulfill(mut vm, out_p, arr_val)
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+priv fn promise_static_race(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match promise_combinator_check_this(mut vm, this_val) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let out_p = alloc_new_promise(mut vm)
+    let iterable = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let items = match ext_collect_iterable(mut vm, iterable) {
+        .Ok(v) => v
+        .Err(e) => {
+            promise_reject(mut vm, out_p, e)
+            return .Ok(JsValue.from_obj(out_p))
+        }
+    }
+    let (res_fn, rej_fn) = promise_make_resolving_pair(mut vm, out_p)
+    for i in 0..items.len() {
+        let item_p = promise_wrap_resolved(mut vm, items[i])
+        let _ = promise_perform_then(mut vm, item_p, JsValue.from_obj(res_fn), JsValue.from_obj(rej_fn), .None)
+    }
+    .Ok(JsValue.from_obj(out_p))
+}
+
+priv fn promise_static_all_settled(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match promise_combinator_check_this(mut vm, this_val) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let out_p = alloc_new_promise(mut vm)
+    let iterable = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let items = match ext_collect_iterable(mut vm, iterable) {
+        .Ok(v) => v
+        .Err(e) => {
+            promise_reject(mut vm, out_p, e)
+            return .Ok(JsValue.from_obj(out_p))
+        }
+    }
+    if items.len() == 0 {
+        let empty = vm.alloc_array([])
+        promise_fulfill(mut vm, out_p, JsValue.from_obj(empty))
+        return .Ok(JsValue.from_obj(out_p))
+    }
+    let count = items.len()
+    let results_elems: Vec<JsValue> = Vec.with_capacity(count)
+    for _i in 0..count { results_elems.push(JS_UNDEFINED) }
+    let results_arr = vm.alloc_array(move results_elems)
+    let shared = vm.alloc_object_with_proto(.None)
+    vm.define_prop(shared, vm.atoms.intern("rem"), JsValue.from_i32(count.to_i32()), ATTR_DEFAULT)
+    vm.define_prop(shared, vm.atoms.intern("arr"), JsValue.from_obj(results_arr), ATTR_DEFAULT)
+    vm.define_prop(shared, vm.atoms.intern("out"), JsValue.from_obj(out_p), ATTR_DEFAULT)
+
+    let a_shared = vm.atoms.intern("s")
+    let a_idx = vm.atoms.intern("i")
+    let a_called = vm.atoms.intern("c")
+    for i in 0..count {
+        let item_p = promise_wrap_resolved(mut vm, items[i])
+        let slot = vm.alloc_object_with_proto(.None)
+        vm.define_prop(slot, a_shared, JsValue.from_obj(shared), ATTR_DEFAULT)
+        vm.define_prop(slot, a_idx, JsValue.from_i32(i.to_i32()), ATTR_DEFAULT)
+        vm.define_prop(slot, a_called, JS_FALSE, ATTR_DEFAULT)
+        let on_ful = ext_make_closure(mut vm, FN_PROMISE_ALL_SETTLED_ON_FULFILL, JsValue.from_obj(slot))
+        let on_rej = ext_make_closure(mut vm, FN_PROMISE_ALL_SETTLED_ON_REJECT, JsValue.from_obj(slot))
+        let _ = promise_perform_then(mut vm, item_p, JsValue.from_obj(on_ful), JsValue.from_obj(on_rej), .None)
+    }
+    .Ok(JsValue.from_obj(out_p))
+}
+
+priv fn promise_all_settled_cb(mut vm: Vm, args: [JsValue], fulfilled: bool) -> Result<JsValue, JsValue> {
+    if args.len() == 0 || !args[0].is_obj() { return .Ok(JS_UNDEFINED) }
+    let slot = args[0].as_obj()
+    let val = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let a_called = vm.atoms.intern("c")
+    if vm.get_prop_readonly(slot, a_called).as_bool() { return .Ok(JS_UNDEFINED) }
+    let _ = vm.set_prop(slot, a_called, JS_TRUE)
+
+    let entry = vm.alloc_object()
+    let a_status = vm.atoms.intern("status")
+    if fulfilled {
+        let s = vm.alloc_string("fulfilled")
+        vm.define_prop(entry, a_status, JsValue.from_str(s), ATTR_DEFAULT)
+        vm.define_prop(entry, vein_core.ATOM_VALUE, val, ATTR_DEFAULT)
+    } else {
+        let s = vm.alloc_string("rejected")
+        vm.define_prop(entry, a_status, JsValue.from_str(s), ATTR_DEFAULT)
+        vm.define_prop(entry, vm.atoms.intern("reason"), val, ATTR_DEFAULT)
+    }
+
+    let shared = vm.get_prop_readonly(slot, vm.atoms.intern("s")).as_obj()
+    let idx = vm.get_prop_readonly(slot, vm.atoms.intern("i")).as_i32()
+    let arr_val = vm.get_prop_readonly(shared, vm.atoms.intern("arr"))
+    let _ = vm.set_elem(arr_val, JsValue.from_i32(idx), JsValue.from_obj(entry))
+    let a_rem = vm.atoms.intern("rem")
+    let rem = vm.get_prop_readonly(shared, a_rem).as_i32() - 1
+    let _ = vm.set_prop(shared, a_rem, JsValue.from_i32(rem))
+    if rem == 0 {
+        let out_p = vm.get_prop_readonly(shared, vm.atoms.intern("out")).as_obj()
+        promise_fulfill(mut vm, out_p, arr_val)
+    }
+    .Ok(JS_UNDEFINED)
+}
+
+priv fn make_aggregate_error(mut vm: Vm, errors_arr: ObjId, msg: str) -> ObjId {
+    let err = vm.alloc_error("AggregateError", msg)
+    vm.define_prop(err, vm.atoms.intern("errors"), JsValue.from_obj(errors_arr), ATTR_METHOD)
+    err
+}
+
+priv fn promise_static_any(mut vm: Vm, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match promise_combinator_check_this(mut vm, this_val) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let out_p = alloc_new_promise(mut vm)
+    let iterable = if args.len() > 0 { args[0] } else { JS_UNDEFINED }
+    let items = match ext_collect_iterable(mut vm, iterable) {
+        .Ok(v) => v
+        .Err(e) => {
+            promise_reject(mut vm, out_p, e)
+            return .Ok(JsValue.from_obj(out_p))
+        }
+    }
+    if items.len() == 0 {
+        let empty = vm.alloc_array([])
+        let agg = make_aggregate_error(mut vm, empty, "All promises were rejected")
+        promise_reject(mut vm, out_p, JsValue.from_obj(agg))
+        return .Ok(JsValue.from_obj(out_p))
+    }
+    let count = items.len()
+    let err_elems: Vec<JsValue> = Vec.with_capacity(count)
+    for _i in 0..count { err_elems.push(JS_UNDEFINED) }
+    let err_arr = vm.alloc_array(move err_elems)
+    let shared = vm.alloc_object_with_proto(.None)
+    vm.define_prop(shared, vm.atoms.intern("rem"), JsValue.from_i32(count.to_i32()), ATTR_DEFAULT)
+    vm.define_prop(shared, vm.atoms.intern("errs"), JsValue.from_obj(err_arr), ATTR_DEFAULT)
+    vm.define_prop(shared, vm.atoms.intern("out"), JsValue.from_obj(out_p), ATTR_DEFAULT)
+
+    let (res_fn, _) = promise_make_resolving_pair(mut vm, out_p)
+    let a_shared = vm.atoms.intern("s")
+    let a_idx = vm.atoms.intern("i")
+    let a_called = vm.atoms.intern("c")
+    for i in 0..count {
+        let item_p = promise_wrap_resolved(mut vm, items[i])
+        let slot = vm.alloc_object_with_proto(.None)
+        vm.define_prop(slot, a_shared, JsValue.from_obj(shared), ATTR_DEFAULT)
+        vm.define_prop(slot, a_idx, JsValue.from_i32(i.to_i32()), ATTR_DEFAULT)
+        vm.define_prop(slot, a_called, JS_FALSE, ATTR_DEFAULT)
+        let on_rej = ext_make_closure(mut vm, FN_PROMISE_ANY_ON_REJECT, JsValue.from_obj(slot))
+        let _ = promise_perform_then(mut vm, item_p, JsValue.from_obj(res_fn), JsValue.from_obj(on_rej), .None)
+    }
+    .Ok(JsValue.from_obj(out_p))
+}
+
+priv fn promise_any_on_reject_cb(mut vm: Vm, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if args.len() == 0 || !args[0].is_obj() { return .Ok(JS_UNDEFINED) }
+    let slot = args[0].as_obj()
+    let reason = if args.len() > 1 { args[1] } else { JS_UNDEFINED }
+    let a_called = vm.atoms.intern("c")
+    if vm.get_prop_readonly(slot, a_called).as_bool() { return .Ok(JS_UNDEFINED) }
+    let _ = vm.set_prop(slot, a_called, JS_TRUE)
+
+    let shared = vm.get_prop_readonly(slot, vm.atoms.intern("s")).as_obj()
+    let idx = vm.get_prop_readonly(slot, vm.atoms.intern("i")).as_i32()
+    let errs_val = vm.get_prop_readonly(shared, vm.atoms.intern("errs"))
+    let _ = vm.set_elem(errs_val, JsValue.from_i32(idx), reason)
+    let a_rem = vm.atoms.intern("rem")
+    let rem = vm.get_prop_readonly(shared, a_rem).as_i32() - 1
+    let _ = vm.set_prop(shared, a_rem, JsValue.from_i32(rem))
+    if rem == 0 {
+        let out_p = vm.get_prop_readonly(shared, vm.atoms.intern("out")).as_obj()
+        let agg = make_aggregate_error(mut vm, errs_val.as_obj(), "All promises were rejected")
+        promise_reject(mut vm, out_p, JsValue.from_obj(agg))
+    }
+    .Ok(JS_UNDEFINED)
+}

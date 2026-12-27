@@ -1,0 +1,1510 @@
+/// Browser-JS DOM Bridge: `BROWSER_HOST_FN_BASE` (0x20000..0x2FFFF), 1:1 `NodeId <-> ObjId`
+/// identity cache, native DOM host dispatch, and self-hosted Web/DOM JS bootstrap shim.
+namespace vein_browser
+
+/// Disjoint host function ID range for `pkg/browser` (`0x20000..0x2FFFF`).
+pub const BROWSER_HOST_FN_BASE: u32 = 0x20000u32
+
+pub const HOST_DOM_DOC_NODE: u32         = 0x20000u32
+pub const HOST_DOM_CREATE_ELEMENT: u32   = 0x20001u32
+pub const HOST_DOM_CREATE_ELEMENT_NS: u32 = 0x20002u32
+pub const HOST_DOM_CREATE_TEXT: u32      = 0x20003u32
+pub const HOST_DOM_CREATE_COMMENT: u32   = 0x20004u32
+pub const HOST_DOM_CREATE_FRAGMENT: u32  = 0x20005u32
+pub const HOST_DOM_APPEND_CHILD: u32     = 0x20006u32
+pub const HOST_DOM_INSERT_BEFORE: u32    = 0x20007u32
+pub const HOST_DOM_REMOVE_CHILD: u32     = 0x20008u32
+pub const HOST_DOM_REPLACE_CHILD: u32    = 0x20009u32
+pub const HOST_DOM_CLONE_NODE: u32       = 0x2000Au32
+pub const HOST_DOM_PARENT: u32           = 0x2000Bu32
+pub const HOST_DOM_FIRST_CHILD: u32      = 0x2000Cu32
+pub const HOST_DOM_LAST_CHILD: u32       = 0x2000Du32
+pub const HOST_DOM_NEXT_SIBLING: u32     = 0x2000Eu32
+pub const HOST_DOM_PREV_SIBLING: u32     = 0x2000Fu32
+pub const HOST_DOM_CHILDREN: u32         = 0x20010u32
+pub const HOST_DOM_NODE_TYPE: u32        = 0x20011u32
+pub const HOST_DOM_NODE_NAME: u32        = 0x20012u32
+pub const HOST_DOM_NAMESPACE: u32        = 0x20013u32
+pub const HOST_DOM_GET_TEXT_DATA: u32    = 0x20014u32
+pub const HOST_DOM_SET_TEXT_DATA: u32    = 0x20015u32
+pub const HOST_DOM_GET_TEXT_CONTENT: u32 = 0x20016u32
+pub const HOST_DOM_SET_TEXT_CONTENT: u32 = 0x20017u32
+pub const HOST_DOM_GET_ATTR: u32         = 0x20018u32
+pub const HOST_DOM_SET_ATTR: u32         = 0x20019u32
+pub const HOST_DOM_REMOVE_ATTR: u32      = 0x2001Au32
+pub const HOST_DOM_HAS_ATTR: u32         = 0x2001Bu32
+pub const HOST_DOM_ATTR_LIST: u32        = 0x2001Cu32
+pub const HOST_DOM_OUTER_HTML: u32       = 0x2001Du32
+pub const HOST_DOM_INNER_HTML_GET: u32   = 0x2001Eu32
+pub const HOST_DOM_INNER_HTML_SET: u32   = 0x2001Fu32
+pub const HOST_DOM_GET_BY_ID: u32        = 0x20020u32
+pub const HOST_DOM_GET_BY_TAG: u32       = 0x20021u32
+pub const HOST_DOM_GET_BY_CLASS: u32     = 0x20022u32
+pub const HOST_DOM_QUERY_SELECTOR: u32   = 0x20023u32
+pub const HOST_DOM_QUERY_ALL: u32        = 0x20024u32
+pub const HOST_DOM_MATCHES: u32          = 0x20025u32
+pub const HOST_DOM_COMPUTED_STYLE: u32   = 0x20026u32
+pub const HOST_DOM_BOUNDING_RECT: u32    = 0x20027u32
+pub const HOST_DOM_TEMPLATE_CONTENT: u32 = 0x20028u32
+pub const HOST_DOM_CONTAINS: u32         = 0x20029u32
+pub const HOST_DOM_PROPAGATION_PATH: u32 = 0x2002Au32
+pub const HOST_WIN_SIZE: u32             = 0x20030u32
+pub const HOST_HIST_PUSH: u32            = 0x20031u32
+pub const HOST_HIST_REPLACE: u32         = 0x20032u32
+pub const HOST_HIST_STATE: u32           = 0x20033u32
+pub const HOST_HIST_LEN: u32             = 0x20034u32
+pub const HOST_LOC_HREF: u32             = 0x20035u32
+pub const HOST_COOKIE_GET: u32           = 0x20036u32
+pub const HOST_COOKIE_SET: u32           = 0x20037u32
+pub const HOST_STORAGE_GET: u32          = 0x20038u32
+pub const HOST_STORAGE_SET: u32          = 0x20039u32
+pub const HOST_STORAGE_REMOVE: u32       = 0x2003Au32
+pub const HOST_STORAGE_CLEAR: u32        = 0x2003Bu32
+pub const HOST_RAF_SCHEDULE: u32         = 0x2003Cu32
+pub const HOST_RAF_CANCEL: u32           = 0x2003Du32
+pub const HOST_READY_STATE: u32          = 0x2003Eu32
+pub const HOST_SET_DOM_PROTOS: u32       = 0x20042u32
+pub const HOST_CONSOLE_LOG: u32          = 0x20043u32
+pub const HOST_SET_TIMEOUT: u32          = 0x20044u32
+pub const HOST_CLEAR_TIMEOUT: u32        = 0x20045u32
+pub const HOST_QUEUE_MICROTASK: u32      = 0x20046u32
+pub const HOST_PERF_NOW: u32             = 0x20047u32
+pub const HOST_DOC_TITLE_GET: u32        = 0x20048u32
+pub const HOST_DOC_TITLE_SET: u32        = 0x20049u32
+pub const HOST_DOM_ELEMENT_CHILDREN: u32 = 0x2004Au32
+pub const HOST_COMPILE_HANDLER: u32      = 0x2004Bu32
+pub const HOST_WASM_VALIDATE: u32        = 0x2004Cu32
+pub const HOST_WASM_COMPILE: u32         = 0x2004Du32
+pub const HOST_WASM_INSTANTIATE: u32     = 0x2004Eu32
+pub const HOST_WASM_EXPORTS: u32         = 0x2004Fu32
+pub const HOST_WASM_CALL: u32            = 0x20050u32
+
+pub const HOST_OBJ_KIND_DOM_NODE: u16 = 1u16
+
+@derive(Copy, Eq, Show)
+pub struct RafEntry {
+    pub id: u32
+    pub callback: vein_js_vm.JsValue
+    pub canceled: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimerEntry {
+    pub id: u32
+    pub delay_ms: u64
+    pub callback: vein_js_vm.JsValue
+    pub canceled: bool
+    pub fired: bool
+}
+
+/// Bidirectional 1:1 cache between `vein_dom.NodeId` and `vein_js_vm.ObjId` with recycled GC root slots.
+/// Guarantees `document.getElementById("a") === document.getElementById("a")` and O(live) GC marking.
+pub struct NodeWrapperMap {
+    pub node_to_obj: Map<u32, vein_js_vm.ObjId>
+    pub obj_to_node: Map<u32, vein_dom.NodeId>
+    pub node_to_root_slot: Map<u32, u64>
+    pub free_root_slots: Vec<u64>
+}
+
+pub fn NodeWrapperMap.new() -> NodeWrapperMap {
+    NodeWrapperMap {
+        node_to_obj: Map.new()
+        obj_to_node: Map.new()
+        node_to_root_slot: Map.new()
+        free_root_slots: []
+    }
+}
+
+pub struct BrowserDomBridge {
+    pub wrappers: NodeWrapperMap
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub history: SessionHistory
+    pub cookies: CookieJar
+    pub local_storage: OriginStorage
+    pub session_storage: OriginStorage
+    pub raf_queue: Vec<RafEntry>
+    pub next_raf_id: u32
+    pub timers: Vec<TimerEntry>
+    pub next_timer_id: u32
+    pub perf_tick_ms: f64
+    pub console_logs: Vec<str>
+    pub ready_state: str
+    pub doc_proto: Option<vein_js_vm.ObjId>
+    pub elem_proto: Option<vein_js_vm.ObjId>
+    pub div_proto: Option<vein_js_vm.ObjId>
+    pub unknown_proto: Option<vein_js_vm.ObjId>
+    pub text_proto: Option<vein_js_vm.ObjId>
+    pub comment_proto: Option<vein_js_vm.ObjId>
+    pub frag_proto: Option<vein_js_vm.ObjId>
+    pub wasm_modules: Vec<WasmModule>
+    pub wasm_instances: Vec<WasmInstance>
+}
+
+pub fn BrowserDomBridge.new(initial_url: str, width: u32, height: u32) -> BrowserDomBridge {
+    BrowserDomBridge {
+        wrappers: NodeWrapperMap.new()
+        viewport_w: width
+        viewport_h: height
+        history: SessionHistory.new(initial_url)
+        cookies: CookieJar.new()
+        local_storage: OriginStorage.new()
+        session_storage: OriginStorage.new()
+        raf_queue: []
+        next_raf_id: 1u32
+        timers: []
+        next_timer_id: 1u32
+        perf_tick_ms: 1.0
+        console_logs: []
+        ready_state: "loading"
+        doc_proto: .None
+        elem_proto: .None
+        div_proto: .None
+        unknown_proto: .None
+        text_proto: .None
+        comment_proto: .None
+        frag_proto: .None
+        wasm_modules: []
+        wasm_instances: []
+    }
+}
+
+priv fn is_known_html_tag(tag: str) -> bool {
+    tag == "html" || tag == "head" || tag == "body" || tag == "div" || tag == "span"
+        || tag == "p" || tag == "a" || tag == "b" || tag == "i" || tag == "em"
+        || tag == "strong" || tag == "br" || tag == "hr" || tag == "img" || tag == "ul"
+        || tag == "ol" || tag == "li" || tag == "table" || tag == "thead" || tag == "tbody"
+        || tag == "tfoot" || tag == "tr" || tag == "td" || tag == "th" || tag == "caption"
+        || tag == "form" || tag == "input" || tag == "button" || tag == "select" || tag == "option"
+        || tag == "textarea" || tag == "label" || tag == "script" || tag == "style" || tag == "link"
+        || tag == "meta" || tag == "title" || tag == "template" || tag == "dialog"
+        || tag == "section" || tag == "article" || tag == "header" || tag == "footer"
+        || tag == "nav" || tag == "main" || tag == "aside" || tag == "pre" || tag == "code"
+        || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+        || tag == "blockquote" || tag == "figure" || tag == "figcaption" || tag == "canvas"
+        || tag == "iframe" || tag == "video" || tag == "audio" || tag == "source" || tag == "slot"
+}
+
+priv fn proto_for_node(bridge: BrowserDomBridge, dom: vein_dom.DomArena, node_id: vein_dom.NodeId) -> Option<vein_js_vm.ObjId> {
+    if dom.is_document(node_id) { return bridge.doc_proto }
+    if dom.is_element(node_id) {
+        if dom.namespace(node_id) == .Some(.Html) {
+            let tag = dom.tag_name(node_id) ?? ""
+            if tag == "div" && bridge.div_proto is .Some(_) {
+                return bridge.div_proto
+            }
+            if !is_known_html_tag(tag) && bridge.unknown_proto is .Some(_) {
+                return bridge.unknown_proto
+            }
+        }
+        return bridge.elem_proto
+    }
+    if dom.is_text(node_id) { return bridge.text_proto }
+    if dom.is_comment(node_id) { return bridge.comment_proto }
+    if dom.is_fragment(node_id) { return bridge.frag_proto }
+    bridge.elem_proto
+}
+
+priv fn pin_wrapper_slot(mut bridge: BrowserDomBridge, mut vm: vein_js_vm.Vm, node_raw: u32, obj: vein_js_vm.ObjId) {
+    let val = vein_js_vm.JsValue.from_obj(obj)
+    let flen = bridge.wrappers.free_root_slots.len()
+    let slot: u64 = if flen > 0u64 {
+        let s = bridge.wrappers.free_root_slots[flen - 1u64]
+        bridge.wrappers.free_root_slots.truncate(flen - 1u64)
+        vm.pinned_roots[s] = val
+        s
+    } else {
+        let s = vm.pinned_roots.len()
+        vm.pin_root(val)
+        s
+    }
+    let _ = bridge.wrappers.node_to_root_slot.insert(node_raw, slot)
+}
+
+/// Releases cached JS wrappers and recycles GC root slots for an entire replaced DOM subtree.
+pub fn BrowserDomBridge.release_subtree(
+    mut bridge: BrowserDomBridge,
+    mut vm: vein_js_vm.Vm,
+    dom: vein_dom.DomArena,
+    root_id: vein_dom.NodeId,
+) {
+    let stack: Vec<vein_dom.NodeId> = [root_id]
+    while stack.len() > 0u64 {
+        let last = stack.len() - 1u64
+        let nid = stack[last]
+        stack.truncate(last)
+        let ch_opt = dom.first_child(nid)
+        while ch_opt is .Some(cid) {
+            stack.push(cid)
+            ch_opt = dom.next_sibling(cid)
+        }
+        let existing_obj = bridge.wrappers.node_to_obj.remove(nid.raw)
+        if existing_obj is .Some(oid) {
+            let _ = bridge.wrappers.obj_to_node.remove(oid.raw)
+        }
+        let existing_slot = bridge.wrappers.node_to_root_slot.remove(nid.raw)
+        if existing_slot is .Some(slot) {
+            if slot < vm.pinned_roots.len() {
+                vm.pinned_roots[slot] = vein_js_vm.JsValue.undefined()
+                bridge.wrappers.free_root_slots.push(slot)
+            }
+        }
+    }
+}
+
+/// Returns the cached JS `ObjId` for `node_id`, creating & pinning a prototype-wired host object.
+pub fn BrowserDomBridge.wrap_node_in(
+    mut bridge: BrowserDomBridge,
+    mut vm: vein_js_vm.Vm,
+    dom: vein_dom.DomArena,
+    node_id: vein_dom.NodeId,
+) -> vein_js_vm.ObjId {
+    let existing: Option<vein_js_vm.ObjId> = try bridge.wrappers.node_to_obj.get(node_id.raw)
+    if existing is .Some(obj_id) {
+        return obj_id
+    }
+    let proto = proto_for_node(bridge, dom, node_id)
+    let obj = vm.alloc_host_obj(HOST_OBJ_KIND_DOM_NODE, node_id.raw, proto)
+    pin_wrapper_slot(mut bridge, mut vm, node_id.raw, obj)
+    let _ = bridge.wrappers.node_to_obj.insert(node_id.raw, obj)
+    let _ = bridge.wrappers.obj_to_node.insert(obj.raw, node_id)
+    obj
+}
+
+/// Returns the cached JS `ObjId` for `node_id` (uses `elem_proto` fallback when `DomArena` is absent).
+pub fn BrowserDomBridge.wrap_node(
+    mut bridge: BrowserDomBridge,
+    mut vm: vein_js_vm.Vm,
+    node_id: vein_dom.NodeId,
+) -> vein_js_vm.ObjId {
+    let existing: Option<vein_js_vm.ObjId> = try bridge.wrappers.node_to_obj.get(node_id.raw)
+    if existing is .Some(obj_id) {
+        return obj_id
+    }
+    let obj = vm.alloc_host_obj(HOST_OBJ_KIND_DOM_NODE, node_id.raw, bridge.elem_proto)
+    pin_wrapper_slot(mut bridge, mut vm, node_id.raw, obj)
+    let _ = bridge.wrappers.node_to_obj.insert(node_id.raw, obj)
+    let _ = bridge.wrappers.obj_to_node.insert(obj.raw, node_id)
+    obj
+}
+
+/// Resolves a JS `ObjId` back to its underlying `vein_dom.NodeId`, if it is a DOM node wrapper.
+pub fn BrowserDomBridge.unwrap_obj(bridge: BrowserDomBridge, obj_id: vein_js_vm.ObjId) -> Option<vein_dom.NodeId> {
+    let found: Option<vein_dom.NodeId> = try bridge.wrappers.obj_to_node.get(obj_id.raw)
+    found
+}
+
+/// Resolves a `JsValue` (either a DOM wrapper object or integer `NodeId`) to `vein_dom.NodeId`.
+pub fn BrowserDomBridge.unwrap_val(bridge: BrowserDomBridge, val: vein_js_vm.JsValue) -> Option<vein_dom.NodeId> {
+    if val.is_obj() {
+        return bridge.unwrap_obj(val.as_obj())
+    }
+    if val.is_int() {
+        let raw = val.as_i32()
+        if raw >= 0i32 {
+            return .Some(vein_dom.NodeId.new(raw.to_u32()))
+        }
+    }
+    .None
+}
+
+/// Registers all `__vein_dom_*` native host functions (`0x20000..`) on `vm`'s global object.
+pub fn BrowserDomBridge.register_host_fns(bridge: BrowserDomBridge, mut vm: vein_js_vm.Vm) {
+    let _ = bridge.viewport_w
+    let _ = vm.register_host_fn("__vein_dom_doc", HOST_DOM_DOC_NODE)
+    let _ = vm.register_host_fn("__vein_dom_create_el", HOST_DOM_CREATE_ELEMENT)
+    let _ = vm.register_host_fn("__vein_dom_create_el_ns", HOST_DOM_CREATE_ELEMENT_NS)
+    let _ = vm.register_host_fn("__vein_dom_create_text", HOST_DOM_CREATE_TEXT)
+    let _ = vm.register_host_fn("__vein_dom_create_comment", HOST_DOM_CREATE_COMMENT)
+    let _ = vm.register_host_fn("__vein_dom_create_frag", HOST_DOM_CREATE_FRAGMENT)
+    let _ = vm.register_host_fn("__vein_dom_append", HOST_DOM_APPEND_CHILD)
+    let _ = vm.register_host_fn("__vein_dom_insert_before", HOST_DOM_INSERT_BEFORE)
+    let _ = vm.register_host_fn("__vein_dom_remove", HOST_DOM_REMOVE_CHILD)
+    let _ = vm.register_host_fn("__vein_dom_replace", HOST_DOM_REPLACE_CHILD)
+    let _ = vm.register_host_fn("__vein_dom_clone", HOST_DOM_CLONE_NODE)
+    let _ = vm.register_host_fn("__vein_dom_parent", HOST_DOM_PARENT)
+    let _ = vm.register_host_fn("__vein_dom_first_child", HOST_DOM_FIRST_CHILD)
+    let _ = vm.register_host_fn("__vein_dom_last_child", HOST_DOM_LAST_CHILD)
+    let _ = vm.register_host_fn("__vein_dom_next_sib", HOST_DOM_NEXT_SIBLING)
+    let _ = vm.register_host_fn("__vein_dom_prev_sib", HOST_DOM_PREV_SIBLING)
+    let _ = vm.register_host_fn("__vein_dom_children", HOST_DOM_CHILDREN)
+    let _ = vm.register_host_fn("__vein_dom_node_type", HOST_DOM_NODE_TYPE)
+    let _ = vm.register_host_fn("__vein_dom_node_name", HOST_DOM_NODE_NAME)
+    let _ = vm.register_host_fn("__vein_dom_ns", HOST_DOM_NAMESPACE)
+    let _ = vm.register_host_fn("__vein_dom_get_data", HOST_DOM_GET_TEXT_DATA)
+    let _ = vm.register_host_fn("__vein_dom_set_data", HOST_DOM_SET_TEXT_DATA)
+    let _ = vm.register_host_fn("__vein_dom_get_text", HOST_DOM_GET_TEXT_CONTENT)
+    let _ = vm.register_host_fn("__vein_dom_set_text", HOST_DOM_SET_TEXT_CONTENT)
+    let _ = vm.register_host_fn("__vein_dom_get_attr", HOST_DOM_GET_ATTR)
+    let _ = vm.register_host_fn("__vein_dom_set_attr", HOST_DOM_SET_ATTR)
+    let _ = vm.register_host_fn("__vein_dom_rem_attr", HOST_DOM_REMOVE_ATTR)
+    let _ = vm.register_host_fn("__vein_dom_has_attr", HOST_DOM_HAS_ATTR)
+    let _ = vm.register_host_fn("__vein_dom_outer_html", HOST_DOM_OUTER_HTML)
+    let _ = vm.register_host_fn("__vein_dom_inner_html_get", HOST_DOM_INNER_HTML_GET)
+    let _ = vm.register_host_fn("__vein_dom_inner_html_set", HOST_DOM_INNER_HTML_SET)
+    let _ = vm.register_host_fn("__vein_dom_by_id", HOST_DOM_GET_BY_ID)
+    let _ = vm.register_host_fn("__vein_dom_by_tag", HOST_DOM_GET_BY_TAG)
+    let _ = vm.register_host_fn("__vein_dom_by_class", HOST_DOM_GET_BY_CLASS)
+    let _ = vm.register_host_fn("__vein_dom_qs", HOST_DOM_QUERY_SELECTOR)
+    let _ = vm.register_host_fn("__vein_dom_qsa", HOST_DOM_QUERY_ALL)
+    let _ = vm.register_host_fn("__vein_dom_matches", HOST_DOM_MATCHES)
+    let _ = vm.register_host_fn("__vein_dom_computed_style", HOST_DOM_COMPUTED_STYLE)
+    let _ = vm.register_host_fn("__vein_dom_rect", HOST_DOM_BOUNDING_RECT)
+    let _ = vm.register_host_fn("__vein_dom_tpl_content", HOST_DOM_TEMPLATE_CONTENT)
+    let _ = vm.register_host_fn("__vein_dom_contains", HOST_DOM_CONTAINS)
+    let _ = vm.register_host_fn("__vein_dom_path", HOST_DOM_PROPAGATION_PATH)
+    let _ = vm.register_host_fn("__vein_win_size", HOST_WIN_SIZE)
+    let _ = vm.register_host_fn("__vein_hist_push", HOST_HIST_PUSH)
+    let _ = vm.register_host_fn("__vein_hist_replace", HOST_HIST_REPLACE)
+    let _ = vm.register_host_fn("__vein_hist_state", HOST_HIST_STATE)
+    let _ = vm.register_host_fn("__vein_hist_len", HOST_HIST_LEN)
+    let _ = vm.register_host_fn("__vein_loc_href", HOST_LOC_HREF)
+    let _ = vm.register_host_fn("__vein_cookie_get", HOST_COOKIE_GET)
+    let _ = vm.register_host_fn("__vein_cookie_set", HOST_COOKIE_SET)
+    let _ = vm.register_host_fn("__vein_storage_get", HOST_STORAGE_GET)
+    let _ = vm.register_host_fn("__vein_storage_set", HOST_STORAGE_SET)
+    let _ = vm.register_host_fn("__vein_storage_rem", HOST_STORAGE_REMOVE)
+    let _ = vm.register_host_fn("__vein_storage_clear", HOST_STORAGE_CLEAR)
+    let _ = vm.register_host_fn("__vein_raf_schedule", HOST_RAF_SCHEDULE)
+    let _ = vm.register_host_fn("__vein_raf_cancel", HOST_RAF_CANCEL)
+    let _ = vm.register_host_fn("__vein_ready_state", HOST_READY_STATE)
+    let _ = vm.register_host_fn("__vein_set_dom_protos", HOST_SET_DOM_PROTOS)
+    let _ = vm.register_host_fn("__vein_console_log", HOST_CONSOLE_LOG)
+    let _ = vm.register_host_fn("__vein_set_timeout", HOST_SET_TIMEOUT)
+    let _ = vm.register_host_fn("__vein_clear_timeout", HOST_CLEAR_TIMEOUT)
+    let _ = vm.register_host_fn("__vein_queue_microtask", HOST_QUEUE_MICROTASK)
+    let _ = vm.register_host_fn("__vein_perf_now", HOST_PERF_NOW)
+    let _ = vm.register_host_fn("__vein_doc_title_get", HOST_DOC_TITLE_GET)
+    let _ = vm.register_host_fn("__vein_doc_title_set", HOST_DOC_TITLE_SET)
+    let _ = vm.register_host_fn("__vein_dom_el_children", HOST_DOM_ELEMENT_CHILDREN)
+    let _ = vm.register_host_fn("__vein_dom_attrs", HOST_DOM_ATTR_LIST)
+    let _ = vm.register_host_fn("__vein_compile_handler", HOST_COMPILE_HANDLER)
+    let _ = vm.register_host_fn("__vein_wasm_validate", HOST_WASM_VALIDATE)
+    let _ = vm.register_host_fn("__vein_wasm_compile", HOST_WASM_COMPILE)
+    let _ = vm.register_host_fn("__vein_wasm_instantiate", HOST_WASM_INSTANTIATE)
+    let _ = vm.register_host_fn("__vein_wasm_exports", HOST_WASM_EXPORTS)
+    let _ = vm.register_host_fn("__vein_wasm_call", HOST_WASM_CALL)
+    register_css_dom_host_fns(mut vm)
+}
+
+priv fn own_dom_str(s: str) -> str from {} {
+    let b: [u8] = s
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+priv fn arg_at(args: [vein_js_vm.JsValue], idx: u64) -> vein_js_vm.JsValue {
+    if idx < args.len() { args[idx] } else { vein_js_vm.JsValue.undefined() }
+}
+
+priv fn wrap_opt_node_in(
+    mut bridge: BrowserDomBridge,
+    mut vm: vein_js_vm.Vm,
+    dom: vein_dom.DomArena,
+    opt: Option<vein_dom.NodeId>,
+) -> vein_js_vm.JsValue {
+    if opt is .Some(nid) {
+        vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, nid))
+    } else {
+        vein_js_vm.JsValue.null()
+    }
+}
+
+priv fn wrap_node_vec_in(
+    mut bridge: BrowserDomBridge,
+    mut vm: vein_js_vm.Vm,
+    dom: vein_dom.DomArena,
+    ids: Vec<vein_dom.NodeId>,
+) -> vein_js_vm.JsValue {
+    let elems: Vec<vein_js_vm.JsValue> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        elems.push(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, ids[i])))
+    }
+    vein_js_vm.JsValue.from_obj(vm.alloc_array(move elems))
+}
+
+priv fn wrap_opt_node(
+    mut bridge: BrowserDomBridge,
+    mut vm: vein_js_vm.Vm,
+    opt: Option<vein_dom.NodeId>,
+) -> vein_js_vm.JsValue {
+    if opt is .Some(nid) {
+        vein_js_vm.JsValue.from_obj(bridge.wrap_node(mut vm, nid))
+    } else {
+        vein_js_vm.JsValue.null()
+    }
+}
+
+priv fn wrap_node_vec(
+    mut bridge: BrowserDomBridge,
+    mut vm: vein_js_vm.Vm,
+    ids: Vec<vein_dom.NodeId>,
+) -> vein_js_vm.JsValue {
+    let elems: Vec<vein_js_vm.JsValue> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        elems.push(vein_js_vm.JsValue.from_obj(bridge.wrap_node(mut vm, ids[i])))
+    }
+    vein_js_vm.JsValue.from_obj(vm.alloc_array(move elems))
+}
+
+priv fn current_origin_parts(bridge: BrowserDomBridge) -> (str, str, str) {
+    let cur = bridge.history.current_url()
+    let parsed: Option<vein_core.Url> = try vein_core.Url.parse(cur)
+    if parsed is .Some(u) {
+        let origin = if u.port is .Some(p) {
+            "${u.scheme}://${u.host}:$p"
+        } else {
+            "${u.scheme}://${u.host}"
+        }
+        let host_copy: [u8] = u.host
+        let path_copy: [u8] = u.path
+        let host_s = std.text.from_utf8_slice(host_copy) ?? "localhost"
+        let path_s = std.text.from_utf8_slice(path_copy) ?? "/"
+        (origin, host_s, path_s)
+    } else {
+        ("null", "localhost", "/")
+    }
+}
+
+/// Dispatches core DOM/Window/History/Storage/Cookie/rAF host function calls (`0x20000..0x2FFFF`).
+/// Returns `.Some(result)` if handled here, or `.None` for CSS/Layout/HTML-dependent ops
+/// (`QUERY_SELECTOR`, `INNER_HTML_SET`, `COMPUTED_STYLE`, `BOUNDING_RECT`) handled by `Page`.
+pub fn BrowserDomBridge.dispatch_core_dom_call(
+    mut bridge: BrowserDomBridge,
+    mut vm: vein_js_vm.Vm,
+    mut dom: vein_dom.DomArena,
+    host_fn_id: u32,
+    args: [vein_js_vm.JsValue],
+) -> Option<vein_js_vm.JsValue> {
+    if host_fn_id == HOST_DOM_DOC_NODE {
+        return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, dom.doc())))
+    }
+    if host_fn_id == HOST_DOM_CREATE_ELEMENT {
+        let tag = vm.to_utf8(arg_at(args, 0u64))
+        let id = dom.create_element(tag)
+        return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, id)))
+    }
+    if host_fn_id == HOST_DOM_CREATE_ELEMENT_NS {
+        let ns_uri = vm.to_utf8(arg_at(args, 0u64))
+        let tag = vm.to_utf8(arg_at(args, 1u64))
+        let ns = vein_dom.Namespace.from_uri(ns_uri)
+        let id = dom.create_element_ns(tag, ns)
+        return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, id)))
+    }
+    if host_fn_id == HOST_DOM_CREATE_TEXT {
+        let data = vm.to_utf8(arg_at(args, 0u64))
+        let id = dom.create_text(data)
+        return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, id)))
+    }
+    if host_fn_id == HOST_DOM_CREATE_COMMENT {
+        let data = vm.to_utf8(arg_at(args, 0u64))
+        let id = dom.create_comment(data)
+        return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, id)))
+    }
+    if host_fn_id == HOST_DOM_CREATE_FRAGMENT {
+        let id = dom.create_fragment()
+        return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, id)))
+    }
+    if host_fn_id == HOST_DOM_APPEND_CHILD {
+        let p_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let c_opt = bridge.unwrap_val(arg_at(args, 1u64))
+        if p_opt is .Some(p) && c_opt is .Some(c) {
+            let _ = dom.append_child(p, c)
+            return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, c)))
+        }
+        return .Some(vein_js_vm.JsValue.null())
+    }
+    if host_fn_id == HOST_DOM_INSERT_BEFORE {
+        let p_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let c_opt = bridge.unwrap_val(arg_at(args, 1u64))
+        let r_opt = bridge.unwrap_val(arg_at(args, 2u64))
+        if p_opt is .Some(p) && c_opt is .Some(c) {
+            let _ = dom.insert_before(p, c, r_opt)
+            return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, c)))
+        }
+        return .Some(vein_js_vm.JsValue.null())
+    }
+    if host_fn_id == HOST_DOM_REMOVE_CHILD {
+        let p_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let c_opt = bridge.unwrap_val(arg_at(args, 1u64))
+        if p_opt is .Some(p) && c_opt is .Some(c) {
+            let _ = dom.remove_child(p, c)
+            return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, c)))
+        }
+        return .Some(vein_js_vm.JsValue.null())
+    }
+    if host_fn_id == HOST_DOM_REPLACE_CHILD {
+        let p_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let n_opt = bridge.unwrap_val(arg_at(args, 1u64))
+        let o_opt = bridge.unwrap_val(arg_at(args, 2u64))
+        if p_opt is .Some(p) && n_opt is .Some(n) && o_opt is .Some(o) {
+            let _ = dom.replace_child(p, n, o)
+            return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, o)))
+        }
+        return .Some(vein_js_vm.JsValue.null())
+    }
+    if host_fn_id == HOST_DOM_CLONE_NODE {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let deep = vm.to_bool(arg_at(args, 1u64))
+        if id_opt is .Some(id) {
+            let cloned = dom.clone_node(id, deep)
+            return .Some(vein_js_vm.JsValue.from_obj(bridge.wrap_node_in(mut vm, dom, cloned)))
+        }
+        return .Some(vein_js_vm.JsValue.null())
+    }
+    if host_fn_id == HOST_DOM_PARENT {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let res: Option<vein_dom.NodeId> = if id_opt is .Some(id) { dom.parent(id) } else { .None }
+        return .Some(wrap_opt_node_in(mut bridge, mut vm, dom, res))
+    }
+    if host_fn_id == HOST_DOM_FIRST_CHILD {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let res: Option<vein_dom.NodeId> = if id_opt is .Some(id) { dom.first_child(id) } else { .None }
+        return .Some(wrap_opt_node_in(mut bridge, mut vm, dom, res))
+    }
+    if host_fn_id == HOST_DOM_LAST_CHILD {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let res: Option<vein_dom.NodeId> = if id_opt is .Some(id) { dom.last_child(id) } else { .None }
+        return .Some(wrap_opt_node_in(mut bridge, mut vm, dom, res))
+    }
+    if host_fn_id == HOST_DOM_NEXT_SIBLING {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let res: Option<vein_dom.NodeId> = if id_opt is .Some(id) { dom.next_sibling(id) } else { .None }
+        return .Some(wrap_opt_node_in(mut bridge, mut vm, dom, res))
+    }
+    if host_fn_id == HOST_DOM_PREV_SIBLING {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let res: Option<vein_dom.NodeId> = if id_opt is .Some(id) { dom.prev_sibling(id) } else { .None }
+        return .Some(wrap_opt_node_in(mut bridge, mut vm, dom, res))
+    }
+    if host_fn_id == HOST_DOM_CHILDREN {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let ids = if id_opt is .Some(id) { dom.children(id) } else { [] }
+        return .Some(wrap_node_vec_in(mut bridge, mut vm, dom, ids))
+    }
+    if host_fn_id == HOST_DOM_ELEMENT_CHILDREN {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let ids = if id_opt is .Some(id) { dom.element_children(id) } else { [] }
+        return .Some(wrap_node_vec_in(mut bridge, mut vm, dom, ids))
+    }
+    if host_fn_id == HOST_DOM_NODE_TYPE {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let code: i32 = if id_opt is .Some(id) {
+            if dom.is_element(id) { 1i32 }
+            else if dom.is_text(id) { 3i32 }
+            else if dom.is_comment(id) { 8i32 }
+            else if dom.is_document(id) { 9i32 }
+            else if dom.is_doctype(id) { 10i32 }
+            else if dom.is_fragment(id) { 11i32 }
+            else { 0i32 }
+        } else { 0i32 }
+        return .Some(vein_js_vm.JsValue.from_i32(code))
+    }
+    if host_fn_id == HOST_DOM_NODE_NAME {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let name = if id_opt is .Some(id) {
+            if dom.is_element(id) {
+                let raw = dom.tag_name(id) ?? ""
+                if dom.namespace(id) == .Some(.Html) { vein_core.ascii_upper(raw) } else { own_dom_str(raw) }
+            } else if dom.is_text(id) {
+                "#text"
+            } else if dom.is_comment(id) {
+                "#comment"
+            } else if dom.is_document(id) {
+                "#document"
+            } else if dom.is_fragment(id) {
+                "#document-fragment"
+            } else {
+                ""
+            }
+        } else { "" }
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(name)))
+    }
+    if host_fn_id == HOST_DOM_NAMESPACE {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        if id_opt is .Some(id) && dom.is_element(id) {
+            if dom.namespace(id) is .Some(ns) {
+                let uri = ns.uri()
+                return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(uri)))
+            }
+        }
+        return .Some(vein_js_vm.JsValue.null())
+    }
+    if host_fn_id == HOST_DOM_GET_TEXT_DATA {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let s = if id_opt is .Some(id) { own_dom_str(dom.text_data(id) ?? "") } else { "" }
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(s)))
+    }
+    if host_fn_id == HOST_DOM_SET_TEXT_DATA {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let val = vm.to_utf8(arg_at(args, 1u64))
+        if id_opt is .Some(id) {
+            dom.set_text_data(id, val)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_DOM_GET_TEXT_CONTENT {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let s = if id_opt is .Some(id) { dom.text_content(id) } else { "" }
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(s)))
+    }
+    if host_fn_id == HOST_DOM_SET_TEXT_CONTENT {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let val = vm.to_utf8(arg_at(args, 1u64))
+        if id_opt is .Some(id) {
+            if !dom.is_text(id) && !dom.is_comment(id) {
+                let existing = dom.children(id)
+                for ci in 0u64..existing.len() {
+                    bridge.release_subtree(mut vm, dom, existing[ci])
+                    let _ = dom.remove_child(id, existing[ci])
+                    dom.free_subtree(existing[ci])
+                }
+                if val != "" {
+                    let tn = dom.create_text(val)
+                    let _ = dom.append_child(id, tn)
+                }
+            } else {
+                dom.set_text_content(id, val)
+            }
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_DOM_GET_ATTR {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let name = vm.to_utf8(arg_at(args, 1u64))
+        if id_opt is .Some(id) {
+            let v_opt = dom.get_attr(id, name)
+            if v_opt is .Some(v) {
+                return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(v)))
+            }
+        }
+        return .Some(vein_js_vm.JsValue.null())
+    }
+    if host_fn_id == HOST_DOM_SET_ATTR {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let name = vm.to_utf8(arg_at(args, 1u64))
+        let val = vm.to_utf8(arg_at(args, 2u64))
+        if id_opt is .Some(id) {
+            dom.set_attr(id, name, val)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_DOM_REMOVE_ATTR {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let name = vm.to_utf8(arg_at(args, 1u64))
+        if id_opt is .Some(id) {
+            let _ = dom.remove_attr(id, name)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_DOM_HAS_ATTR {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let name = vm.to_utf8(arg_at(args, 1u64))
+        let has = if id_opt is .Some(id) { dom.has_attr(id, name) } else { false }
+        return .Some(vein_js_vm.JsValue.from_bool(has))
+    }
+    if host_fn_id == HOST_DOM_ATTR_LIST {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let arr_elems: Vec<vein_js_vm.JsValue> = []
+        if id_opt is .Some(id) {
+            let cnt = dom.attr_count(id)
+            let k_name = vm.atoms.intern("name")
+            let k_val = vm.atoms.intern("value")
+            for ai in 0u64..cnt {
+                if dom.attr_at(id, ai) is .Some(a) {
+                    let obj = vm.alloc_object()
+                    let _ = vm.set_prop(obj, k_name, vein_js_vm.JsValue.from_str(vm.alloc_string(a.local_name)))
+                    let _ = vm.set_prop(obj, k_val, vein_js_vm.JsValue.from_str(vm.alloc_string(a.value)))
+                    arr_elems.push(vein_js_vm.JsValue.from_obj(obj))
+                }
+            }
+        }
+        return .Some(vein_js_vm.JsValue.from_obj(vm.alloc_array(move arr_elems)))
+    }
+    if host_fn_id == HOST_DOM_OUTER_HTML {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let s = if id_opt is .Some(id) { vein_dom.serialize_outer_html(dom, id) } else { "" }
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(s)))
+    }
+    if host_fn_id == HOST_DOM_INNER_HTML_GET {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let s = if id_opt is .Some(id) { vein_dom.serialize_inner_html(dom, id) } else { "" }
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(s)))
+    }
+    if host_fn_id == HOST_DOM_INNER_HTML_SET {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let html_str = vm.to_utf8(arg_at(args, 1u64))
+        if id_opt is .Some(id) {
+            // Remove and reclaim existing children
+            let existing = dom.children(id)
+            for ci in 0u64..existing.len() {
+                bridge.release_subtree(mut vm, dom, existing[ci])
+                let _ = dom.remove_child(id, existing[ci])
+                dom.free_subtree(existing[ci])
+            }
+            let ctx_tag = own_dom_str(dom.tag_name(id) ?? "div")
+            let ctx_ns = dom.namespace(id) ?? .Html
+            let parsed_nodes = vein_html.parse_fragment(mut dom, ctx_tag, ctx_ns, html_str, true)
+            for pi in 0u64..parsed_nodes.len() {
+                let _ = dom.append_child(id, parsed_nodes[pi])
+            }
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_DOM_GET_BY_ID {
+        let target_id = vm.to_utf8(arg_at(args, 0u64))
+        return .Some(wrap_opt_node_in(mut bridge, mut vm, dom, dom.get_element_by_id(target_id)))
+    }
+    if host_fn_id == HOST_DOM_GET_BY_TAG {
+        let root_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let tag = vm.to_utf8(arg_at(args, 1u64))
+        let ids = if root_opt is .Some(r) {
+            dom.get_elements_by_tag_name_in(r, tag)
+        } else {
+            dom.get_elements_by_tag_name(tag)
+        }
+        return .Some(wrap_node_vec_in(mut bridge, mut vm, dom, ids))
+    }
+    if host_fn_id == HOST_DOM_GET_BY_CLASS {
+        let root_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let cls = vm.to_utf8(arg_at(args, 1u64))
+        let ids = if root_opt is .Some(r) {
+            dom.get_elements_by_class_name_in(r, cls)
+        } else {
+            dom.get_elements_by_class_name(cls)
+        }
+        return .Some(wrap_node_vec_in(mut bridge, mut vm, dom, ids))
+    }
+    if host_fn_id == HOST_DOM_TEMPLATE_CONTENT {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let res: Option<vein_dom.NodeId> = if id_opt is .Some(id) { dom.template_content(id) } else { .None }
+        return .Some(wrap_opt_node_in(mut bridge, mut vm, dom, res))
+    }
+    if host_fn_id == HOST_DOM_CONTAINS {
+        let a_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let d_opt = bridge.unwrap_val(arg_at(args, 1u64))
+        let res = if a_opt is .Some(a) && d_opt is .Some(d) { dom.contains(a, d) } else { false }
+        return .Some(vein_js_vm.JsValue.from_bool(res))
+    }
+    if host_fn_id == HOST_DOM_PROPAGATION_PATH {
+        let id_opt = bridge.unwrap_val(arg_at(args, 0u64))
+        let ids = if id_opt is .Some(id) { vein_dom.build_propagation_path(dom, id) } else { [] }
+        return .Some(wrap_node_vec_in(mut bridge, mut vm, dom, ids))
+    }
+    if host_fn_id == HOST_WIN_SIZE {
+        let elems: Vec<vein_js_vm.JsValue> = [
+            vein_js_vm.JsValue.from_i32(bridge.viewport_w.to_i32())
+            vein_js_vm.JsValue.from_i32(bridge.viewport_h.to_i32())
+        ]
+        return .Some(vein_js_vm.JsValue.from_obj(vm.alloc_array(move elems)))
+    }
+    if host_fn_id == HOST_HIST_PUSH {
+        let st = vm.to_utf8(arg_at(args, 0u64))
+        let ti = vm.to_utf8(arg_at(args, 1u64))
+        let url = vm.to_utf8(arg_at(args, 2u64))
+        bridge.history.push_state(st, ti, url)
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_HIST_REPLACE {
+        let st = vm.to_utf8(arg_at(args, 0u64))
+        let ti = vm.to_utf8(arg_at(args, 1u64))
+        let url = vm.to_utf8(arg_at(args, 2u64))
+        bridge.history.replace_state(st, ti, url)
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_HIST_STATE {
+        let st = bridge.history.current_state_json()
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(st)))
+    }
+    if host_fn_id == HOST_HIST_LEN {
+        return .Some(vein_js_vm.JsValue.from_i32(bridge.history.length().to_i32()))
+    }
+    if host_fn_id == HOST_LOC_HREF {
+        let href = bridge.history.current_url()
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(href)))
+    }
+    if host_fn_id == HOST_COOKIE_GET {
+        let (_, host, path) = current_origin_parts(bridge)
+        let s = bridge.cookies.cookie_header(host, path, false)
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(s)))
+    }
+    if host_fn_id == HOST_COOKIE_SET {
+        let (_, host, path) = current_origin_parts(bridge)
+        let val = vm.to_utf8(arg_at(args, 0u64))
+        bridge.cookies.set_from_header(val, host, path)
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_STORAGE_GET {
+        let (orig, _, _) = current_origin_parts(bridge)
+        let is_session = vm.to_bool(arg_at(args, 0u64))
+        let key = vm.to_utf8(arg_at(args, 1u64))
+        let v_opt = if is_session {
+            bridge.session_storage.get_item(orig, key)
+        } else {
+            bridge.local_storage.get_item(orig, key)
+        }
+        if v_opt is .Some(v) {
+            return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(v)))
+        }
+        return .Some(vein_js_vm.JsValue.null())
+    }
+    if host_fn_id == HOST_STORAGE_SET {
+        let (orig, _, _) = current_origin_parts(bridge)
+        let is_session = vm.to_bool(arg_at(args, 0u64))
+        let key = vm.to_utf8(arg_at(args, 1u64))
+        let val = vm.to_utf8(arg_at(args, 2u64))
+        if is_session {
+            bridge.session_storage.set_item(orig, key, val)
+        } else {
+            bridge.local_storage.set_item(orig, key, val)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_STORAGE_REMOVE {
+        let (orig, _, _) = current_origin_parts(bridge)
+        let is_session = vm.to_bool(arg_at(args, 0u64))
+        let key = vm.to_utf8(arg_at(args, 1u64))
+        if is_session {
+            bridge.session_storage.remove_item(orig, key)
+        } else {
+            bridge.local_storage.remove_item(orig, key)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_STORAGE_CLEAR {
+        let (orig, _, _) = current_origin_parts(bridge)
+        let is_session = vm.to_bool(arg_at(args, 0u64))
+        if is_session {
+            bridge.session_storage.clear_origin(orig)
+        } else {
+            bridge.local_storage.clear_origin(orig)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_RAF_SCHEDULE {
+        let cb = arg_at(args, 0u64)
+        let id = bridge.next_raf_id
+        bridge.next_raf_id += 1u32
+        vm.pin_root(cb)
+        bridge.raf_queue.push(RafEntry { id, callback: cb, canceled: false })
+        return .Some(vein_js_vm.JsValue.from_i32(id.to_i32()))
+    }
+    if host_fn_id == HOST_RAF_CANCEL {
+        let target = vm.to_u32(arg_at(args, 0u64))
+        for i in 0u64..bridge.raf_queue.len() {
+            if bridge.raf_queue[i].id == target {
+                bridge.raf_queue[i].canceled = true
+            }
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_READY_STATE {
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(bridge.ready_state)))
+    }
+    if host_fn_id == HOST_SET_DOM_PROTOS {
+        let a0 = arg_at(args, 0u64)
+        let a1 = arg_at(args, 1u64)
+        let a2 = arg_at(args, 2u64)
+        let a3 = arg_at(args, 3u64)
+        let a4 = arg_at(args, 4u64)
+        let a5 = arg_at(args, 5u64)
+        let a6 = arg_at(args, 6u64)
+        if a0.is_obj() { bridge.doc_proto = .Some(a0.as_obj()); vm.pin_root(a0) }
+        if a1.is_obj() { bridge.elem_proto = .Some(a1.as_obj()); vm.pin_root(a1) }
+        if a2.is_obj() { bridge.text_proto = .Some(a2.as_obj()); vm.pin_root(a2) }
+        if a3.is_obj() { bridge.comment_proto = .Some(a3.as_obj()); vm.pin_root(a3) }
+        if a4.is_obj() { bridge.frag_proto = .Some(a4.as_obj()); vm.pin_root(a4) }
+        if a5.is_obj() { bridge.div_proto = .Some(a5.as_obj()); vm.pin_root(a5) }
+        if a6.is_obj() { bridge.unknown_proto = .Some(a6.as_obj()); vm.pin_root(a6) }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_CONSOLE_LOG {
+        let out = std.bytes.Bytes.new()
+        for i in 0u64..args.len() {
+            if i > 0u64 { out.push_byte(32u8) }
+            out.push_str(vm.to_utf8(args[i]))
+        }
+        let line = std.bytes.Bytes.into_str(move out) ?? ""
+        bridge.console_logs.push(line)
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_SET_TIMEOUT {
+        let cb = arg_at(args, 0u64)
+        let delay = vm.to_i32(arg_at(args, 1u64))
+        let delay_ms = if delay > 0i32 { delay.to_u64() } else { 0u64 }
+        let tid = bridge.next_timer_id
+        bridge.next_timer_id += 1u32
+        vm.pin_root(cb)
+        bridge.timers.push(TimerEntry { id: tid, delay_ms, callback: cb, canceled: false, fired: false })
+        return .Some(vein_js_vm.JsValue.from_i32(tid.to_i32()))
+    }
+    if host_fn_id == HOST_CLEAR_TIMEOUT {
+        let target = vm.to_u32(arg_at(args, 0u64))
+        for i in 0u64..bridge.timers.len() {
+            if bridge.timers[i].id == target {
+                bridge.timers[i].canceled = true
+            }
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_QUEUE_MICROTASK {
+        let cb = arg_at(args, 0u64)
+        vm.enqueue_microtask(cb, vein_js_vm.JsValue.undefined(), [])
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_PERF_NOW {
+        let now = bridge.perf_tick_ms
+        bridge.perf_tick_ms += 0.25
+        return .Some(vein_js_vm.JsValue.from_f64(now))
+    }
+    if host_fn_id == HOST_DOC_TITLE_GET {
+        let titles = dom.get_elements_by_tag_name("title")
+        if titles.len() > 0u64 {
+            return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(dom.text_content(titles[0]))))
+        }
+        return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string("")))
+    }
+    if host_fn_id == HOST_DOC_TITLE_SET {
+        let new_title = vm.to_utf8(arg_at(args, 0u64))
+        let titles = dom.get_elements_by_tag_name("title")
+        if titles.len() > 0u64 {
+            dom.set_text_content(titles[0], new_title)
+        } else if dom.head_element() is .Some(head) {
+            let t_el = dom.create_element("title")
+            dom.set_text_content(t_el, new_title)
+            let _ = dom.append_child(head, t_el)
+        }
+        return .Some(vein_js_vm.JsValue.undefined())
+    }
+    if host_fn_id == HOST_COMPILE_HANDLER {
+        let code = vm.to_utf8(arg_at(args, 0u64))
+        let wrapped = "(function(event) {\n$code\n})"
+        match vein_js_vm.compile_script(mut vm, wrapped, false) {
+            .Ok(pid) => {
+                match vm.start_proto(pid) {
+                    .Done(fn_val) => return .Some(fn_val)
+                    _ => return .Some(vein_js_vm.JsValue.null())
+                }
+            }
+            .Err(_) => return .Some(vein_js_vm.JsValue.null())
+        }
+    }
+    if host_fn_id == HOST_WASM_VALIDATE {
+        let raw = js_val_to_wasm_bytes(vm, arg_at(args, 0u64))
+        return .Some(vein_js_vm.JsValue.from_bool(wasm_validate(raw.view_of())))
+    }
+    if host_fn_id == HOST_WASM_COMPILE {
+        let raw = js_val_to_wasm_bytes(vm, arg_at(args, 0u64))
+        let res = try {
+            let m = wasm_decode_module(raw.view_of())?
+            let mid = bridge.wasm_modules.len().to_i32()
+            bridge.wasm_modules.push(move m)
+            vein_js_vm.JsValue.from_i32(mid)
+        } catch {
+            e => vein_js_vm.JsValue.from_str(vm.alloc_string("ERR:$e"))
+        }
+        return .Some(res)
+    }
+    if host_fn_id == HOST_WASM_INSTANTIATE {
+        let mid = vm.to_i32(arg_at(args, 0u64))
+        if mid < 0i32 || mid.to_u64() >= bridge.wasm_modules.len() {
+            return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string("ERR:invalid WebAssembly module handle")))
+        }
+        let res = try {
+            let inst = wasm_instantiate(bridge.wasm_modules[mid.to_u64()])?
+            let iid = bridge.wasm_instances.len().to_i32()
+            bridge.wasm_instances.push(move inst)
+            vein_js_vm.JsValue.from_i32(iid)
+        } catch {
+            e => vein_js_vm.JsValue.from_str(vm.alloc_string("ERR:$e"))
+        }
+        return .Some(res)
+    }
+    if host_fn_id == HOST_WASM_EXPORTS {
+        let iid = vm.to_i32(arg_at(args, 0u64))
+        let elems: Vec<vein_js_vm.JsValue> = []
+        if iid >= 0i32 && iid.to_u64() < bridge.wasm_instances.len() {
+            let k_name = vm.atoms.intern("name")
+            let k_kind = vm.atoms.intern("kind")
+            let ex_len = bridge.wasm_instances[iid.to_u64()].module.exports.len()
+            for ei in 0u64..ex_len {
+                let .Some(ex) = bridge.wasm_instances[iid.to_u64()].module.exports.get_view(ei) else { continue }
+                let kstr = match ex.kind {
+                    .Func => "function"
+                    .Table => "table"
+                    .Memory => "memory"
+                    .Global => "global"
+                }
+                let obj = vm.alloc_object()
+                let _ = vm.set_prop(obj, k_name, vein_js_vm.JsValue.from_str(vm.alloc_string(ex.name)))
+                let _ = vm.set_prop(obj, k_kind, vein_js_vm.JsValue.from_str(vm.alloc_string(kstr)))
+                elems.push(vein_js_vm.JsValue.from_obj(obj))
+            }
+        }
+        return .Some(vein_js_vm.JsValue.from_obj(vm.alloc_array(move elems)))
+    }
+    if host_fn_id == HOST_WASM_CALL {
+        let iid = vm.to_i32(arg_at(args, 0u64))
+        let fname = vm.to_utf8(arg_at(args, 1u64))
+        if iid < 0i32 || iid.to_u64() >= bridge.wasm_instances.len() {
+            return .Some(vein_js_vm.JsValue.undefined())
+        }
+        let wargs: Vec<WasmVal> = []
+        let args_v = arg_at(args, 2u64)
+        if args_v.is_obj() {
+            let aidx = args_v.as_obj().raw.to_u64()
+            if aidx < vm.heap.objects.len() {
+                if vm.heap.objects[aidx].obj.kind is .Array(arr_id) {
+                    if arr_id.to_u64() < vm.heap.arrays.len() {
+                        let elems = vm.heap.arrays[arr_id.to_u64()].elems.view_of()
+                        for ai in 0u64..elems.len() {
+                            let v = elems[ai]
+                            if v.is_int() {
+                                wargs.push(.I32(v.as_i32()))
+                            } else {
+                                wargs.push(.I32(vm.to_i32(v)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let res = try {
+            let rets = wasm_call_export(mut bridge.wasm_instances[iid.to_u64()], fname, wargs.view_of())?
+            if rets.len() == 0u64 {
+                vein_js_vm.JsValue.undefined()
+            } else {
+                match rets[0] {
+                    .I32(n) => vein_js_vm.JsValue.from_i32(n)
+                    .I64(n) => vein_js_vm.JsValue.from_f64(n.to_f64())
+                    .F32(f) => vein_js_vm.JsValue.from_f64(f.to_f64())
+                    .F64(f) => vein_js_vm.JsValue.from_f64(f)
+                }
+            }
+        } catch {
+            e => vein_js_vm.JsValue.from_str(vm.alloc_string("WASM_TRAP:$e"))
+        }
+        return .Some(res)
+    }
+    .None
+}
+
+priv fn js_val_to_wasm_bytes(vm: vein_js_vm.Vm, val: vein_js_vm.JsValue) -> Vec<u8> {
+    if !val.is_obj() {
+        return []
+    }
+    let oid = val.as_obj()
+    let idx = oid.raw.to_u64()
+    if idx >= vm.heap.objects.len() {
+        return []
+    }
+    match vm.heap.objects[idx].obj.kind {
+        .ArrayBuffer(ab_id) => {
+            if ab_id.to_u64() < vm.heap.buffers.len() {
+                return vm.heap.buffers[ab_id.to_u64()].bytes.clone()
+            }
+            []
+        }
+        .TypedArray(ta_id) => {
+            if ta_id.to_u64() < vm.heap.typed_arrays.len() {
+                let ta = vm.heap.typed_arrays[ta_id.to_u64()]
+                let buf_obj_idx = ta.buffer.raw.to_u64()
+                if buf_obj_idx < vm.heap.objects.len() {
+                    if vm.heap.objects[buf_obj_idx].obj.kind is .ArrayBuffer(ab_id) {
+                        if ab_id.to_u64() < vm.heap.buffers.len() {
+                            let start = ta.byte_offset.to_u64()
+                            let byte_len = ta.length.to_u64()
+                            let end = start + byte_len
+                            let src = vm.heap.buffers[ab_id.to_u64()].bytes.view_of()
+                            let out: Vec<u8> = Vec.with_capacity(byte_len)
+                            let i = start
+                            while i < end && i < src.len() {
+                                out.push(src[i])
+                                i += 1u64
+                            }
+                            return out
+                        }
+                    }
+                }
+            }
+            []
+        }
+        .Array(arr_id) => {
+            if arr_id.to_u64() < vm.heap.arrays.len() {
+                let elems = vm.heap.arrays[arr_id.to_u64()].elems.view_of()
+                let out: Vec<u8> = Vec.with_capacity(elems.len())
+                for i in 0u64..elems.len() {
+                    out.push((vm.to_i32(elems[i]) & 0xFFi32).to_u8())
+                }
+                return out
+            }
+            []
+        }
+        _ => []
+    }
+}
+
+/// Self-hosted JS bootstrap shim wiring WHATWG DOM Events (§2.9 capture/target/bubble),
+/// `Event`/`CustomEvent`, `MutationObserver`, `DOMTokenList`, `Location`, `History`, `Navigator`,
+/// `Storage`, `WebAssembly`, `Intl`, `requestAnimationFrame`, and `window`/`document` globals.
+pub fn browser_js_bootstrap_shim() -> str {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("(function(g){\n")
+    out.push_str("  function Event(type, init){ init = init || {}; this.type = String(type); this.bubbles = !!init.bubbles; this.cancelable = !!init.cancelable; this.defaultPrevented = false; this.eventPhase = 0; this.target = null; this.currentTarget = null; this._stop = false; this._stopImm = false; }\n")
+    out.push_str("  Event.NONE = 0; Event.CAPTURING_PHASE = 1; Event.AT_TARGET = 2; Event.BUBBLING_PHASE = 3;\n")
+    out.push_str("  Event.prototype.stopPropagation = function(){ this._stop = true; };\n")
+    out.push_str("  Event.prototype.stopImmediatePropagation = function(){ this._stop = true; this._stopImm = true; };\n")
+    out.push_str("  Event.prototype.preventDefault = function(){ if (this.cancelable) this.defaultPrevented = true; };\n")
+    out.push_str("  function CustomEvent(type, init){ init = init || {}; Event.call(this, type, init); this.detail = ('detail' in init) ? init.detail : null; }\n")
+    out.push_str("  CustomEvent.prototype = Object.create(Event.prototype); CustomEvent.prototype.constructor = CustomEvent;\n")
+    out.push_str("  var _LSYM = Symbol('vein.listeners'); var _hasAnyListener = {};\n")
+    out.push_str("  function _getL(t){ var m = t[_LSYM]; if (!m){ m = {}; t[_LSYM] = m; } return m; }\n")
+    out.push_str("  function _addL(t, type, fn, opt){ if (typeof fn !== 'function') return; var cap = typeof opt === 'boolean' ? opt : !!(opt && opt.capture); var once = typeof opt === 'object' && opt ? !!opt.once : false; var m = _getL(t); var arr = m[type] || (m[type] = []); for (var i=0;i<arr.length;i++){ if (arr[i].fn===fn && arr[i].cap===cap) return; } arr.push({fn:fn, cap:cap, once:once}); _hasAnyListener[type] = true; }\n")
+    out.push_str("  function _remL(t, type, fn, opt){ var cap = typeof opt === 'boolean' ? opt : !!(opt && opt.capture); var m = t[_LSYM]; if (!m || !m[type]) return; m[type] = m[type].filter(function(e){ return !(e.fn===fn && e.cap===cap); }); }\n")
+    out.push_str("  function _invoke(t, ev, wantCap){ var m = t[_LSYM]; if (!m || !m[ev.type]) return; var snap = m[ev.type].slice(); for (var i=0;i<snap.length;i++){ if (ev._stopImm) break; var e = snap[i]; if (e.cap !== wantCap) continue; if (e.once) _remL(t, ev.type, e.fn, e.cap); ev.currentTarget = t; e.fn.call(t, ev); } }\n")
+    out.push_str("  function _dispatch(target, ev){\n")
+    out.push_str("    ev.target = target;\n")
+    out.push_str("    if (!_hasAnyListener[ev.type]){ ev.eventPhase = 0; ev.currentTarget = null; return !ev.defaultPrevented; }\n")
+    out.push_str("    var path = (target === g) ? [] : ((typeof g.__vein_dom_path === 'function') ? g.__vein_dom_path(target) : [target]);\n")
+    out.push_str("    if (target !== g && (!path || path.length === 0)) path = [target];\n")
+    out.push_str("    var full = [g].concat(path);\n")
+    out.push_str("    // WHATWG DOM 2.9: capture pass (ancestors phase=1, target capture phase=2)\n")
+    out.push_str("    for (var i=0;i<full.length;i++){ if (ev._stop) break; var cur = full[i]; ev.eventPhase = (cur === target) ? 2 : 1; _invoke(cur, ev, true); }\n")
+    out.push_str("    // WHATWG DOM 2.9: bubble pass (target bubble phase=2, then bubbling ancestors phase=3)\n")
+    out.push_str("    for (var j=full.length-1;j>=0;j--){ if (ev._stop) break; var cur2 = full[j]; if (cur2 === target){ ev.eventPhase = 2; _invoke(cur2, ev, false); } else if (ev.bubbles){ ev.eventPhase = 3; _invoke(cur2, ev, false); } }\n")
+    out.push_str("    ev.eventPhase = 0; ev.currentTarget = null; return !ev.defaultPrevented;\n")
+    out.push_str("  }\n")
+    out.push_str("  var _domRev = 1;\n")
+    out.push_str("  function EventTarget(){}\n")
+    out.push_str("  EventTarget.prototype.addEventListener = function(t, fn, o){ _addL(this, String(t), fn, o); };\n")
+    out.push_str("  EventTarget.prototype.removeEventListener = function(t, fn, o){ _remL(this, String(t), fn, o); };\n")
+    out.push_str("  EventTarget.prototype.dispatchEvent = function(ev){ return _dispatch(this, ev); };\n")
+    out.push_str("  g.Event = Event; g.CustomEvent = CustomEvent; g.EventTarget = EventTarget;\n")
+    out.push_str("  g.window = g; g.self = g;\n")
+    out.push_str("  g.addEventListener = EventTarget.prototype.addEventListener;\n")
+    out.push_str("  g.removeEventListener = EventTarget.prototype.removeEventListener;\n")
+    out.push_str("  g.dispatchEvent = EventTarget.prototype.dispatchEvent;\n")
+    out.push_str("  g.requestAnimationFrame = function(cb){ return g.__vein_raf_schedule(cb); };\n")
+    out.push_str("  g.cancelAnimationFrame = function(id){ g.__vein_raf_cancel(id); };\n")
+    out.push_str("  g.navigator = { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Vein/0.1 (Pure-Blood)', language: 'en-US', languages: ['en-US'], platform: 'Linux x86_64' };\n")
+    out.push_str("  g.history = { get length(){ return g.__vein_hist_len(); }, get state(){ try { return JSON.parse(g.__vein_hist_state()); } catch(e){ return null; } }, pushState: function(s,t,u){ g.__vein_hist_push(JSON.stringify(s===undefined?null:s), String(t||''), u===undefined?'':String(u)); }, replaceState: function(s,t,u){ g.__vein_hist_replace(JSON.stringify(s===undefined?null:s), String(t||''), u===undefined?'':String(u)); } };\n")
+    out.push_str("  function _makeStorage(isSess){\n")
+    out.push_str("    var base = { getItem: function(k){ return g.__vein_storage_get(isSess, String(k)); }, setItem: function(k,v){ g.__vein_storage_set(isSess, String(k), String(v)); }, removeItem: function(k){ g.__vein_storage_rem(isSess, String(k)); }, clear: function(){ g.__vein_storage_clear(isSess); } };\n")
+    out.push_str("    return typeof Proxy === 'function' ? new Proxy(base, {\n")
+    out.push_str("      get: function(t, p){ if (p in t) return t[p]; if (typeof p !== 'string') return undefined; var v = g.__vein_storage_get(isSess, p); return v === null ? undefined : v; },\n")
+    out.push_str("      set: function(t, p, v){ if (typeof p === 'string') g.__vein_storage_set(isSess, p, String(v)); return true; },\n")
+    out.push_str("      deleteProperty: function(t, p){ if (typeof p === 'string') g.__vein_storage_rem(isSess, p); return true; }\n")
+    out.push_str("    }) : base;\n")
+    out.push_str("  }\n")
+    out.push_str("  g.localStorage = _makeStorage(false); g.sessionStorage = _makeStorage(true);\n")
+    out.push_str("  function _makeClassList(el){\n")
+    out.push_str("    function _list(){ var c = g.__vein_dom_get_attr(el, 'class') || ''; return c.trim() ? c.trim().split(/\\s+/) : []; }\n")
+    out.push_str("    return {\n")
+    out.push_str("      get length(){ return _list().length; },\n")
+    out.push_str("      item: function(i){ var a = _list(); return i < a.length ? a[i] : null; },\n")
+    out.push_str("      contains: function(tok){ return _list().indexOf(String(tok)) !== -1; },\n")
+    out.push_str("      add: function(){ for (var i=0;i<arguments.length;i++) g.__vein_dom_class_add(el, String(arguments[i])); _domRev++; _refreshAttrMap(el); },\n")
+    out.push_str("      remove: function(){ for (var i=0;i<arguments.length;i++) g.__vein_dom_class_rem(el, String(arguments[i])); _domRev++; _refreshAttrMap(el); },\n")
+    out.push_str("      toggle: function(tok, force){ var t = String(tok); var r; if (force === true){ g.__vein_dom_class_add(el, t); r = true; } else if (force === false){ g.__vein_dom_class_rem(el, t); r = false; } else { r = g.__vein_dom_class_toggle(el, t); } _domRev++; _refreshAttrMap(el); return r; },\n")
+    out.push_str("      replace: function(o, n){ var a = _list(); var idx = a.indexOf(String(o)); if (idx === -1) return false; a[idx] = String(n); g.__vein_dom_set_attr(el, 'class', a.join(' ')); _domRev++; _refreshAttrMap(el); return true; }\n")
+    out.push_str("    };\n")
+    out.push_str("  }\n")
+    out.push_str("  function _makeStyle(el){\n")
+    out.push_str("    var base = {\n")
+    out.push_str("      get cssText(){ return g.__vein_dom_get_attr(el, 'style') || ''; },\n")
+    out.push_str("      set cssText(v){ g.__vein_dom_set_attr(el, 'style', String(v)); _domRev++; _refreshAttrMap(el); },\n")
+    out.push_str("      getPropertyValue: function(p){ return g.__vein_dom_style_get(el, String(p)); },\n")
+    out.push_str("      setProperty: function(p, v){ g.__vein_dom_style_set(el, String(p), String(v)); _domRev++; _refreshAttrMap(el); },\n")
+    out.push_str("      removeProperty: function(p){ var old = g.__vein_dom_style_get(el, String(p)); g.__vein_dom_style_rem(el, String(p)); _domRev++; _refreshAttrMap(el); return old; }\n")
+    out.push_str("    };\n")
+    out.push_str("    return typeof Proxy === 'function' ? new Proxy(base, {\n")
+    out.push_str("      get: function(t, p){ if (p in t) return t[p]; return typeof p === 'string' ? g.__vein_dom_style_get(el, p) : undefined; },\n")
+    out.push_str("      set: function(t, p, v){ if (p === 'cssText'){ t.cssText = v; return true; } if (typeof p === 'string'){ g.__vein_dom_style_set(el, p, String(v)); _domRev++; _refreshAttrMap(el); } return true; }\n")
+    out.push_str("    }) : base;\n")
+    out.push_str("  }\n")
+    out.push_str("  function _camelToData(k){ return 'data-' + String(k).replace(/[A-Z]/g, function(m){ return '-' + m.toLowerCase(); }); }\n")
+    out.push_str("  function _makeDataset(el){\n")
+    out.push_str("    return typeof Proxy === 'function' ? new Proxy({}, {\n")
+    out.push_str("      get: function(_, p){ if (typeof p !== 'string') return undefined; var v = g.__vein_dom_get_attr(el, _camelToData(p)); return v === null ? undefined : v; },\n")
+    out.push_str("      set: function(_, p, v){ if (typeof p === 'string'){ g.__vein_dom_set_attr(el, _camelToData(p), String(v)); _domRev++; _refreshAttrMap(el); } return true; },\n")
+    out.push_str("      has: function(_, p){ return typeof p === 'string' && g.__vein_dom_has_attr(el, _camelToData(p)); },\n")
+    out.push_str("      deleteProperty: function(_, p){ if (typeof p === 'string'){ g.__vein_dom_rem_attr(el, _camelToData(p)); _domRev++; _refreshAttrMap(el); } return true; }\n")
+    out.push_str("    }) : {};\n")
+    out.push_str("  }\n")
+    out.push_str("  function _makeLiveList(getArr){\n")
+    out.push_str("    if (typeof Proxy !== 'function') return getArr();\n")
+    out.push_str("    var _rev = -1, _cache = null;\n")
+    out.push_str("    function _arr(){ if (_rev !== _domRev){ _cache = getArr(); _rev = _domRev; } return _cache; }\n")
+    out.push_str("    var iterFn = function(){ var a = _arr(); var idx = 0; return { next: function(){ return idx < a.length ? { value: a[idx++], done: false } : { value: undefined, done: true }; } }; };\n")
+    out.push_str("    var base = { item: function(i){ var a = _arr(); return (i >= 0 && i < a.length) ? a[i] : null; } };\n")
+    out.push_str("    base[Symbol.iterator] = iterFn;\n")
+    out.push_str("    return new Proxy(base, {\n")
+    out.push_str("      get: function(t, p){\n")
+    out.push_str("        if (p === 'length') return _arr().length;\n")
+    out.push_str("        if (p === Symbol.iterator) return iterFn;\n")
+    out.push_str("        if (typeof p === 'string'){\n")
+    out.push_str("          var n = Number(p);\n")
+    out.push_str("          if (p !== '' && String(n) === p && n >= 0 && n === (n | 0)){ return _arr()[n]; }\n")
+    out.push_str("        }\n")
+    out.push_str("        return t[p];\n")
+    out.push_str("      },\n")
+    out.push_str("      has: function(t, p){\n")
+    out.push_str("        if (p === 'length' || p in t) return true;\n")
+    out.push_str("        if (typeof p === 'string'){ var n = Number(p); if (p !== '' && String(n) === p && n >= 0 && n === (n | 0)) return n < _arr().length; }\n")
+    out.push_str("        return false;\n")
+    out.push_str("      }\n")
+    out.push_str("    });\n")
+    out.push_str("  }\n")
+    out.push_str("  var _ASYM = Symbol('vein.attrs');\n")
+    out.push_str("  function NamedNodeMap(){}\n")
+    out.push_str("  NamedNodeMap.prototype.item = function(i){ return (i >= 0 && i < this.length) ? this[i] : null; };\n")
+    out.push_str("  NamedNodeMap.prototype.getNamedItem = function(k){ for (var i=0;i<this.length;i++){ if (this[i].name === k) return this[i]; } return null; };\n")
+    out.push_str("  NamedNodeMap.prototype[Symbol.iterator] = function(){ var self = this; var idx = 0; return { next: function(){ return idx < self.length ? { value: self[idx++], done: false } : { value: undefined, done: true }; } }; };\n")
+    out.push_str("  function _syncAttrMap(el, map){\n")
+    out.push_str("    var list = g.__vein_dom_attrs(el) || [];\n")
+    out.push_str("    var ks = Object.keys(map);\n")
+    out.push_str("    for (var k=0;k<ks.length;k++) delete map[ks[k]];\n")
+    out.push_str("    for (var i=0;i<list.length;i++){ map[i] = list[i]; if (!(list[i].name in map)) map[list[i].name] = list[i]; }\n")
+    out.push_str("    map.length = list.length;\n")
+    out.push_str("    return map;\n")
+    out.push_str("  }\n")
+    out.push_str("  function _refreshAttrMap(el){ var m = el[_ASYM]; if (m) _syncAttrMap(el, m); }\n")
+    out.push_str("  function _makeAttrMap(el){\n")
+    out.push_str("    var m = el[_ASYM];\n")
+    out.push_str("    if (!m){ m = Object.create(NamedNodeMap.prototype); el[_ASYM] = m; }\n")
+    out.push_str("    return _syncAttrMap(el, m);\n")
+    out.push_str("  }\n")
+    out.push_str("  if (typeof g.Intl === 'undefined'){\n")
+    out.push_str("    function _NumberFormat(loc, opts){ this._loc = loc || 'en-US'; this._opts = opts || {}; }\n")
+    out.push_str("    _NumberFormat.prototype.format = function(v){\n")
+    out.push_str("      var num = Number(v); if (isNaN(num)) return 'NaN'; if (!isFinite(num)) return num < 0 ? '-∞' : '∞';\n")
+    out.push_str("      var neg = num < 0; var s = String(neg ? -num : num);\n")
+    out.push_str("      var parts = s.split('.'); var ip = parts[0]; var out = '';\n")
+    out.push_str("      for (var i=0;i<ip.length;i++){ if (i > 0 && (ip.length - i) % 3 === 0) out += ','; out += ip[i]; }\n")
+    out.push_str("      if (parts.length > 1) out += '.' + parts[1];\n")
+    out.push_str("      return (neg ? '-' : '') + out;\n")
+    out.push_str("    };\n")
+    out.push_str("    g.Intl = { NumberFormat: _NumberFormat };\n")
+    out.push_str("  }\n")
+    out.push_str("  if (typeof g.WebAssembly === 'undefined'){\n")
+    out.push_str("    function CompileError(msg){ this.name = 'CompileError'; this.message = msg === undefined ? '' : String(msg); }\n")
+    out.push_str("    CompileError.prototype = Object.create(Error.prototype); CompileError.prototype.constructor = CompileError;\n")
+    out.push_str("    function LinkError(msg){ this.name = 'LinkError'; this.message = msg === undefined ? '' : String(msg); }\n")
+    out.push_str("    LinkError.prototype = Object.create(Error.prototype); LinkError.prototype.constructor = LinkError;\n")
+    out.push_str("    function RuntimeError(msg){ this.name = 'RuntimeError'; this.message = msg === undefined ? '' : String(msg); }\n")
+    out.push_str("    RuntimeError.prototype = Object.create(Error.prototype); RuntimeError.prototype.constructor = RuntimeError;\n")
+    out.push_str("    function WasmModule(bytes){\n")
+    out.push_str("      var id = g.__vein_wasm_compile(bytes);\n")
+    out.push_str("      if (typeof id === 'string') throw new CompileError(id.slice(4));\n")
+    out.push_str("      this._modId = id;\n")
+    out.push_str("    }\n")
+    out.push_str("    function WasmInstance(mod){\n")
+    out.push_str("      if (!(mod instanceof WasmModule)) throw new TypeError('First argument must be a WebAssembly.Module');\n")
+    out.push_str("      var iid = g.__vein_wasm_instantiate(mod._modId);\n")
+    out.push_str("      if (typeof iid === 'string') throw new LinkError(iid.slice(4));\n")
+    out.push_str("      this._instId = iid;\n")
+    out.push_str("      var ex = {}; var list = g.__vein_wasm_exports(iid) || [];\n")
+    out.push_str("      for (var i=0;i<list.length;i++){\n")
+    out.push_str("        (function(item){\n")
+    out.push_str("          if (item.kind === 'function'){\n")
+    out.push_str("            ex[item.name] = function(){\n")
+    out.push_str("              var a = []; for (var j=0;j<arguments.length;j++) a.push(arguments[j]);\n")
+    out.push_str("              var r = g.__vein_wasm_call(iid, item.name, a);\n")
+    out.push_str("              if (typeof r === 'string' && r.indexOf('WASM_TRAP:') === 0) throw new RuntimeError(r.slice(10));\n")
+    out.push_str("              return r;\n")
+    out.push_str("            };\n")
+    out.push_str("          }\n")
+    out.push_str("        })(list[i]);\n")
+    out.push_str("      }\n")
+    out.push_str("      this.exports = ex;\n")
+    out.push_str("    }\n")
+    out.push_str("    function WasmMemory(desc){ desc = desc || {}; var init = Number(desc.initial) || 0; this._max = desc.maximum; this.buffer = new ArrayBuffer(init * 65536); }\n")
+    out.push_str("    WasmMemory.prototype.grow = function(delta){ var cur = this.buffer.byteLength / 65536; var next = cur + (Number(delta) || 0); if (this._max !== undefined && next > this._max) throw new RangeError('WebAssembly.Memory.grow exceeds maximum'); var nb = new ArrayBuffer(next * 65536); new Uint8Array(nb).set(new Uint8Array(this.buffer)); this.buffer = nb; return cur; };\n")
+    out.push_str("    function WasmTable(desc){ desc = desc || {}; this._elems = new Array(Number(desc.initial) || 0); }\n")
+    out.push_str("    Object.defineProperty(WasmTable.prototype, 'length', { get: function(){ return this._elems.length; } });\n")
+    out.push_str("    WasmTable.prototype.get = function(i){ return this._elems[i]; };\n")
+    out.push_str("    WasmTable.prototype.set = function(i, v){ this._elems[i] = v; };\n")
+    out.push_str("    g.WebAssembly = {\n")
+    out.push_str("      validate: function(bytes){ return !!g.__vein_wasm_validate(bytes); },\n")
+    out.push_str("      Module: WasmModule,\n")
+    out.push_str("      Instance: WasmInstance,\n")
+    out.push_str("      Memory: WasmMemory,\n")
+    out.push_str("      Table: WasmTable,\n")
+    out.push_str("      CompileError: CompileError,\n")
+    out.push_str("      LinkError: LinkError,\n")
+    out.push_str("      RuntimeError: RuntimeError,\n")
+    out.push_str("      compile: function(bytes){ return new Promise(function(ok, err){ try { ok(new WasmModule(bytes)); } catch(e){ err(e); } }); },\n")
+    out.push_str("      instantiate: function(src, imports){ return new Promise(function(ok, err){ try { if (src instanceof WasmModule){ ok(new WasmInstance(src, imports)); } else { var m = new WasmModule(src); ok({ module: m, instance: new WasmInstance(m, imports) }); } } catch(e){ err(e); } }); }\n")
+    out.push_str("    };\n")
+    out.push_str("  }\n")
+    out.push_str("  g.getComputedStyle = function(el){\n")
+    out.push_str("    var cs = g.__vein_dom_computed_style(el) || {};\n")
+    out.push_str("    cs.getPropertyValue = function(p){ return g.__vein_dom_computed_prop(el, String(p)); };\n")
+    out.push_str("    return cs;\n")
+    out.push_str("  };\n")
+    out.push_str("  var _observers = [];\n")
+    out.push_str("  function MutationObserver(cb){ this._cb = cb; this._targets = []; this._records = []; this._queued = false; }\n")
+    out.push_str("  MutationObserver.prototype.observe = function(target, opts){ opts = opts || {}; this._targets.push({ target: target, opts: opts }); if (_observers.indexOf(this) === -1) _observers.push(this); };\n")
+    out.push_str("  MutationObserver.prototype.disconnect = function(){ this._targets = []; this._records = []; var idx = _observers.indexOf(this); if (idx !== -1) _observers.splice(idx, 1); };\n")
+    out.push_str("  MutationObserver.prototype.takeRecords = function(){ var r = this._records.slice(); this._records = []; return r; };\n")
+    out.push_str("  function _notifyMutation(rec){\n")
+    out.push_str("    if (_observers.length === 0) return;\n")
+    out.push_str("    var full = { type: rec.type, target: rec.target, addedNodes: rec.addedNodes || [], removedNodes: rec.removedNodes || [], previousSibling: rec.previousSibling || null, nextSibling: rec.nextSibling || null, attributeName: rec.attributeName !== undefined ? rec.attributeName : null, attributeNamespace: null, oldValue: rec.oldValue !== undefined ? rec.oldValue : null };\n")
+    out.push_str("    for (var i=0;i<_observers.length;i++){\n")
+    out.push_str("      var mo = _observers[i];\n")
+    out.push_str("      for (var j=0;j<mo._targets.length;j++){\n")
+    out.push_str("        var t = mo._targets[j]; var o = t.opts;\n")
+    out.push_str("        var matchNode = (t.target === full.target) || (o.subtree && g.__vein_dom_contains(t.target, full.target));\n")
+    out.push_str("        if (!matchNode) continue;\n")
+    out.push_str("        if (full.type === 'childList' && !o.childList) continue;\n")
+    out.push_str("        if (full.type === 'attributes'){ if (!o.attributes) continue; if (o.attributeFilter && o.attributeFilter.indexOf(full.attributeName) === -1) continue; }\n")
+    out.push_str("        if (full.type === 'characterData' && !o.characterData) continue;\n")
+    out.push_str("        mo._records.push(full);\n")
+    out.push_str("        if (!mo._queued){ mo._queued = true; (function(obs){ Promise.resolve().then(function(){ obs._queued = false; var batch = obs.takeRecords(); if (batch.length) obs._cb(batch, obs); }); })(mo); }\n")
+    out.push_str("        break;\n")
+    out.push_str("      }\n")
+    out.push_str("    }\n")
+    out.push_str("  }\n")
+    out.push_str("  g.MutationObserver = MutationObserver;\n")
+    out.push_str("  g.__vein_make_class_list = _makeClassList;\n")
+    out.push_str("  g.__vein_make_style = _makeStyle;\n")
+    out.push_str("  g.__vein_make_dataset = _makeDataset;\n")
+    out.push_str("  g.__vein_notify_mutation = _notifyMutation;\n")
+    out.push_str("  function _logArgs(a){ var s = ''; for (var i=0;i<a.length;i++){ if (i>0) s += ' '; s += String(a[i]); } g.__vein_console_log(s); }\n")
+    out.push_str("  g.console = { log: function(){ _logArgs(arguments); }, info: function(){ _logArgs(arguments); }, warn: function(){ _logArgs(arguments); }, error: function(){ _logArgs(arguments); }, debug: function(){ _logArgs(arguments); } };\n")
+    out.push_str("  g.setTimeout = function(cb, ms){ return g.__vein_set_timeout(cb, ms || 0); };\n")
+    out.push_str("  g.clearTimeout = function(id){ g.__vein_clear_timeout(id); };\n")
+    out.push_str("  g.queueMicrotask = function(cb){ g.__vein_queue_microtask(cb); };\n")
+    out.push_str("  g.performance = { now: function(){ return g.__vein_perf_now(); } };\n")
+    out.push_str("  Object.defineProperty(g, 'innerWidth', { get: function(){ return g.__vein_win_size()[0]; }, configurable: true });\n")
+    out.push_str("  Object.defineProperty(g, 'innerHeight', { get: function(){ return g.__vein_win_size()[1]; }, configurable: true });\n")
+    out.push_str("  g.location = {\n")
+    out.push_str("    get href(){ return g.__vein_loc_href(); },\n")
+    out.push_str("    get pathname(){ var h = g.__vein_loc_href(); var i = h.indexOf('://'); var p = i >= 0 ? h.indexOf('/', i + 3) : 0; if (p < 0) return '/'; var q = h.indexOf('?', p); var ha = h.indexOf('#', p); var e = h.length; if (q >= 0 && q < e) e = q; if (ha >= 0 && ha < e) e = ha; return h.slice(p, e); },\n")
+    out.push_str("    get search(){ var h = g.__vein_loc_href(); var q = h.indexOf('?'); if (q < 0) return ''; var ha = h.indexOf('#', q); return ha >= 0 ? h.slice(q, ha) : h.slice(q); },\n")
+    out.push_str("    get hash(){ var h = g.__vein_loc_href(); var ha = h.indexOf('#'); return ha >= 0 ? h.slice(ha) : ''; }\n")
+    out.push_str("  };\n")
+    out.push_str("  function _illegalCtor(){ throw new TypeError('Illegal constructor'); }\n")
+    out.push_str("  function Node(){ _illegalCtor(); }\n")
+    out.push_str("  Node.prototype = Object.create(EventTarget.prototype); Node.prototype.constructor = Node;\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'nodeType', { get: function(){ return g.__vein_dom_node_type(this); } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'nodeName', { get: function(){ return g.__vein_dom_node_name(this); } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'parentNode', { get: function(){ return g.__vein_dom_parent(this); } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'parentElement', { get: function(){ var p = g.__vein_dom_parent(this); return (p && p.nodeType === 1) ? p : null; } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'firstChild', { get: function(){ return g.__vein_dom_first_child(this); } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'lastChild', { get: function(){ return g.__vein_dom_last_child(this); } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'nextSibling', { get: function(){ return g.__vein_dom_next_sib(this); } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'previousSibling', { get: function(){ return g.__vein_dom_prev_sib(this); } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'childNodes', { get: function(){ return g.__vein_dom_children(this); } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'isConnected', { get: function(){ return g.__vein_dom_contains(g.document, this); } });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'textContent', { get: function(){ return g.__vein_dom_get_text(this); }, set: function(v){ g.__vein_dom_set_text(this, v == null ? '' : String(v)); _domRev++; } });\n")
+    out.push_str("  Node.prototype.appendChild = function(c){ var added = _observers.length ? ((c && c.nodeType === 11) ? c.childNodes.slice() : [c]) : null; var r = g.__vein_dom_append(this, c); _domRev++; if (added) _notifyMutation({ type: 'childList', target: this, addedNodes: added, removedNodes: [] }); return r; };\n")
+    out.push_str("  Node.prototype.insertBefore = function(c, ref){ var added = _observers.length ? ((c && c.nodeType === 11) ? c.childNodes.slice() : [c]) : null; var r = g.__vein_dom_insert_before(this, c, ref == null ? null : ref); _domRev++; if (added) _notifyMutation({ type: 'childList', target: this, addedNodes: added, removedNodes: [] }); return r; };\n")
+    out.push_str("  Node.prototype.removeChild = function(c){ var r = g.__vein_dom_remove(this, c); _domRev++; if (_observers.length) _notifyMutation({ type: 'childList', target: this, addedNodes: [], removedNodes: [c] }); return r; };\n")
+    out.push_str("  Node.prototype.replaceChild = function(n, o){ var r = g.__vein_dom_replace(this, n, o); _domRev++; if (_observers.length) _notifyMutation({ type: 'childList', target: this, addedNodes: [n], removedNodes: [o] }); return r; };\n")
+    out.push_str("  Node.prototype.cloneNode = function(deep){ return g.__vein_dom_clone(this, !!deep); };\n")
+    out.push_str("  Node.prototype.contains = function(other){ return g.__vein_dom_contains(this, other); };\n")
+    out.push_str("  Node.prototype.normalize = function(){\n")
+    out.push_str("    var ch = this.firstChild;\n")
+    out.push_str("    while (ch){\n")
+    out.push_str("      var next = ch.nextSibling;\n")
+    out.push_str("      if (ch.nodeType === 3){\n")
+    out.push_str("        if (ch.data === ''){ this.removeChild(ch); }\n")
+    out.push_str("        else { while (next && next.nodeType === 3){ ch.data = ch.data + next.data; var toRem = next; next = next.nextSibling; this.removeChild(toRem); } }\n")
+    out.push_str("      } else if (ch.normalize){ ch.normalize(); }\n")
+    out.push_str("      ch = next;\n")
+    out.push_str("    }\n")
+    out.push_str("  };\n")
+    out.push_str("  function Element(){ _illegalCtor(); }\n")
+    out.push_str("  Element.prototype = Object.create(Node.prototype); Element.prototype.constructor = Element;\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'tagName', { get: function(){ return g.__vein_dom_node_name(this); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'namespaceURI', { get: function(){ return g.__vein_dom_ns(this); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'children', { get: function(){ var self = this; return _makeLiveList(function(){ return g.__vein_dom_el_children(self); }); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'id', { get: function(){ return g.__vein_dom_get_attr(this, 'id') || ''; }, set: function(v){ this.setAttribute('id', String(v)); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'className', { get: function(){ return g.__vein_dom_get_attr(this, 'class') || ''; }, set: function(v){ this.setAttribute('class', String(v)); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'classList', { get: function(){ return _makeClassList(this); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'style', { get: function(){ return _makeStyle(this); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'dataset', { get: function(){ return _makeDataset(this); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'attributes', { get: function(){ return _makeAttrMap(this); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'innerHTML', { get: function(){ return g.__vein_dom_inner_html_get(this); }, set: function(v){ g.__vein_dom_inner_html_set(this, String(v)); _domRev++; } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'outerHTML', { get: function(){ return g.__vein_dom_outer_html(this); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'content', { get: function(){ return g.__vein_dom_tpl_content(this); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'open', { get: function(){ return this.hasAttribute('open'); }, set: function(v){ if (v) this.setAttribute('open', ''); else this.removeAttribute('open'); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'options', { get: function(){ return g.__vein_dom_by_tag(this, 'option'); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'selectedIndex', { get: function(){ var opts = g.__vein_dom_by_tag(this, 'option'); for (var i=0;i<opts.length;i++){ if (opts[i].hasAttribute('selected')) return i; } return opts.length ? 0 : -1; } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'value', { get: function(){ if (this.tagName === 'SELECT'){ var opts = g.__vein_dom_by_tag(this, 'option'); var idx = this.selectedIndex; if (idx >= 0 && idx < opts.length){ var v = opts[idx].getAttribute('value'); return v !== null ? v : opts[idx].textContent; } return ''; } return this.getAttribute('value') || ''; }, set: function(v){ this.setAttribute('value', String(v)); } });\n")
+    out.push_str("  Element.prototype.showModal = function(){ this.setAttribute('open', ''); };\n")
+    out.push_str("  Element.prototype.close = function(){ this.removeAttribute('open'); };\n")
+    out.push_str("  Element.prototype.animate = function(){ return { finished: Promise.resolve(this), cancel: function(){}, finish: function(){} }; };\n")
+    out.push_str("  Element.prototype.getAttribute = function(n){ return g.__vein_dom_get_attr(this, String(n)); };\n")
+    out.push_str("  Element.prototype.setAttribute = function(n, v){ var raw = String(n); var old = _observers.length ? g.__vein_dom_get_attr(this, raw) : null; g.__vein_dom_set_attr(this, raw, String(v)); _domRev++; _refreshAttrMap(this); if (_observers.length){ var k = (this.namespaceURI === 'http://www.w3.org/1999/xhtml') ? raw.toLowerCase() : raw; _notifyMutation({ type: 'attributes', target: this, attributeName: k, oldValue: old }); } };\n")
+    out.push_str("  Element.prototype.removeAttribute = function(n){ var raw = String(n); var old = _observers.length ? g.__vein_dom_get_attr(this, raw) : null; g.__vein_dom_rem_attr(this, raw); _domRev++; _refreshAttrMap(this); if (_observers.length){ var k = (this.namespaceURI === 'http://www.w3.org/1999/xhtml') ? raw.toLowerCase() : raw; _notifyMutation({ type: 'attributes', target: this, attributeName: k, oldValue: old }); } };\n")
+    out.push_str("  Element.prototype.removeAttributeNode = function(attr){ if (attr && attr.name) this.removeAttribute(attr.name); return attr; };\n")
+    out.push_str("  Element.prototype.hasAttribute = function(n){ return g.__vein_dom_has_attr(this, String(n)); };\n")
+    out.push_str("  Element.prototype.getElementsByTagName = function(t){ var self = this; var tag = String(t); return _makeLiveList(function(){ return g.__vein_dom_by_tag(self, tag); }); };\n")
+    out.push_str("  Element.prototype.getElementsByClassName = function(c){ var self = this; var cls = String(c); return _makeLiveList(function(){ return g.__vein_dom_by_class(self, cls); }); };\n")
+    out.push_str("  Element.prototype.querySelector = function(s){ return g.__vein_dom_qs(this, String(s)); };\n")
+    out.push_str("  Element.prototype.querySelectorAll = function(s){ return g.__vein_dom_qsa(this, String(s)); };\n")
+    out.push_str("  Element.prototype.matches = function(s){ return g.__vein_dom_matches(this, String(s)); };\n")
+    out.push_str("  Element.prototype.closest = function(s){ return g.__vein_dom_closest(this, String(s)); };\n")
+    out.push_str("  Element.prototype.getBoundingClientRect = function(){ return g.__vein_dom_rect(this); };\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'offsetWidth', { get: function(){ return Math.round(this.getBoundingClientRect().width); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'offsetHeight', { get: function(){ return Math.round(this.getBoundingClientRect().height); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'clientWidth', { get: function(){ return Math.round(this.getBoundingClientRect().clientWidth); } });\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'clientHeight', { get: function(){ return Math.round(this.getBoundingClientRect().clientHeight); } });\n")
+    out.push_str("  Element.prototype.before = function(){ var p = this.parentNode; if (!p) return; for (var i=0;i<arguments.length;i++){ var a = arguments[i]; p.insertBefore(typeof a === 'string' ? g.document.createTextNode(a) : a, this); } };\n")
+    out.push_str("  Element.prototype.after = function(){ var p = this.parentNode; if (!p) return; var next = this.nextSibling; for (var i=0;i<arguments.length;i++){ var a = arguments[i]; p.insertBefore(typeof a === 'string' ? g.document.createTextNode(a) : a, next); } };\n")
+    out.push_str("  Element.prototype.remove = function(){ var p = this.parentNode; if (p) p.removeChild(this); };\n")
+    out.push_str("  Element.prototype.append = function(){ for (var i=0;i<arguments.length;i++){ var a = arguments[i]; this.appendChild(typeof a === 'string' ? g.document.createTextNode(a) : a); } };\n")
+    out.push_str("  Element.prototype.prepend = function(){ var first = this.firstChild; for (var i=0;i<arguments.length;i++){ var a = arguments[i]; this.insertBefore(typeof a === 'string' ? g.document.createTextNode(a) : a, first); } };\n")
+    out.push_str("  Element.prototype.replaceWith = function(){ var p = this.parentNode; if (!p) return; for (var i=0;i<arguments.length;i++){ var a = arguments[i]; p.insertBefore(typeof a === 'string' ? g.document.createTextNode(a) : a, this); } p.removeChild(this); };\n")
+    out.push_str("  Element.prototype.click = function(){ var ev = new Event('click', { bubbles: true, cancelable: true }); var h = this.getAttribute('onclick'); if (h){ var fn = g.__vein_compile_handler(h); if (typeof fn === 'function') fn.call(this, ev); } this.dispatchEvent(ev); };\n")
+    out.push_str("  function HTMLElement(){ _illegalCtor(); }\n")
+    out.push_str("  HTMLElement.prototype = Object.create(Element.prototype); HTMLElement.prototype.constructor = HTMLElement;\n")
+    out.push_str("  function HTMLDivElement(){ _illegalCtor(); }\n")
+    out.push_str("  HTMLDivElement.prototype = Object.create(HTMLElement.prototype); HTMLDivElement.prototype.constructor = HTMLDivElement;\n")
+    out.push_str("  function HTMLUnknownElement(){ _illegalCtor(); }\n")
+    out.push_str("  HTMLUnknownElement.prototype = Object.create(HTMLElement.prototype); HTMLUnknownElement.prototype.constructor = HTMLUnknownElement;\n")
+    out.push_str("  function Text(){ _illegalCtor(); }\n")
+    out.push_str("  Text.prototype = Object.create(Node.prototype); Text.prototype.constructor = Text;\n")
+    out.push_str("  Object.defineProperty(Text.prototype, 'data', { get: function(){ return g.__vein_dom_get_data(this); }, set: function(v){ var old = _observers.length ? g.__vein_dom_get_data(this) : null; g.__vein_dom_set_data(this, String(v)); if (_observers.length) _notifyMutation({ type: 'characterData', target: this, oldValue: old }); } });\n")
+    out.push_str("  Text.prototype.splitText = function(offset){ var s = this.data; var off = Number(offset) || 0; var tail = g.document.createTextNode(s.slice(off)); this.data = s.slice(0, off); var p = this.parentNode; if (p) p.insertBefore(tail, this.nextSibling); return tail; };\n")
+    out.push_str("  function Comment(){ _illegalCtor(); }\n")
+    out.push_str("  Comment.prototype = Object.create(Node.prototype); Comment.prototype.constructor = Comment;\n")
+    out.push_str("  Object.defineProperty(Comment.prototype, 'data', { get: function(){ return g.__vein_dom_get_data(this); }, set: function(v){ g.__vein_dom_set_data(this, String(v)); } });\n")
+    out.push_str("  function DocumentFragment(){ _illegalCtor(); }\n")
+    out.push_str("  DocumentFragment.prototype = Object.create(Node.prototype); DocumentFragment.prototype.constructor = DocumentFragment;\n")
+    out.push_str("  DocumentFragment.prototype.querySelector = Element.prototype.querySelector;\n")
+    out.push_str("  DocumentFragment.prototype.querySelectorAll = Element.prototype.querySelectorAll;\n")
+    out.push_str("  function Range(){ this._node = null; }\n")
+    out.push_str("  Range.prototype.selectNodeContents = function(n){ this._node = n; };\n")
+    out.push_str("  Range.prototype.createContextualFragment = function(html){ var tmp = g.document.createElement('div'); tmp.innerHTML = String(html); var f = g.document.createDocumentFragment(); while (tmp.firstChild) f.appendChild(tmp.firstChild); return f; };\n")
+    out.push_str("  function Document(){ _illegalCtor(); }\n")
+    out.push_str("  Document.prototype = Object.create(Node.prototype); Document.prototype.constructor = Document;\n")
+    out.push_str("  Document.prototype.createElement = function(t){ return g.__vein_dom_create_el(String(t)); };\n")
+    out.push_str("  Document.prototype.createElementNS = function(ns, t){ return g.__vein_dom_create_el_ns(String(ns), String(t)); };\n")
+    out.push_str("  Document.prototype.createTextNode = function(s){ return g.__vein_dom_create_text(String(s)); };\n")
+    out.push_str("  Document.prototype.createComment = function(s){ return g.__vein_dom_create_comment(String(s)); };\n")
+    out.push_str("  Document.prototype.createDocumentFragment = function(){ return g.__vein_dom_create_frag(); };\n")
+    out.push_str("  Document.prototype.createRange = function(){ return new Range(); };\n")
+    out.push_str("  Document.prototype.getElementById = function(id){ return g.__vein_dom_by_id(String(id)); };\n")
+    out.push_str("  Document.prototype.getElementsByTagName = function(t){ var self = this; var tag = String(t); return _makeLiveList(function(){ return g.__vein_dom_by_tag(self, tag); }); };\n")
+    out.push_str("  Document.prototype.getElementsByClassName = function(c){ var self = this; var cls = String(c); return _makeLiveList(function(){ return g.__vein_dom_by_class(self, cls); }); };\n")
+    out.push_str("  Document.prototype.querySelector = function(s){ return g.__vein_dom_qs(this, String(s)); };\n")
+    out.push_str("  Document.prototype.querySelectorAll = function(s){ return g.__vein_dom_qsa(this, String(s)); };\n")
+    out.push_str("  Document.prototype.implementation = { createHTMLDocument: function(title){ var f = g.document.createDocumentFragment(); var html = g.document.createElement('html'); var head = g.document.createElement('head'); var body = g.document.createElement('body'); if (title !== undefined){ var t = g.document.createElement('title'); t.textContent = String(title); head.appendChild(t); } html.appendChild(head); html.appendChild(body); f.appendChild(html); return { documentElement: html, head: head, body: body, querySelector: function(s){ return html.querySelector(s); }, querySelectorAll: function(s){ return html.querySelectorAll(s); } }; } };\n")
+    out.push_str("  Object.defineProperty(Document.prototype, 'readyState', { get: function(){ return g.__vein_ready_state(); } });\n")
+    out.push_str("  Object.defineProperty(Document.prototype, 'title', { get: function(){ return g.__vein_doc_title_get(); }, set: function(v){ g.__vein_doc_title_set(String(v)); } });\n")
+    out.push_str("  Object.defineProperty(Document.prototype, 'cookie', { get: function(){ return g.__vein_cookie_get(); }, set: function(v){ g.__vein_cookie_set(String(v)); } });\n")
+    out.push_str("  Object.defineProperty(Document.prototype, 'documentElement', { get: function(){ return g.__vein_dom_qs(this, 'html'); } });\n")
+    out.push_str("  Object.defineProperty(Document.prototype, 'head', { get: function(){ return g.__vein_dom_qs(this, 'head'); } });\n")
+    out.push_str("  Object.defineProperty(Document.prototype, 'body', { get: function(){ return g.__vein_dom_qs(this, 'body'); } });\n")
+    out.push_str("  function DOMParser(){}\n")
+    out.push_str("  DOMParser.prototype.parseFromString = function(str){ var d = g.document.implementation.createHTMLDocument(''); d.body.innerHTML = String(str); return d; };\n")
+    out.push_str("  g.DOMParser = DOMParser; g.Range = Range;\n")
+    out.push_str("  g.getSelection = function(){ return { rangeCount: 0, getRangeAt: function(){ return new Range(); }, removeAllRanges: function(){}, addRange: function(){} }; };\n")
+    out.push_str("  g.Node = Node; g.Element = Element; g.HTMLElement = HTMLElement; g.HTMLDivElement = HTMLDivElement; g.HTMLUnknownElement = HTMLUnknownElement; g.Text = Text; g.Comment = Comment; g.DocumentFragment = DocumentFragment; g.Document = Document;\n")
+    out.push_str("  g.__vein_set_dom_protos(Document.prototype, HTMLElement.prototype, Text.prototype, Comment.prototype, DocumentFragment.prototype, HTMLDivElement.prototype, HTMLUnknownElement.prototype);\n")
+    out.push_str("  g.document = g.__vein_dom_doc();\n")
+    out.push_str("})(globalThis);\n")
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

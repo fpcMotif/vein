@@ -1,0 +1,115 @@
+/// Pure-Blood PNG (RGBA8 + zlib IDAT + IEEE CRC-32) and P6 PPM encoders.
+namespace vein_render
+
+priv fn push_be_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn push_png_chunk(mut out: Vec<u8>, tag: [u8; 4], data: [u8]) {
+    push_be_u32(mut out, data.len().to_u32())
+    let crc_start = out.len()
+    out.push(tag[0])
+    out.push(tag[1])
+    out.push(tag[2])
+    out.push(tag[3])
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+    let crc = vein_core.crc32(out[crc_start..out.len()])
+    push_be_u32(mut out, crc)
+}
+
+/// Encodes raw RGBA8 pixels (`width * height * 4` bytes) as a valid lossless PNG image.
+pub fn encode_png_rgba(width: u32, height: u32, pixels: [u8]) -> Vec<u8> {
+    let stride = width.to_u64() * 4u64
+    let raw_len = height.to_u64() * (stride + 1u64)
+    let raw_rows: Vec<u8> = Vec.with_capacity(raw_len)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        raw_rows.push(0u8) // Filter type 0 (None)
+        let row_start = y * stride
+        let x: u64 = 0
+        while x < stride {
+            let idx = row_start + x
+            if idx < pixels.len() {
+                raw_rows.push(pixels[idx])
+            } else {
+                raw_rows.push(0u8)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    let compressed = std.compress.deflate.deflate_zlib(raw_rows)
+
+    let out: Vec<u8> = Vec.with_capacity(64u64 + compressed.len())
+    // PNG 8-byte magic signature
+    out.push(137u8)
+    out.push(80u8)
+    out.push(78u8)
+    out.push(71u8)
+    out.push(13u8)
+    out.push(10u8)
+    out.push(26u8)
+    out.push(10u8)
+
+    // IHDR (13 bytes): width, height, bit_depth=8, color_type=6 (RGBA), comp=0, filter=0, interlace=0
+    let ihdr: Vec<u8> = Vec.with_capacity(13u64)
+    push_be_u32(mut ihdr, width)
+    push_be_u32(mut ihdr, height)
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    push_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr)
+
+    // IDAT (zlib-compressed scanlines)
+    push_png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], compressed)
+
+    // IEND (0 bytes)
+    let empty: Vec<u8> = []
+    push_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
+
+    out
+}
+
+/// Encodes `Framebuffer` as a lossless RGBA8 PNG byte vector.
+pub fn encode_png(fb: Framebuffer) -> Vec<u8> {
+    encode_png_rgba(fb.width, fb.height, fb.pixels)
+}
+
+/// Encodes raw RGBA8 pixels as a binary P6 PPM image (`RGB`, alpha discarded).
+pub fn encode_ppm_rgba(width: u32, height: u32, pixels: [u8]) -> Vec<u8> {
+    let header = "P6\n$width $height\n255\n"
+    let hbytes: [u8] = header
+    let total_px = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(hbytes.len() + total_px * 3u64)
+    for i in 0u64..hbytes.len() {
+        out.push(hbytes[i])
+    }
+    let p: u64 = 0
+    while p < total_px {
+        let off = p * 4u64
+        if off + 2u64 < pixels.len() {
+            out.push(pixels[off])
+            out.push(pixels[off + 1u64])
+            out.push(pixels[off + 2u64])
+        } else {
+            out.push(0u8)
+            out.push(0u8)
+            out.push(0u8)
+        }
+        p += 1u64
+    }
+    out
+}
+
+/// Encodes `Framebuffer` as a binary P6 PPM byte vector.
+pub fn encode_ppm(fb: Framebuffer) -> Vec<u8> {
+    encode_ppm_rgba(fb.width, fb.height, fb.pixels)
+}

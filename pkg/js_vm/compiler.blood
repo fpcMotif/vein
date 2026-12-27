@@ -1,0 +1,947 @@
+/// ES2024+ AST -> Register-Window Bytecode Compiler core, scope & register allocator,
+/// upvalue resolver, and public compilation / synchronous evaluation entry points.
+namespace vein_js_vm
+
+/// Compilation or parse error with source span and 1-based line/column.
+@derive(Eq, Show)
+pub struct CompileError {
+    pub message: str
+    pub span: vein_core.Span
+    pub line: u32
+    pub col: u32
+}
+
+pub fn CompileError.from_parse(e: vein_js_ast.ParseError) -> CompileError {
+    let bytes: [u8] = e.message
+    CompileError {
+        message: std.text.from_utf8_slice(bytes) ?? ""
+        span: e.span
+        line: e.line
+        col: e.col
+    }
+}
+
+pub fn CompileError.new(message: str, span: vein_core.Span) -> CompileError {
+    let bytes: [u8] = message
+    CompileError {
+        message: std.text.from_utf8_slice(bytes) ?? ""
+        span
+        line: 1
+        col: 1
+    }
+}
+
+// ============================================================================
+// Compiler State, Scope Tables, Loops & Try/Finally Contexts
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum BindingKind {
+    Var
+    Let
+    Const
+    Param
+    Function
+    NfeSelf
+}
+
+@derive(Copy, Eq, Show)
+priv struct LocalVar {
+    pub name: vein_core.AtomId
+    pub reg: u16
+    pub depth: u32
+    pub kind: BindingKind
+    pub is_captured: bool
+    pub is_initialized: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum VarLoc {
+    Local {
+        reg: u16
+        kind: BindingKind
+        is_initialized: bool
+    }
+    Upval {
+        idx: u16
+        kind: BindingKind
+    }
+    Global {
+        atom: vein_core.AtomId
+    }
+}
+
+priv struct LoopTarget {
+    pub label: Option<vein_core.AtomId>
+    pub is_switch: bool
+    pub is_label_only: bool
+    pub scope_depth: u32
+    pub try_depth: u32
+    pub iter_reg: Option<u16>
+    pub break_jumps: Vec<u32>
+    pub continue_jumps: Vec<u32>
+    pub continue_target: Option<u32>
+}
+
+@derive(Copy, Eq, Show)
+priv struct TryCtx {
+    pub has_handler: bool
+    pub finally_block: Option<vein_js_ast.BlockId>
+    pub scope_depth: u32
+}
+
+priv struct FnCompiler {
+    pub proto: FunctionProto
+    pub locals: Vec<LocalVar>
+    pub upval_kinds: Vec<BindingKind>
+    pub scope_depth: u32
+    pub next_reg: u16
+    pub max_reg: u16
+    pub is_script: bool
+    pub is_module: bool
+    pub is_strict: bool
+    pub is_async: bool
+    pub is_generator: bool
+    pub is_arrow: bool
+    pub is_derived_ctor: bool
+    pub has_mapped_args: bool
+    pub in_async_gen: bool
+    pub this_reg: Option<u16>
+    pub raw_this_reg: Option<u16>
+    pub args_reg: Option<u16>
+    pub completion_reg: Option<u16>
+    pub super_ctor_atom: Option<vein_core.AtomId>
+    pub derived_fields: Vec<(vein_js_ast.PropKey, Option<vein_js_ast.ExprId>)>
+    pub loops: Vec<LoopTarget>
+    pub try_ctxs: Vec<TryCtx>
+}
+
+priv struct Compiler {
+    pub prog: vein_js_ast.Program
+    pub fns: Vec<FnCompiler>
+    pub cur_line: u32
+    pub const_err_tdz: Option<JsValue>
+    pub const_err_const: Option<JsValue>
+    pub const_err_ctor_new: Option<JsValue>
+}
+
+priv fn compiler_new(move prog: vein_js_ast.Program) -> Compiler {
+    Compiler {
+        prog: move prog
+        fns: Vec.with_capacity(8)
+        cur_line: 1
+        const_err_tdz: .None
+        const_err_const: .None
+        const_err_ctor_new: .None
+    }
+}
+
+priv fn fn_compiler_new(
+    name: vein_core.AtomId,
+    param_count: u16,
+    slot_count: u16,
+    is_script: bool,
+    is_module: bool,
+    is_strict: bool,
+    is_async: bool,
+    is_generator: bool,
+    is_arrow: bool,
+) -> FnCompiler {
+    let proto = FunctionProto.new(name, param_count, slot_count)
+    proto.is_strict = is_strict
+    proto.is_async = is_async
+    proto.is_generator = is_generator
+    proto.is_arrow = is_arrow
+    FnCompiler {
+        proto: move proto
+        locals: Vec.with_capacity(16)
+        upval_kinds: Vec.new()
+        scope_depth: 0
+        next_reg: slot_count
+        max_reg: slot_count
+        is_script
+        is_module
+        is_strict
+        is_async
+        is_generator
+        is_arrow
+        is_derived_ctor: false
+        has_mapped_args: false
+        in_async_gen: false
+        this_reg: .None
+        raw_this_reg: .None
+        args_reg: .None
+        completion_reg: .None
+        super_ctor_atom: .None
+        derived_fields: Vec.new()
+        loops: Vec.new()
+        try_ctxs: Vec.new()
+    }
+}
+
+@inline
+priv fn cur_fn_idx(c: Compiler) -> u64 {
+    c.fns.len() - 1
+}
+
+@inline
+priv fn cur_pc(c: Compiler) -> u32 {
+    let fi = c.fns.len() - 1
+    c.fns[fi].proto.chunk.code.len().to_u32()
+}
+
+@inline
+priv fn emit(mut c: Compiler, op: Op) -> u32 {
+    let fi = c.fns.len() - 1
+    c.fns[fi].proto.chunk.emit(op, c.cur_line)
+}
+
+@inline
+priv fn emit_jump(mut c: Compiler, op: Op) -> u32 {
+    emit(mut c, op)
+}
+
+@inline
+priv fn patch_jump(mut c: Compiler, jump_pc: u32, target: u32) {
+    let fi = c.fns.len() - 1
+    c.fns[fi].proto.chunk.patch_jump(jump_pc, target)
+}
+
+@inline
+priv fn patch_jump_here(mut c: Compiler, jump_pc: u32) {
+    let target = cur_pc(c)
+    patch_jump(mut c, jump_pc, target)
+}
+
+@inline
+priv fn add_const(mut c: Compiler, val: JsValue) -> u32 {
+    let fi = c.fns.len() - 1
+    // Deduplicate identical constants within the chunk for compact constant pools.
+    let clen = c.fns[fi].proto.chunk.consts.len()
+    for i in 0..clen {
+        if c.fns[fi].proto.chunk.consts[i].bits == val.bits {
+            return i.to_u32()
+        }
+    }
+    c.fns[fi].proto.chunk.add_const(val)
+}
+
+@inline
+priv fn alloc_ic(mut c: Compiler) -> u32 {
+    let fi = c.fns.len() - 1
+    c.fns[fi].proto.chunk.alloc_ic()
+}
+
+@inline
+priv fn add_handler(mut c: Compiler, h: ExceptionHandler) -> u32 {
+    let fi = c.fns.len() - 1
+    c.fns[fi].proto.chunk.add_handler(h)
+}
+
+@inline
+priv fn alloc_reg(mut c: Compiler) -> u16 fails { CompileError } {
+    let fi = c.fns.len() - 1
+    let r = c.fns[fi].next_reg
+    if r >= 65000u16 {
+        fail CompileError.new("Function exceeds maximum register count", vein_core.Span.empty(0))
+    }
+    c.fns[fi].next_reg = r + 1
+    if c.fns[fi].next_reg > c.fns[fi].max_reg {
+        c.fns[fi].max_reg = c.fns[fi].next_reg
+    }
+    r
+}
+
+@inline
+priv fn alloc_regs(mut c: Compiler, count: u16) -> u16 fails { CompileError } {
+    let fi = c.fns.len() - 1
+    let base = c.fns[fi].next_reg
+    if base.to_u32() + count.to_u32() >= 65000u32 {
+        fail CompileError.new("Function exceeds maximum register count", vein_core.Span.empty(0))
+    }
+    c.fns[fi].next_reg = base + count
+    if c.fns[fi].next_reg > c.fns[fi].max_reg {
+        c.fns[fi].max_reg = c.fns[fi].next_reg
+    }
+    base
+}
+
+@inline
+priv fn reg_mark(c: Compiler) -> u16 {
+    c.fns[c.fns.len() - 1].next_reg
+}
+
+@inline
+priv fn free_to(mut c: Compiler, mark: u16) {
+    let fi = c.fns.len() - 1
+    c.fns[fi].next_reg = mark
+}
+
+// ============================================================================
+// Lexical Scope, Local & Upvalue Resolution
+// ============================================================================
+
+priv fn enter_scope(mut c: Compiler) {
+    let fi = c.fns.len() - 1
+    c.fns[fi].scope_depth += 1
+}
+
+priv fn exit_scope(mut c: Compiler) {
+    let fi = c.fns.len() - 1
+    let cur_depth = c.fns[fi].scope_depth
+    if cur_depth == 0 {
+        return
+    }
+    let min_captured: Option<u16> = .None
+    let new_next = c.fns[fi].next_reg
+    let count = c.fns[fi].locals.len()
+    while count > 0 {
+        let loc = c.fns[fi].locals[count - 1]
+        if loc.depth < cur_depth {
+            break
+        }
+        if loc.is_captured {
+            min_captured = match min_captured {
+                .Some(prev) => .Some(if loc.reg < prev { loc.reg } else { prev })
+                .None => .Some(loc.reg)
+            }
+        }
+        if loc.reg < new_next {
+            new_next = loc.reg
+        }
+        count -= 1
+    }
+    if min_captured is .Some(from_reg) {
+        let _ = emit(mut c, .CloseUpval { from_reg })
+    }
+    c.fns[fi].locals.truncate(count)
+    c.fns[fi].next_reg = new_next
+    c.fns[fi].scope_depth = cur_depth - 1
+}
+
+/// Closes any captured locals at depth `> target_depth` without popping them (used before `break`/`continue`).
+priv fn emit_close_upvals_to_depth(mut c: Compiler, target_depth: u32) {
+    let fi = c.fns.len() - 1
+    let min_captured: Option<u16> = .None
+    let n = c.fns[fi].locals.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let loc = c.fns[fi].locals[i]
+        if loc.depth <= target_depth {
+            break
+        }
+        if loc.is_captured {
+            min_captured = match min_captured {
+                .Some(prev) => .Some(if loc.reg < prev { loc.reg } else { prev })
+                .None => .Some(loc.reg)
+            }
+        }
+    }
+    if min_captured is .Some(from_reg) {
+        let _ = emit(mut c, .CloseUpval { from_reg })
+    }
+}
+
+/// Declares a local binding in the current function at `scope_depth`, allocating a new register.
+priv fn declare_local(
+    mut c: Compiler,
+    name: vein_core.AtomId,
+    kind: BindingKind,
+    is_initialized: bool,
+) -> u16 fails { CompileError } {
+    let reg = alloc_reg(mut c)?
+    let fi = c.fns.len() - 1
+    let depth = c.fns[fi].scope_depth
+    c.fns[fi].locals.push(LocalVar {
+        name
+        reg
+        depth
+        kind
+        is_captured: false
+        is_initialized
+    })
+    reg
+}
+
+/// Declares a local binding bound to an already-allocated register `reg` (e.g. parameter slot `0..param_count`).
+priv fn declare_local_at(
+    mut c: Compiler,
+    name: vein_core.AtomId,
+    reg: u16,
+    kind: BindingKind,
+    is_initialized: bool,
+) {
+    let fi = c.fns.len() - 1
+    let depth = c.fns[fi].scope_depth
+    c.fns[fi].locals.push(LocalVar {
+        name
+        reg
+        depth
+        kind
+        is_captured: false
+        is_initialized
+    })
+}
+
+/// Finds a local variable in `fns[fn_idx]` (innermost scope first).
+priv fn find_local_idx(c: Compiler, fn_idx: u64, name: vein_core.AtomId) -> Option<u64> {
+    let n = c.fns[fn_idx].locals.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if c.fns[fn_idx].locals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Marks the innermost local with `name` as initialized (clears static TDZ flag).
+priv fn mark_local_initialized(mut c: Compiler, name: vein_core.AtomId) {
+    let fi = c.fns.len() - 1
+    if find_local_idx(c, fi, name) is .Some(idx) {
+        c.fns[fi].locals[idx].is_initialized = true
+    }
+}
+
+/// Adds or deduplicates an upvalue descriptor in `fns[fn_idx]`.
+priv fn add_upvalue(mut c: Compiler, fn_idx: u64, is_local: bool, index: u16, kind: BindingKind) -> u16 {
+    let ulen = c.fns[fn_idx].proto.upvalues.len()
+    for i in 0..ulen {
+        let u = c.fns[fn_idx].proto.upvalues[i]
+        if u.is_local == is_local && u.index == index {
+            return i.to_u16()
+        }
+    }
+    let idx = ulen.to_u16()
+    c.fns[fn_idx].proto.upvalues.push(UpvalueDesc { is_local, index })
+    c.fns[fn_idx].upval_kinds.push(kind)
+    idx
+}
+
+/// Resolves `name` as an upvalue in `fns[fn_idx]` by walking enclosing function compilers.
+priv fn resolve_upvalue(mut c: Compiler, fn_idx: u64, name: vein_core.AtomId) -> Option<(u16, BindingKind)> {
+    if fn_idx == 0 {
+        return .None
+    }
+    let parent = fn_idx - 1
+    if find_local_idx(c, parent, name) is .Some(lidx) {
+        c.fns[parent].locals[lidx].is_captured = true
+        let lreg = c.fns[parent].locals[lidx].reg
+        let lkind = c.fns[parent].locals[lidx].kind
+        let uv_idx = add_upvalue(mut c, fn_idx, true, lreg, lkind)
+        return .Some((uv_idx, lkind))
+    }
+    if resolve_upvalue(mut c, parent, name) is .Some(p_uv) {
+        let uv_idx = add_upvalue(mut c, fn_idx, false, p_uv.0, p_uv.1)
+        return .Some((uv_idx, p_uv.1))
+    }
+    .None
+}
+
+/// Resolves an identifier in the current function to Local, Upval, or Global.
+priv fn resolve_var(mut c: Compiler, name: vein_core.AtomId) -> VarLoc {
+    let fi = c.fns.len() - 1
+    if find_local_idx(c, fi, name) is .Some(lidx) {
+        let loc = c.fns[fi].locals[lidx]
+        return .Local { reg: loc.reg, kind: loc.kind, is_initialized: loc.is_initialized }
+    }
+    if resolve_upvalue(mut c, fi, name) is .Some(uv) {
+        return .Upval { idx: uv.0, kind: uv.1 }
+    }
+    .Global { atom: name }
+}
+
+// ============================================================================
+// Runtime Error Helpers (TDZ ReferenceError & Const TypeError)
+// ============================================================================
+
+priv fn emit_throw_tdz(mut c: Compiler, mut vm: Vm) fails { CompileError } {
+    let err_val = match c.const_err_tdz {
+        .Some(v) => v
+        .None => {
+            let oid = vm.alloc_error("ReferenceError", "Cannot access lexical variable before initialization")
+            let v = JsValue.from_obj(oid)
+            c.const_err_tdz = .Some(v)
+            v
+        }
+    }
+    let tmp = alloc_reg(mut c)?
+    let idx = add_const(mut c, err_val)
+    let _ = emit(mut c, .LoadConst { dst: tmp, idx })
+    let _ = emit(mut c, .Throw { src: tmp })
+    free_to(mut c, tmp)
+}
+
+priv fn emit_throw_const_assign(mut c: Compiler, mut vm: Vm) fails { CompileError } {
+    let err_val = match c.const_err_const {
+        .Some(v) => v
+        .None => {
+            let oid = vm.alloc_error("TypeError", "Assignment to constant variable")
+            let v = JsValue.from_obj(oid)
+            c.const_err_const = .Some(v)
+            v
+        }
+    }
+    let tmp = alloc_reg(mut c)?
+    let idx = add_const(mut c, err_val)
+    let _ = emit(mut c, .LoadConst { dst: tmp, idx })
+    let _ = emit(mut c, .Throw { src: tmp })
+    free_to(mut c, tmp)
+}
+
+priv fn emit_throw_ctor_requires_new(mut c: Compiler, mut vm: Vm) fails { CompileError } {
+    let err_val = match c.const_err_ctor_new {
+        .Some(v) => v
+        .None => {
+            let oid = vm.alloc_error("TypeError", "Class constructor cannot be invoked without 'new'")
+            let v = JsValue.from_obj(oid)
+            c.const_err_ctor_new = .Some(v)
+            v
+        }
+    }
+    let tmp = alloc_reg(mut c)?
+    let idx = add_const(mut c, err_val)
+    let _ = emit(mut c, .LoadConst { dst: tmp, idx })
+    let _ = emit(mut c, .Throw { src: tmp })
+    free_to(mut c, tmp)
+}
+
+priv fn emit_throw_undef_global(mut c: Compiler, mut vm: Vm, atom: vein_core.AtomId) fails { CompileError } {
+    let name = vm.atoms.get(atom)
+    let oid = vm.alloc_error("ReferenceError", "$name is not defined")
+    let tmp = alloc_reg(mut c)?
+    let idx = add_const(mut c, JsValue.from_obj(oid))
+    let _ = emit(mut c, .LoadConst { dst: tmp, idx })
+    let _ = emit(mut c, .Throw { src: tmp })
+    free_to(mut c, tmp)
+}
+
+/// Emits a runtime check that `reg != JS_EMPTY`, throwing `ReferenceError` if uninitialized (TDZ).
+priv fn emit_tdz_check(mut c: Compiler, mut vm: Vm, reg: u16) fails { CompileError } {
+    let mark = reg_mark(c)
+    let empty_r = alloc_reg(mut c)?
+    let cmp_r = alloc_reg(mut c)?
+    let eidx = add_const(mut c, JS_EMPTY)
+    let _ = emit(mut c, .LoadConst { dst: empty_r, idx: eidx })
+    let _ = emit(mut c, .StrictEq { dst: cmp_r, lhs: reg, rhs: empty_r })
+    let ok_jump = emit_jump(mut c, .JumpIfFalse { cond: cmp_r, target: 0 })
+    emit_throw_tdz(mut c, mut vm)?
+    patch_jump_here(mut c, ok_jump)
+    free_to(mut c, mark)
+}
+
+/// Calls `Object.defineProperty(obj_r, key_r, { value: val_r, writable, enumerable, configurable })`.
+priv fn emit_define_prop_desc(
+    mut c: Compiler,
+    mut vm: Vm,
+    obj_r: u16,
+    key_r: u16,
+    val_r: u16,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+) fails { CompileError } {
+    let mark = reg_mark(c)
+    let obj_ctor = alloc_reg(mut c)?
+    let arg_base = alloc_regs(mut c, 3)?
+    let desc_r = arg_base + 2
+    let tmp_r = alloc_reg(mut c)?
+    let discard = alloc_reg(mut c)?
+
+    let object_atom = vm.atoms.intern("Object")
+    let def_prop_atom = vm.atoms.intern("defineProperty")
+    let writable_atom = vm.atoms.intern("writable")
+    let enum_atom = vm.atoms.intern("enumerable")
+    let config_atom = vm.atoms.intern("configurable")
+
+    let _ = emit(mut c, .GetGlobal { dst: obj_ctor, atom: object_atom })
+    let _ = emit(mut c, .Move { dst: arg_base, src: obj_r })
+    let _ = emit(mut c, .Move { dst: arg_base + 1, src: key_r })
+    let _ = emit(mut c, .NewObj { dst: desc_r })
+
+    let ic1 = alloc_ic(mut c)
+    let _ = emit(mut c, .SetPropIC { obj: desc_r, atom: vein_core.ATOM_VALUE, val: val_r, ic: ic1 })
+
+    if writable { let _ = emit(mut c, .LoadTrue { dst: tmp_r }) } else { let _ = emit(mut c, .LoadFalse { dst: tmp_r }) }
+    let ic2 = alloc_ic(mut c)
+    let _ = emit(mut c, .SetPropIC { obj: desc_r, atom: writable_atom, val: tmp_r, ic: ic2 })
+
+    if enumerable { let _ = emit(mut c, .LoadTrue { dst: tmp_r }) } else { let _ = emit(mut c, .LoadFalse { dst: tmp_r }) }
+    let ic3 = alloc_ic(mut c)
+    let _ = emit(mut c, .SetPropIC { obj: desc_r, atom: enum_atom, val: tmp_r, ic: ic3 })
+
+    if configurable { let _ = emit(mut c, .LoadTrue { dst: tmp_r }) } else { let _ = emit(mut c, .LoadFalse { dst: tmp_r }) }
+    let ic4 = alloc_ic(mut c)
+    let _ = emit(mut c, .SetPropIC { obj: desc_r, atom: config_atom, val: tmp_r, ic: ic4 })
+
+    let call_ic = alloc_ic(mut c)
+    let _ = emit(mut c, .CallMethod { dst: discard, obj: obj_ctor, atom: def_prop_atom, arg_base, argc: 3, ic: call_ic })
+    free_to(mut c, mark)
+}
+
+/// Calls `iter.return()` if `iter` has a callable `return` method (ECMA-262 IteratorClose).
+priv fn emit_iterator_close(mut c: Compiler, mut vm: Vm, iter_r: u16) fails { CompileError } {
+    let mark = reg_mark(c)
+    let ret_fn = alloc_reg(mut c)?
+    let discard = alloc_reg(mut c)?
+    let ret_atom = vm.atoms.intern("return")
+    let gic = alloc_ic(mut c)
+    let _ = emit(mut c, .GetPropIC { dst: ret_fn, obj: iter_r, atom: ret_atom, ic: gic })
+    let skip_j = emit_jump(mut c, .JumpIfNullish { cond: ret_fn, target: 0 })
+    let call_ic = alloc_ic(mut c)
+    let _ = emit(mut c, .CallMethod { dst: discard, obj: iter_r, atom: ret_atom, arg_base: discard, argc: 0, ic: call_ic })
+    patch_jump_here(mut c, skip_j)
+    free_to(mut c, mark)
+}
+
+priv fn emit_throw_invalid_lhs(mut c: Compiler, mut vm: Vm) fails { CompileError } {
+    let oid = vm.alloc_error("ReferenceError", "Invalid left-hand side in assignment")
+    let tmp = alloc_reg(mut c)?
+    let idx = add_const(mut c, JsValue.from_obj(oid))
+    let _ = emit(mut c, .LoadConst { dst: tmp, idx })
+    let _ = emit(mut c, .Throw { src: tmp })
+    free_to(mut c, tmp)
+}
+
+/// Emits a read of `name` into `dst`, enforcing TDZ and undeclared-global `ReferenceError`.
+priv fn emit_get_var(mut c: Compiler, mut vm: Vm, name: vein_core.AtomId, dst: u16) fails { CompileError } {
+    emit_get_var_opts(mut c, mut vm, name, dst, false)?
+}
+
+/// Emits a read of `name` for `typeof` (returns `undefined` for undeclared globals without throwing).
+priv fn emit_get_var_typeof(mut c: Compiler, mut vm: Vm, name: vein_core.AtomId, dst: u16) fails { CompileError } {
+    emit_get_var_opts(mut c, mut vm, name, dst, true)?
+}
+
+priv fn emit_get_var_opts(
+    mut c: Compiler,
+    mut vm: Vm,
+    name: vein_core.AtomId,
+    dst: u16,
+    allow_undef_global: bool,
+) fails { CompileError } {
+    let fi = c.fns.len() - 1
+    // Special `arguments` binding inside non-arrow functions AND lexically inherited by arrow functions!
+    if name == vein_core.ATOM_ARGUMENTS && !c.fns[fi].is_script {
+        if find_local_idx(c, fi, name) is .None {
+            if c.fns[fi].is_arrow {
+                let args_atom = vm.atoms.intern("__vein_args__")
+                if resolve_upvalue(mut c, fi, args_atom) is .Some(uv) {
+                    let _ = emit(mut c, .GetUpval { dst, idx: uv.0 })
+                    return
+                }
+            } else if c.fns[fi].args_reg is .Some(ar) {
+                if dst != ar {
+                    let _ = emit(mut c, .Move { dst, src: ar })
+                }
+                return
+            } else {
+                let _ = emit(mut c, .LoadArgs { dst })
+                return
+            }
+        }
+    }
+    match resolve_var(mut c, name) {
+        .Local { reg, kind, is_initialized } => {
+            if (kind == .Let || kind == .Const || kind == .Param) && !is_initialized {
+                emit_tdz_check(mut c, mut vm, reg)?
+            }
+            // Sloppy mapped `arguments[i]` read when `i < arguments.length`
+            if c.fns[fi].has_mapped_args && kind == .Param {
+                if c.fns[fi].args_reg is .Some(ar) {
+                    let mark = reg_mark(c)
+                    let idx_r = alloc_reg(mut c)?
+                    let len_r = alloc_reg(mut c)?
+                    let _ = emit(mut c, .LoadInt { dst: idx_r, val: reg.to_i32() })
+                    let lic = alloc_ic(mut c)
+                    let _ = emit(mut c, .GetPropIC { dst: len_r, obj: ar, atom: vein_core.ATOM_LENGTH, ic: lic })
+                    let mapped_j = emit_jump(mut c, .LtJump { lhs: idx_r, rhs: len_r, target: 0 })
+                    if dst != reg { let _ = emit(mut c, .Move { dst, src: reg }) }
+                    let done_j = emit_jump(mut c, .Jump { target: 0 })
+                    patch_jump_here(mut c, mapped_j)
+                    let _ = emit(mut c, .GetElem { dst, obj: ar, key: idx_r })
+                    patch_jump_here(mut c, done_j)
+                    free_to(mut c, mark)
+                    return
+                }
+            }
+            if dst != reg {
+                let _ = emit(mut c, .Move { dst, src: reg })
+            }
+        }
+        .Upval { idx, kind } => {
+            let _ = emit(mut c, .GetUpval { dst, idx })
+            if kind == .Let || kind == .Const {
+                emit_tdz_check(mut c, mut vm, dst)?
+            }
+        }
+        .Global { atom } => {
+            if atom == vein_core.ATOM_UNDEFINED {
+                let _ = emit(mut c, .LoadUndef { dst })
+                return
+            }
+            let _ = emit(mut c, .GetGlobal { dst, atom })
+            if !allow_undef_global {
+                // Fast check: 99.9% of defined globals are non-undefined -> skip `in globalThis` check!
+                let mark = reg_mark(c)
+                let undef_r = alloc_reg(mut c)?
+                let cmp_r = alloc_reg(mut c)?
+                let _ = emit(mut c, .LoadUndef { dst: undef_r })
+                let _ = emit(mut c, .StrictEq { dst: cmp_r, lhs: dst, rhs: undef_r })
+                let ok_j = emit_jump(mut c, .JumpIfFalse { cond: cmp_r, target: 0 })
+                // Slow path: verify property exists on `globalThis`, else throw ReferenceError!
+                let g_r = alloc_reg(mut c)?
+                let k_r = alloc_reg(mut c)?
+                let _ = emit(mut c, .GetGlobal { dst: g_r, atom: vein_core.ATOM_GLOBAL_THIS })
+                let k_idx = add_const(mut c, JsValue.from_str(vm.alloc_string_from_atom(atom)))
+                let _ = emit(mut c, .LoadConst { dst: k_r, idx: k_idx })
+                let _ = emit(mut c, .In { dst: cmp_r, prop: k_r, obj: g_r })
+                let has_j = emit_jump(mut c, .JumpIfTrue { cond: cmp_r, target: 0 })
+                emit_throw_undef_global(mut c, mut vm, atom)?
+                patch_jump_here(mut c, has_j)
+                patch_jump_here(mut c, ok_j)
+                free_to(mut c, mark)
+            }
+        }
+    }
+}
+
+/// Emits a write of `val_reg` to `name`, enforcing `const`/NFE immutability, TDZ, mapped args, and strict globals.
+priv fn emit_set_var(mut c: Compiler, mut vm: Vm, name: vein_core.AtomId, val_reg: u16) fails { CompileError } {
+    let fi = c.fns.len() - 1
+    match resolve_var(mut c, name) {
+        .Local { reg, kind, is_initialized } => {
+            if kind == .Const {
+                emit_throw_const_assign(mut c, mut vm)?
+                return
+            }
+            if kind == .NfeSelf {
+                if c.fns[fi].is_strict {
+                    emit_throw_const_assign(mut c, mut vm)?
+                }
+                return
+            }
+            if (kind == .Let || kind == .Param) && !is_initialized {
+                emit_tdz_check(mut c, mut vm, reg)?
+            }
+            if reg != val_reg {
+                let _ = emit(mut c, .Move { dst: reg, src: val_reg })
+            }
+            // Sloppy mapped `arguments[i]` writeback when `i < arguments.length`
+            if c.fns[fi].has_mapped_args && kind == .Param {
+                if c.fns[fi].args_reg is .Some(ar) {
+                    let mark = reg_mark(c)
+                    let idx_r = alloc_reg(mut c)?
+                    let len_r = alloc_reg(mut c)?
+                    let _ = emit(mut c, .LoadInt { dst: idx_r, val: reg.to_i32() })
+                    let lic = alloc_ic(mut c)
+                    let _ = emit(mut c, .GetPropIC { dst: len_r, obj: ar, atom: vein_core.ATOM_LENGTH, ic: lic })
+                    let mapped_j = emit_jump(mut c, .LtJump { lhs: idx_r, rhs: len_r, target: 0 })
+                    let skip_j = emit_jump(mut c, .Jump { target: 0 })
+                    patch_jump_here(mut c, mapped_j)
+                    let _ = emit(mut c, .SetElem { obj: ar, key: idx_r, val: val_reg })
+                    patch_jump_here(mut c, skip_j)
+                    free_to(mut c, mark)
+                }
+            }
+        }
+        .Upval { idx, kind } => {
+            if kind == .Const {
+                emit_throw_const_assign(mut c, mut vm)?
+                return
+            }
+            if kind == .NfeSelf {
+                if c.fns[fi].is_strict {
+                    emit_throw_const_assign(mut c, mut vm)?
+                }
+                return
+            }
+            if kind == .Let {
+                let tmp = alloc_reg(mut c)?
+                let _ = emit(mut c, .GetUpval { dst: tmp, idx })
+                emit_tdz_check(mut c, mut vm, tmp)?
+                free_to(mut c, tmp)
+            }
+            let _ = emit(mut c, .SetUpval { idx, val: val_reg })
+        }
+        .Global { atom } => {
+            if c.fns[fi].is_strict {
+                // Strict mode: assigning to an undeclared global throws ReferenceError!
+                let mark = reg_mark(c)
+                let g_r = alloc_reg(mut c)?
+                let k_r = alloc_reg(mut c)?
+                let cmp_r = alloc_reg(mut c)?
+                let _ = emit(mut c, .GetGlobal { dst: g_r, atom: vein_core.ATOM_GLOBAL_THIS })
+                let k_idx = add_const(mut c, JsValue.from_str(vm.alloc_string_from_atom(atom)))
+                let _ = emit(mut c, .LoadConst { dst: k_r, idx: k_idx })
+                let _ = emit(mut c, .In { dst: cmp_r, prop: k_r, obj: g_r })
+                let ok_j = emit_jump(mut c, .JumpIfTrue { cond: cmp_r, target: 0 })
+                emit_throw_undef_global(mut c, mut vm, atom)?
+                patch_jump_here(mut c, ok_j)
+                free_to(mut c, mark)
+            }
+            let _ = emit(mut c, .SetGlobal { atom, val: val_reg })
+        }
+    }
+}
+
+// ============================================================================
+// BigInt Literal Parsing Helper (Canonical String -> Base-2^32 Limbs)
+// ============================================================================
+
+priv fn parse_bigint_limbs(s: str) -> Vec<u32> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let radix: u64 = 10
+    let start: u64 = 0
+    if n >= 2 && bytes[0] == 48 {
+        if bytes[1] == 120 || bytes[1] == 88 {
+            radix = 16
+            start = 2
+        } else if bytes[1] == 98 || bytes[1] == 66 {
+            radix = 2
+            start = 2
+        } else if bytes[1] == 111 || bytes[1] == 79 {
+            radix = 8
+            start = 2
+        }
+    }
+
+    let limbs: Vec<u32> = Vec.new()
+    for i in start..n {
+        let b = bytes[i]
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u64()
+        } else {
+            continue
+        }
+        let carry: u64 = d
+        for k in 0..limbs.len() {
+            let cur = limbs[k].to_u64() * radix + carry
+            limbs[k] = (cur & 0xffff_ffffu64).to_u32()
+            carry = cur >> 32
+        }
+        if carry > 0 {
+            limbs.push(carry.to_u32())
+        }
+    }
+    limbs
+}
+
+// ============================================================================
+// Top-Level Program Compilation & Public Entry Points
+// ============================================================================
+
+priv fn compile_program_inner(mut vm: Vm, move prog: vein_js_ast.Program) -> ProtoId fails { CompileError } {
+    let is_module = prog.is_module
+    let strict = prog.strict
+    let body_len = prog.body.len()
+    let c = compiler_new(move prog)
+
+    let top_name = vm.atoms.intern(if is_module { "<module>" } else { "<script>" })
+    c.fns.push(fn_compiler_new(top_name, 0, 0, !is_module, is_module, strict, is_module, false, false))
+
+    // Allocate completion-value register for scripts (returns last evaluated statement value!)
+    let comp_reg = alloc_reg(mut c)?
+    let _ = emit(mut c, .LoadUndef { dst: comp_reg })
+    c.fns[0].completion_reg = .Some(comp_reg)
+
+    // Pre-declare module export object on global `__vein_module_exports` if module
+    if is_module {
+        let exp_atom = vm.atoms.intern("__vein_exports__")
+        let exp_reg = declare_local(mut c, exp_atom, .Const, true)?
+        let _ = emit(mut c, .NewObj { dst: exp_reg })
+    }
+
+    // Collect top-level statements
+    let top_stmts: Vec<vein_js_ast.StmtId> = Vec.with_capacity(body_len)
+    for i in 0..body_len {
+        top_stmts.push(c.prog.body[i])
+    }
+
+    // Hoist var & function declarations, pre-declare top-level let/const/class (TDZ)
+    hoist_top_level(mut c, mut vm, top_stmts, !is_module)?
+
+    // Compile all statements in order
+    for i in 0..top_stmts.len() {
+        compile_stmt(mut c, mut vm, top_stmts[i], true)?
+    }
+
+    // Emit final return (completion value for scripts, or exports object for modules)
+    if is_module {
+        let exp_atom = vm.atoms.intern("__vein_exports__")
+        if find_local_idx(c, 0, exp_atom) is .Some(eidx) {
+            let ereg = c.fns[0].locals[eidx].reg
+            let _ = emit(mut c, .Return { src: ereg })
+        } else {
+            let _ = emit(mut c, .Return { src: comp_reg })
+        }
+    } else {
+        let _ = emit(mut c, .Return { src: comp_reg })
+    }
+
+    let reg_count = c.fns[0].max_reg
+    c.fns[0].proto.reg_count = reg_count
+    let proto = std.mem.replace(mut c.fns[0].proto, FunctionProto.new(vein_core.ATOM_EMPTY, 0, 0))
+    vm.add_proto(move proto)
+}
+
+/// Compiles a parsed `vein_js_ast.Program` into a register-window `FunctionProto` registered on `vm`.
+pub fn compile_program(mut vm: Vm, move prog: vein_js_ast.Program) -> Result<ProtoId, CompileError> {
+    try compile_program_inner(mut vm, move prog)
+}
+
+/// Parses and compiles an ECMAScript Script string into a `ProtoId` on `vm`.
+pub fn compile_script(mut vm: Vm, src: str, strict_override: bool) -> Result<ProtoId, CompileError> {
+    let parsed = vein_js_ast.parse_script_with_options(src, mut vm.atoms, strict_override)
+    match parsed {
+        .Ok(prog) => compile_program(mut vm, move prog)
+        .Err(e) => .Err(CompileError.from_parse(e))
+    }
+}
+
+/// Parses and compiles an ECMAScript Module string into a `ProtoId` on `vm`.
+pub fn compile_module(mut vm: Vm, src: str) -> Result<ProtoId, CompileError> {
+    let parsed = vein_js_ast.parse_module(src, mut vm.atoms)
+    match parsed {
+        .Ok(prog) => compile_program(mut vm, move prog)
+        .Err(e) => .Err(CompileError.from_parse(e))
+    }
+}
+
+/// Parses, compiles, and synchronously executes a JS script on `vm`, draining microtasks.
+/// Returns the script's completion value (`Ok`) or thrown JS error (`Err`, incl. `SyntaxError`).
+pub fn eval_js_sync(mut vm: Vm, src: str, strict_override: bool) -> Result<JsValue, JsValue> {
+    let proto = match compile_script(mut vm, src, strict_override) {
+        .Ok(pid) => pid
+        .Err(ce) => {
+            let err = vm.alloc_error("SyntaxError", ce.message)
+            return .Err(JsValue.from_obj(err))
+        }
+    }
+    let y = vm.start_proto(proto)
+    match y {
+        .Done(val) => {
+            let my = vm.drain_microtasks()
+            match my {
+                .Done(_) => .Ok(val)
+                .Throw(e) => .Err(e)
+                .HostCall { .. } => {
+                    let err = vm.alloc_error("TypeError", "Host call not supported in eval_js_sync")
+                    .Err(JsValue.from_obj(err))
+                }
+            }
+        }
+        .Throw(e) => .Err(e)
+        .HostCall { .. } => {
+            let err = vm.alloc_error("TypeError", "Host call not supported in eval_js_sync")
+            .Err(JsValue.from_obj(err))
+        }
+    }
+}

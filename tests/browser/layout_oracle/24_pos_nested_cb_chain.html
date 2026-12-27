@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Absolute skips static ancestors to nearest positioned ancestor</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .outer { position: relative; margin: 30px; width: 400px; height: 250px; }
+        .static { margin: 40px; width: 200px; height: 100px; }
+        .abs { position: absolute; top: 5px; left: 10px; width: 50px; height: 50px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="outer" data-t="outer">
+          <div class="static" data-t="static">
+            <div class="abs" data-t="abs"></div>
+          </div>
+        </div>
+        
+</body>
+</html>

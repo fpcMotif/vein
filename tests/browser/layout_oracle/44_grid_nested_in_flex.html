@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>CSS Grid nested inside a Flex container</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .f { display: flex; width: 500px; gap: 20px; }
+        .side { width: 100px; height: 150px; }
+        .g { flex: 1 0 0px; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 60px 60px; gap: 10px; }
+        
+</style>
+</head>
+<body>
+
+        <div class="f" data-t="f">
+          <div class="side" data-t="side"></div>
+          <div class="g" data-t="g">
+            <div data-t="c1"></div><div data-t="c2"></div><div data-t="c3"></div><div data-t="c4"></div>
+          </div>
+        </div>
+        
+</body>
+</html>

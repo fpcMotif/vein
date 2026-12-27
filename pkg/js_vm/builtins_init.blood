@@ -1,0 +1,707 @@
+/// Core ES2024 builtin IDs (1..999), global functions, prototype bootstrap (`Vm.init_core_builtins`),
+/// and central `dispatch_core_builtin` router.
+namespace vein_js_vm
+
+// ============================================================================
+// Core Builtin NativeFnId Constants (range 1..999)
+// ============================================================================
+
+// 1..19: Global functions
+pub const FN_GLOBAL_IS_NAN: u32 = 1
+pub const FN_GLOBAL_IS_FINITE: u32 = 2
+pub const FN_GLOBAL_PARSE_INT: u32 = 3
+pub const FN_GLOBAL_PARSE_FLOAT: u32 = 4
+pub const FN_GLOBAL_ENCODE_URI: u32 = 5
+pub const FN_GLOBAL_DECODE_URI: u32 = 6
+pub const FN_GLOBAL_ENCODE_URI_COMPONENT: u32 = 7
+pub const FN_GLOBAL_DECODE_URI_COMPONENT: u32 = 8
+pub const FN_GLOBAL_EVAL: u32 = 10
+
+// 20..59: Object & Object.prototype
+pub const FN_OBJECT_CTOR: u32 = 20
+pub const FN_OBJECT_KEYS: u32 = 21
+pub const FN_OBJECT_VALUES: u32 = 22
+pub const FN_OBJECT_ENTRIES: u32 = 23
+pub const FN_OBJECT_ASSIGN: u32 = 24
+pub const FN_OBJECT_CREATE: u32 = 25
+pub const FN_OBJECT_DEFINE_PROPERTY: u32 = 26
+pub const FN_OBJECT_DEFINE_PROPERTIES: u32 = 27
+pub const FN_OBJECT_GET_OWN_PROP_DESC: u32 = 28
+pub const FN_OBJECT_GET_OWN_PROP_NAMES: u32 = 29
+pub const FN_OBJECT_GET_OWN_PROP_SYMS: u32 = 30
+pub const FN_OBJECT_GET_PROTO: u32 = 31
+pub const FN_OBJECT_SET_PROTO: u32 = 32
+pub const FN_OBJECT_FREEZE: u32 = 33
+pub const FN_OBJECT_SEAL: u32 = 34
+pub const FN_OBJECT_IS_FROZEN: u32 = 35
+pub const FN_OBJECT_IS_SEALED: u32 = 36
+pub const FN_OBJECT_PREVENT_EXT: u32 = 37
+pub const FN_OBJECT_IS_EXT: u32 = 38
+pub const FN_OBJECT_IS: u32 = 39
+pub const FN_OBJECT_HAS_OWN: u32 = 40
+pub const FN_OBJECT_FROM_ENTRIES: u32 = 41
+pub const FN_OBJECT_GROUP_BY: u32 = 42
+pub const FN_OBJECT_GET_OWN_PROP_DESCS: u32 = 43
+pub const FN_OBJECT_PROTO_TO_STRING: u32 = 45
+pub const FN_OBJECT_PROTO_VALUE_OF: u32 = 46
+pub const FN_OBJECT_PROTO_HAS_OWN: u32 = 47
+pub const FN_OBJECT_PROTO_IS_PROTO_OF: u32 = 48
+pub const FN_OBJECT_PROTO_PROP_IS_ENUM: u32 = 49
+
+// 60..79: Function, Function.prototype, Generator.prototype & async resume
+pub const FN_FUNCTION_CTOR: u32 = 60
+pub const FN_FUNCTION_PROTO_CALL: u32 = 61
+pub const FN_FUNCTION_PROTO_APPLY: u32 = 62
+pub const FN_FUNCTION_PROTO_BIND: u32 = 63
+pub const FN_FUNCTION_PROTO_TO_STRING: u32 = 64
+pub const FN_GENERATOR_NEXT: u32 = 70
+pub const FN_GENERATOR_RETURN: u32 = 71
+pub const FN_GENERATOR_THROW: u32 = 72
+pub const FN_ASYNC_RESUME_OK: u32 = 73
+pub const FN_ASYNC_RESUME_ERR: u32 = 74
+
+// 100..159: Array & Array.prototype
+pub const FN_ARRAY_CTOR: u32 = 100
+pub const FN_ARRAY_IS_ARRAY: u32 = 101
+pub const FN_ARRAY_FROM: u32 = 102
+pub const FN_ARRAY_OF: u32 = 103
+pub const FN_ARRAY_PUSH: u32 = 110
+pub const FN_ARRAY_POP: u32 = 111
+pub const FN_ARRAY_SHIFT: u32 = 112
+pub const FN_ARRAY_UNSHIFT: u32 = 113
+pub const FN_ARRAY_SLICE: u32 = 114
+pub const FN_ARRAY_SPLICE: u32 = 115
+pub const FN_ARRAY_CONCAT: u32 = 116
+pub const FN_ARRAY_JOIN: u32 = 117
+pub const FN_ARRAY_REVERSE: u32 = 118
+pub const FN_ARRAY_SORT: u32 = 119
+pub const FN_ARRAY_INDEX_OF: u32 = 120
+pub const FN_ARRAY_LAST_INDEX_OF: u32 = 121
+pub const FN_ARRAY_INCLUDES: u32 = 122
+pub const FN_ARRAY_FOR_EACH: u32 = 123
+pub const FN_ARRAY_MAP: u32 = 124
+pub const FN_ARRAY_FILTER: u32 = 125
+pub const FN_ARRAY_REDUCE: u32 = 126
+pub const FN_ARRAY_REDUCE_RIGHT: u32 = 127
+pub const FN_ARRAY_FIND: u32 = 128
+pub const FN_ARRAY_FIND_INDEX: u32 = 129
+pub const FN_ARRAY_FIND_LAST: u32 = 130
+pub const FN_ARRAY_FIND_LAST_INDEX: u32 = 131
+pub const FN_ARRAY_SOME: u32 = 132
+pub const FN_ARRAY_EVERY: u32 = 133
+pub const FN_ARRAY_FLAT: u32 = 134
+pub const FN_ARRAY_FLAT_MAP: u32 = 135
+pub const FN_ARRAY_FILL: u32 = 136
+pub const FN_ARRAY_COPY_WITHIN: u32 = 137
+pub const FN_ARRAY_AT: u32 = 138
+pub const FN_ARRAY_ENTRIES: u32 = 139
+pub const FN_ARRAY_KEYS: u32 = 140
+pub const FN_ARRAY_VALUES: u32 = 141
+pub const FN_ARRAY_TO_REVERSED: u32 = 142
+pub const FN_ARRAY_TO_SORTED: u32 = 143
+pub const FN_ARRAY_TO_SPLICED: u32 = 144
+pub const FN_ARRAY_WITH: u32 = 145
+pub const FN_ARRAY_TO_STRING: u32 = 146
+
+// 200..249: String & String.prototype
+pub const FN_STRING_CTOR: u32 = 200
+pub const FN_STRING_FROM_CHAR_CODE: u32 = 201
+pub const FN_STRING_FROM_CODE_POINT: u32 = 202
+pub const FN_STRING_RAW: u32 = 203
+pub const FN_STRING_CHAR_AT: u32 = 210
+pub const FN_STRING_CHAR_CODE_AT: u32 = 211
+pub const FN_STRING_CODE_POINT_AT: u32 = 212
+pub const FN_STRING_AT: u32 = 213
+pub const FN_STRING_SLICE: u32 = 214
+pub const FN_STRING_SUBSTRING: u32 = 215
+pub const FN_STRING_SUBSTR: u32 = 216
+pub const FN_STRING_INDEX_OF: u32 = 217
+pub const FN_STRING_LAST_INDEX_OF: u32 = 218
+pub const FN_STRING_INCLUDES: u32 = 219
+pub const FN_STRING_STARTS_WITH: u32 = 220
+pub const FN_STRING_ENDS_WITH: u32 = 221
+pub const FN_STRING_SPLIT: u32 = 222
+pub const FN_STRING_REPLACE: u32 = 223
+pub const FN_STRING_REPLACE_ALL: u32 = 224
+pub const FN_STRING_TRIM: u32 = 225
+pub const FN_STRING_TRIM_START: u32 = 226
+pub const FN_STRING_TRIM_END: u32 = 227
+pub const FN_STRING_PAD_START: u32 = 228
+pub const FN_STRING_PAD_END: u32 = 229
+pub const FN_STRING_REPEAT: u32 = 230
+pub const FN_STRING_TO_LOWER: u32 = 231
+pub const FN_STRING_TO_UPPER: u32 = 232
+pub const FN_STRING_CONCAT: u32 = 233
+pub const FN_STRING_VALUE_OF: u32 = 234
+pub const FN_STRING_TO_STRING: u32 = 235
+pub const FN_STRING_MATCH: u32 = 236
+pub const FN_STRING_SEARCH: u32 = 237
+pub const FN_STRING_MATCH_ALL: u32 = 238
+pub const FN_STRING_NORMALIZE: u32 = 239
+pub const FN_STRING_LOCALE_COMPARE: u32 = 240
+
+// 300..319: Number & Boolean
+pub const FN_NUMBER_CTOR: u32 = 300
+pub const FN_NUMBER_IS_NAN: u32 = 301
+pub const FN_NUMBER_IS_FINITE: u32 = 302
+pub const FN_NUMBER_IS_INTEGER: u32 = 303
+pub const FN_NUMBER_IS_SAFE_INTEGER: u32 = 304
+pub const FN_NUMBER_TO_STRING: u32 = 305
+pub const FN_NUMBER_TO_FIXED: u32 = 306
+pub const FN_NUMBER_TO_PRECISION: u32 = 307
+pub const FN_NUMBER_TO_EXPONENTIAL: u32 = 308
+pub const FN_NUMBER_VALUE_OF: u32 = 309
+pub const FN_BOOLEAN_CTOR: u32 = 315
+pub const FN_BOOLEAN_TO_STRING: u32 = 316
+pub const FN_BOOLEAN_VALUE_OF: u32 = 317
+
+// 320..369: Math
+pub const FN_MATH_ABS: u32 = 320
+pub const FN_MATH_ACOS: u32 = 321
+pub const FN_MATH_ACOSH: u32 = 322
+pub const FN_MATH_ASIN: u32 = 323
+pub const FN_MATH_ASINH: u32 = 324
+pub const FN_MATH_ATAN: u32 = 325
+pub const FN_MATH_ATANH: u32 = 326
+pub const FN_MATH_ATAN2: u32 = 327
+pub const FN_MATH_CBRT: u32 = 328
+pub const FN_MATH_CEIL: u32 = 329
+pub const FN_MATH_CLZ32: u32 = 330
+pub const FN_MATH_COS: u32 = 331
+pub const FN_MATH_COSH: u32 = 332
+pub const FN_MATH_EXP: u32 = 333
+pub const FN_MATH_EXPM1: u32 = 334
+pub const FN_MATH_FLOOR: u32 = 335
+pub const FN_MATH_FROUND: u32 = 336
+pub const FN_MATH_HYPOT: u32 = 337
+pub const FN_MATH_IMUL: u32 = 338
+pub const FN_MATH_LOG: u32 = 339
+pub const FN_MATH_LOG1P: u32 = 340
+pub const FN_MATH_LOG10: u32 = 341
+pub const FN_MATH_LOG2: u32 = 342
+pub const FN_MATH_MAX: u32 = 343
+pub const FN_MATH_MIN: u32 = 344
+pub const FN_MATH_POW: u32 = 345
+pub const FN_MATH_RANDOM: u32 = 346
+pub const FN_MATH_ROUND: u32 = 347
+pub const FN_MATH_SIGN: u32 = 348
+pub const FN_MATH_SIN: u32 = 349
+pub const FN_MATH_SINH: u32 = 350
+pub const FN_MATH_SQRT: u32 = 351
+pub const FN_MATH_TAN: u32 = 352
+pub const FN_MATH_TANH: u32 = 353
+pub const FN_MATH_TRUNC: u32 = 354
+
+// 370..389: Error constructors & Error.prototype
+pub const FN_ERROR_CTOR: u32 = 370
+pub const FN_TYPE_ERROR_CTOR: u32 = 371
+pub const FN_RANGE_ERROR_CTOR: u32 = 372
+pub const FN_SYNTAX_ERROR_CTOR: u32 = 373
+pub const FN_REFERENCE_ERROR_CTOR: u32 = 374
+pub const FN_URI_ERROR_CTOR: u32 = 375
+pub const FN_EVAL_ERROR_CTOR: u32 = 376
+pub const FN_AGGREGATE_ERROR_CTOR: u32 = 377
+pub const FN_ERROR_TO_STRING: u32 = 378
+pub const FN_ERROR_IS_ERROR: u32 = 379
+
+/// Returns `true` iff `fn_id` is an ECMA-262 constructor (callable with `new`).
+pub fn is_native_constructor(fn_id: u32) -> bool {
+    if fn_id >= HOST_FN_ID_BASE {
+        return true
+    }
+    match fn_id {
+        FN_OBJECT_CTOR | FN_FUNCTION_CTOR | FN_ARRAY_CTOR | FN_STRING_CTOR | FN_NUMBER_CTOR | FN_BOOLEAN_CTOR => true
+        FN_ERROR_CTOR | FN_TYPE_ERROR_CTOR | FN_RANGE_ERROR_CTOR | FN_SYNTAX_ERROR_CTOR => true
+        FN_REFERENCE_ERROR_CTOR | FN_URI_ERROR_CTOR | FN_EVAL_ERROR_CTOR | FN_AGGREGATE_ERROR_CTOR => true
+        FN_REGEXP_CTOR | FN_PROMISE_CTOR | FN_MAP_CTOR | FN_SET_CTOR | FN_WEAKMAP_CTOR | FN_WEAKSET_CTOR => true
+        FN_DATE_CTOR | FN_PROXY_CTOR | FN_AB_CTOR | FN_DV_CTOR => true
+        x if x >= 1750 && x <= 1760 => true // TypedArray constructors
+        _ => false
+    }
+}
+
+/// Returns the ECMA-262 `.length` property (arity) of a native builtin function ID.
+pub fn native_fn_arity(fn_id: u32) -> i32 {
+    if fn_id >= FN_MATH_ABS && fn_id <= FN_MATH_TRUNC {
+        return match fn_id {
+            FN_MATH_RANDOM => 0
+            FN_MATH_ATAN2 | FN_MATH_HYPOT | FN_MATH_IMUL | FN_MATH_MAX | FN_MATH_MIN | FN_MATH_POW => 2
+            _ => 1
+        }
+    }
+    if fn_id >= 1750 && fn_id <= 1760 {
+        return 3
+    }
+    match fn_id {
+        // Global functions
+        FN_GLOBAL_IS_NAN | FN_GLOBAL_IS_FINITE | FN_GLOBAL_PARSE_FLOAT => 1
+        FN_GLOBAL_ENCODE_URI | FN_GLOBAL_DECODE_URI | FN_GLOBAL_ENCODE_URI_COMPONENT | FN_GLOBAL_DECODE_URI_COMPONENT => 1
+        FN_GLOBAL_EVAL => 1
+        FN_GLOBAL_PARSE_INT => 2
+
+        // Object & Function
+        FN_OBJECT_CTOR | FN_OBJECT_KEYS | FN_OBJECT_VALUES | FN_OBJECT_ENTRIES | FN_OBJECT_GET_OWN_PROP_NAMES => 1
+        FN_OBJECT_GET_OWN_PROP_SYMS | FN_OBJECT_GET_PROTO | FN_OBJECT_FREEZE | FN_OBJECT_SEAL => 1
+        FN_OBJECT_IS_FROZEN | FN_OBJECT_IS_SEALED | FN_OBJECT_PREVENT_EXT | FN_OBJECT_IS_EXT => 1
+        FN_OBJECT_FROM_ENTRIES | FN_OBJECT_GET_OWN_PROP_DESCS => 1
+        FN_OBJECT_ASSIGN | FN_OBJECT_CREATE | FN_OBJECT_DEFINE_PROPERTIES | FN_OBJECT_GET_OWN_PROP_DESC => 2
+        FN_OBJECT_SET_PROTO | FN_OBJECT_IS | FN_OBJECT_HAS_OWN | FN_OBJECT_GROUP_BY => 2
+        FN_OBJECT_DEFINE_PROPERTY => 3
+        FN_OBJECT_PROTO_TO_STRING | FN_OBJECT_PROTO_VALUE_OF => 0
+        FN_OBJECT_PROTO_HAS_OWN | FN_OBJECT_PROTO_IS_PROTO_OF | FN_OBJECT_PROTO_PROP_IS_ENUM => 1
+        FN_FUNCTION_CTOR | FN_FUNCTION_PROTO_CALL | FN_FUNCTION_PROTO_BIND => 1
+        FN_FUNCTION_PROTO_APPLY => 2
+        FN_FUNCTION_PROTO_TO_STRING => 0
+        FN_GENERATOR_NEXT | FN_GENERATOR_RETURN | FN_GENERATOR_THROW => 1
+
+        // Array
+        FN_ARRAY_CTOR | FN_ARRAY_IS_ARRAY | FN_ARRAY_FROM => 1
+        FN_ARRAY_OF | FN_ARRAY_POP | FN_ARRAY_SHIFT | FN_ARRAY_REVERSE => 0
+        FN_ARRAY_ENTRIES | FN_ARRAY_KEYS | FN_ARRAY_VALUES | FN_ARRAY_TO_REVERSED | FN_ARRAY_TO_STRING => 0
+        FN_ARRAY_PUSH | FN_ARRAY_UNSHIFT | FN_ARRAY_CONCAT | FN_ARRAY_JOIN | FN_ARRAY_SORT => 1
+        FN_ARRAY_INDEX_OF | FN_ARRAY_LAST_INDEX_OF | FN_ARRAY_INCLUDES => 1
+        FN_ARRAY_FOR_EACH | FN_ARRAY_MAP | FN_ARRAY_FILTER | FN_ARRAY_REDUCE | FN_ARRAY_REDUCE_RIGHT => 1
+        FN_ARRAY_FIND | FN_ARRAY_FIND_INDEX | FN_ARRAY_FIND_LAST | FN_ARRAY_FIND_LAST_INDEX => 1
+        FN_ARRAY_SOME | FN_ARRAY_EVERY | FN_ARRAY_FLAT_MAP | FN_ARRAY_FILL | FN_ARRAY_AT | FN_ARRAY_TO_SORTED => 1
+        FN_ARRAY_FLAT => 0
+        FN_ARRAY_SLICE | FN_ARRAY_SPLICE | FN_ARRAY_COPY_WITHIN | FN_ARRAY_TO_SPLICED | FN_ARRAY_WITH => 2
+
+        // String
+        FN_STRING_CTOR | FN_STRING_FROM_CHAR_CODE | FN_STRING_FROM_CODE_POINT | FN_STRING_RAW => 1
+        FN_STRING_CHAR_AT | FN_STRING_CHAR_CODE_AT | FN_STRING_CODE_POINT_AT | FN_STRING_AT => 1
+        FN_STRING_INDEX_OF | FN_STRING_LAST_INDEX_OF | FN_STRING_INCLUDES | FN_STRING_STARTS_WITH | FN_STRING_ENDS_WITH => 1
+        FN_STRING_PAD_START | FN_STRING_PAD_END | FN_STRING_REPEAT | FN_STRING_CONCAT => 1
+        FN_STRING_MATCH | FN_STRING_SEARCH | FN_STRING_MATCH_ALL | FN_STRING_LOCALE_COMPARE => 1
+        FN_STRING_SLICE | FN_STRING_SUBSTRING | FN_STRING_SUBSTR | FN_STRING_SPLIT | FN_STRING_REPLACE | FN_STRING_REPLACE_ALL => 2
+        FN_STRING_TRIM | FN_STRING_TRIM_START | FN_STRING_TRIM_END | FN_STRING_TO_LOWER | FN_STRING_TO_UPPER => 0
+        FN_STRING_VALUE_OF | FN_STRING_TO_STRING | FN_STRING_NORMALIZE => 0
+
+        // Number, Boolean, Error
+        FN_NUMBER_CTOR | FN_NUMBER_IS_NAN | FN_NUMBER_IS_FINITE | FN_NUMBER_IS_INTEGER | FN_NUMBER_IS_SAFE_INTEGER => 1
+        FN_NUMBER_TO_FIXED | FN_NUMBER_TO_PRECISION | FN_NUMBER_TO_EXPONENTIAL => 1
+        FN_NUMBER_TO_STRING | FN_NUMBER_VALUE_OF => 0
+        FN_BOOLEAN_CTOR => 1
+        FN_BOOLEAN_TO_STRING | FN_BOOLEAN_VALUE_OF => 0
+        FN_ERROR_CTOR | FN_TYPE_ERROR_CTOR | FN_RANGE_ERROR_CTOR | FN_SYNTAX_ERROR_CTOR => 1
+        FN_REFERENCE_ERROR_CTOR | FN_URI_ERROR_CTOR | FN_EVAL_ERROR_CTOR | FN_ERROR_IS_ERROR => 1
+        FN_AGGREGATE_ERROR_CTOR => 2
+        FN_ERROR_TO_STRING => 0
+
+        // JSON, RegExp, Promise, Collections, Symbol, BigInt, Date, Proxy, Reflect, TypedArray
+        FN_JSON_PARSE => 2
+        FN_JSON_STRINGIFY => 3
+        FN_JSON_RAW_JSON | FN_JSON_IS_RAW_JSON => 1
+        FN_REGEXP_CTOR => 2
+        FN_REGEXP_EXEC | FN_REGEXP_TEST => 1
+        FN_REGEXP_TO_STRING => 0
+        FN_PROMISE_CTOR | FN_PROMISE_CATCH | FN_PROMISE_FINALLY | FN_PROMISE_RESOLVE | FN_PROMISE_REJECT => 1
+        FN_PROMISE_ALL | FN_PROMISE_RACE | FN_PROMISE_ALL_SETTLED | FN_PROMISE_ANY => 1
+        FN_PROMISE_THEN => 2
+        FN_PROMISE_WITH_RESOLVERS => 0
+        FN_MAP_CTOR | FN_MAP_CLEAR | FN_MAP_KEYS | FN_MAP_VALUES | FN_MAP_ENTRIES => 0
+        FN_MAP_GET | FN_MAP_HAS | FN_MAP_DELETE | FN_MAP_FOR_EACH => 1
+        FN_MAP_SET | FN_MAP_GROUP_BY => 2
+        FN_SET_CTOR | FN_SET_CLEAR | FN_SET_KEYS | FN_SET_VALUES | FN_SET_ENTRIES => 0
+        FN_SET_ADD | FN_SET_HAS | FN_SET_DELETE | FN_SET_FOR_EACH => 1
+        FN_SET_UNION | FN_SET_INTERSECTION | FN_SET_DIFFERENCE | FN_SET_SYM_DIFFERENCE => 1
+        FN_SET_IS_SUBSET_OF | FN_SET_IS_SUPERSET_OF | FN_SET_IS_DISJOINT_FROM => 1
+        FN_WEAKMAP_CTOR | FN_WEAKSET_CTOR => 0
+        FN_WEAKMAP_GET | FN_WEAKMAP_HAS | FN_WEAKMAP_DELETE | FN_WEAKSET_ADD | FN_WEAKSET_HAS | FN_WEAKSET_DELETE => 1
+        FN_WEAKMAP_SET => 2
+        FN_SYMBOL_CTOR | FN_SYMBOL_TO_STRING | FN_SYMBOL_VALUE_OF => 0
+        FN_SYMBOL_FOR | FN_SYMBOL_KEY_FOR => 1
+        FN_BIGINT_CTOR => 1
+        FN_BIGINT_AS_INT_N | FN_BIGINT_AS_UINT_N => 2
+        FN_BIGINT_TO_STRING | FN_BIGINT_VALUE_OF => 0
+        FN_DATE_CTOR | FN_DATE_UTC => 7
+        FN_DATE_PARSE | FN_DATE_SET_TIME => 1
+        FN_DATE_NOW => 0
+        FN_PROXY_CTOR | FN_PROXY_REVOCABLE => 2
+        FN_REFLECT_GET | FN_REFLECT_HAS | FN_REFLECT_DELETE_PROPERTY | FN_REFLECT_SET_PROTOTYPE_OF => 2
+        FN_REFLECT_GET_OWN_PROP_DESC | FN_REFLECT_CONSTRUCT => 2
+        FN_REFLECT_OWN_KEYS | FN_REFLECT_GET_PROTOTYPE_OF | FN_REFLECT_IS_EXTENSIBLE | FN_REFLECT_PREVENT_EXTENSIONS => 1
+        FN_REFLECT_SET | FN_REFLECT_APPLY | FN_REFLECT_DEFINE_PROPERTY => 3
+        FN_AB_CTOR | FN_AB_IS_VIEW | FN_DV_CTOR => 1
+        FN_AB_SLICE => 2
+        _ => 0
+    }
+}
+
+/// Helper: safely read argument `idx` or `JS_UNDEFINED`.
+@inline
+pub fn arg_at(args: [JsValue], idx: u64) -> JsValue {
+    if idx < args.len() { args[idx] } else { JS_UNDEFINED }
+}
+
+/// Bootstraps all ES2024 core globals and prototypes (`Object`, `Function`, `Array`,
+/// `String`, `Number`, `Boolean`, `Math`, `Error` subtypes, and global URI/parse functions).
+/// Safe to call more than once (idempotent).
+pub fn Vm.init_core_builtins(mut vm: Vm) {
+    if vm.builtins_initialized {
+        return
+    }
+    vm.builtins_initialized = true
+
+    // Global functions
+    vm.define_native_method(vm.global_obj, "isNaN", FN_GLOBAL_IS_NAN)
+    vm.define_native_method(vm.global_obj, "isFinite", FN_GLOBAL_IS_FINITE)
+    vm.define_native_method(vm.global_obj, "parseInt", FN_GLOBAL_PARSE_INT)
+    vm.define_native_method(vm.global_obj, "parseFloat", FN_GLOBAL_PARSE_FLOAT)
+    vm.define_native_method(vm.global_obj, "encodeURI", FN_GLOBAL_ENCODE_URI)
+    vm.define_native_method(vm.global_obj, "decodeURI", FN_GLOBAL_DECODE_URI)
+    vm.define_native_method(vm.global_obj, "encodeURIComponent", FN_GLOBAL_ENCODE_URI_COMPONENT)
+    vm.define_native_method(vm.global_obj, "decodeURIComponent", FN_GLOBAL_DECODE_URI_COMPONENT)
+    vm.define_native_method(vm.global_obj, "eval", FN_GLOBAL_EVAL)
+
+    init_object_and_function_builtins(mut vm)
+    init_array_builtins(mut vm)
+    init_string_builtins(mut vm)
+    init_num_math_error_builtins(mut vm)
+    init_ext_builtins(mut vm)
+    // Attach well-known Symbol properties on core intrinsics after Symbol is initialized
+    let math_v = vm.get_global("Math")
+    if math_v.is_obj() {
+        let tag_sym = JsValue.from_sym(ext_get_well_known_sym(mut vm, "toStringTag"))
+        let tag_atom = vm.atoms.intern(vm.to_prop_key(tag_sym))
+        vm.heap.define_own_prop(math_v.as_obj(), tag_atom, JsValue.from_str(vm.alloc_string("Math")), ATTR_CONFIGURABLE)
+    }
+    let iter_sym = JsValue.from_sym(ext_get_well_known_sym(mut vm, "iterator"))
+    let iter_atom = vm.atoms.intern(vm.to_prop_key(iter_sym))
+    let arr_vals = vm.get_prop_readonly(vm.array_proto, vm.atoms.intern("values"))
+    if arr_vals.is_obj() {
+        vm.heap.define_own_prop(vm.array_proto, iter_atom, arr_vals, ATTR_METHOD)
+    }
+}
+
+/// Routes core builtin native function IDs (`1..999`).
+pub fn dispatch_core_builtin(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsValue]) -> Result<JsValue, JsValue> {
+    if fn_id < 20 {
+        return dispatch_global_fn(mut vm, fn_id, args)
+    }
+    if fn_id < 100 {
+        return dispatch_object_fn(mut vm, fn_id, this_val, args)
+    }
+    if fn_id < 200 {
+        return dispatch_array_fn(mut vm, fn_id, this_val, args)
+    }
+    if fn_id < 300 {
+        return dispatch_string_fn(mut vm, fn_id, this_val, args)
+    }
+    if fn_id < 400 {
+        return dispatch_num_math_error_fn(mut vm, fn_id, this_val, args)
+    }
+    let err = vm.alloc_error("TypeError", "unknown core builtin #$fn_id")
+    .Err(JsValue.from_obj(err))
+}
+
+// ============================================================================
+// Global Functions: isNaN, isFinite, parseInt, parseFloat, URI codecs, eval
+// ============================================================================
+
+priv fn has_lone_surrogate(s: JsString) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let cu = s.char_code_at(i) ?? 0u16
+        if cu >= 0xd800u16 && cu <= 0xdbffu16 {
+            if i + 1 >= n { return true }
+            let next = s.char_code_at(i + 1) ?? 0u16
+            if next < 0xdc00u16 || next > 0xdfffu16 { return true }
+            i += 2
+        } else if cu >= 0xdc00u16 && cu <= 0xdfffu16 {
+            return true
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn dispatch_global_fn(mut vm: Vm, fn_id: u32, args: [JsValue]) -> Result<JsValue, JsValue> {
+    match fn_id {
+        1 => {
+            // isNaN(x)
+            let n = vm.to_number_checked(arg_at(args, 0))?
+            .Ok(JsValue.from_bool(n.is_nan()))
+        }
+        2 => {
+            // isFinite(x)
+            let n = vm.to_number_checked(arg_at(args, 0))?
+            .Ok(JsValue.from_bool(n.is_finite()))
+        }
+        3 => {
+            // parseInt(str, radix)
+            let s = vm.to_string_checked(arg_at(args, 0))?
+            let r_val = arg_at(args, 1)
+            let r = if r_val.is_undefined() { 0i32 } else { vm.to_i32(r_val) }
+            .Ok(JsValue.from_number(js_parse_int(s, r)))
+        }
+        4 => {
+            // parseFloat(str)
+            let s = vm.to_string_checked(arg_at(args, 0))?
+            .Ok(JsValue.from_number(js_parse_float(s)))
+        }
+        5 => {
+            // encodeURI
+            let v = arg_at(args, 0)
+            let js = if v.is_str() { vm.heap.strings[v.as_str().raw.to_u64()].s.clone() } else { JsString.from_str(vm.to_string_checked(v)?) }
+            if has_lone_surrogate(js) {
+                return .Err(JsValue.from_obj(vm.alloc_error("URIError", "URI malformed")))
+            }
+            let enc = js_encode_uri(js.to_utf8(), false)
+            .Ok(JsValue.from_str(vm.alloc_string(enc)))
+        }
+        6 => {
+            // decodeURI
+            let s = vm.to_string_checked(arg_at(args, 0))?
+            match js_decode_uri(s, false) {
+                .Ok(dec) => .Ok(JsValue.from_str(vm.alloc_string(dec)))
+                .Err(msg) => .Err(JsValue.from_obj(vm.alloc_error("URIError", msg)))
+            }
+        }
+        7 => {
+            // encodeURIComponent
+            let v = arg_at(args, 0)
+            let js = if v.is_str() { vm.heap.strings[v.as_str().raw.to_u64()].s.clone() } else { JsString.from_str(vm.to_string_checked(v)?) }
+            if has_lone_surrogate(js) {
+                return .Err(JsValue.from_obj(vm.alloc_error("URIError", "URI malformed")))
+            }
+            let enc = js_encode_uri(js.to_utf8(), true)
+            .Ok(JsValue.from_str(vm.alloc_string(enc)))
+        }
+        8 => {
+            // decodeURIComponent
+            let s = vm.to_string_checked(arg_at(args, 0))?
+            match js_decode_uri(s, true) {
+                .Ok(dec) => .Ok(JsValue.from_str(vm.alloc_string(dec)))
+                .Err(msg) => .Err(JsValue.from_obj(vm.alloc_error("URIError", msg)))
+            }
+        }
+        10 => {
+            // eval(x)
+            let x = arg_at(args, 0)
+            if !x.is_str() { return .Ok(x) }
+            let src = vm.heap.strings[x.as_str().raw.to_u64()].s.to_utf8()
+            match compile_script(mut vm, src, false) {
+                .Ok(pid) => match vm.start_proto(pid) {
+                    .Done(v) => .Ok(v)
+                    .Throw(e) => .Err(e)
+                    .HostCall { .. } => .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Host call not allowed inside eval")))
+                }
+                .Err(cerr) => .Err(JsValue.from_obj(vm.alloc_error("SyntaxError", cerr.message)))
+            }
+        }
+        _ => .Err(JsValue.from_obj(vm.alloc_error("TypeError", "unknown global fn")))
+    }
+}
+
+priv fn digit_val_radix(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_u32() }
+    if b >= 65 && b <= 90 { return (b - 55).to_u32() }
+    if b >= 97 && b <= 122 { return (b - 87).to_u32() }
+    99
+}
+
+pub fn js_parse_int(raw: str, radix_arg: i32) -> f64 {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    if bytes.len() == 0 {
+        return std.f64.from_bits(CANONICAL_QNAN_BITS)
+    }
+    let pos: u64 = 0
+    let neg = false
+    if bytes[pos] == 45 {
+        neg = true
+        pos += 1
+    } else if bytes[pos] == 43 {
+        pos += 1
+    }
+    let radix: u32 = if radix_arg == 0 {
+        10
+    } else if radix_arg < 2 || radix_arg > 36 {
+        return std.f64.from_bits(CANONICAL_QNAN_BITS)
+    } else {
+        radix_arg.to_u32()
+    }
+    let strip_prefix = radix_arg == 0 || radix == 16
+    if strip_prefix && pos + 1 < bytes.len() && bytes[pos] == 48 && (bytes[pos + 1] == 120 || bytes[pos + 1] == 88) {
+        radix = 16
+        pos += 2
+    }
+    let acc: f64 = 0.0
+    let count: u64 = 0
+    let rf = radix.to_f64()
+    while pos < bytes.len() {
+        let d = digit_val_radix(bytes[pos])
+        if d >= radix {
+            break
+        }
+        acc = acc * rf + d.to_f64()
+        count += 1
+        pos += 1
+    }
+    if count == 0 {
+        return std.f64.from_bits(CANONICAL_QNAN_BITS)
+    }
+    if neg { 0.0 - acc } else { acc }
+}
+
+pub fn js_parse_float(raw: str) -> f64 {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    if bytes.len() == 0 {
+        return std.f64.from_bits(CANONICAL_QNAN_BITS)
+    }
+    let pos: u64 = 0
+    let neg = false
+    if bytes[pos] == 45 { neg = true; pos += 1 } else if bytes[pos] == 43 { pos += 1 }
+    if pos < bytes.len() {
+        let rest: view str = trimmed[pos..bytes.len()]
+        if rest.starts_with("Infinity") {
+            return if neg { std.f64.from_bits(NEG_INF_BITS) } else { std.f64.from_bits(POS_INF_BITS) }
+        }
+    }
+    // Scan longest valid decimal prefix [digits][.digits][e[+-]digits]
+    let start = pos
+    let has_digits = false
+    while pos < bytes.len() && bytes[pos] >= 48 && bytes[pos] <= 57 {
+        has_digits = true
+        pos += 1
+    }
+    if pos < bytes.len() && bytes[pos] == 46 {
+        pos += 1
+        while pos < bytes.len() && bytes[pos] >= 48 && bytes[pos] <= 57 {
+            has_digits = true
+            pos += 1
+        }
+    }
+    if !has_digits {
+        return std.f64.from_bits(CANONICAL_QNAN_BITS)
+    }
+    let exp_end = pos
+    if pos < bytes.len() && (bytes[pos] == 101 || bytes[pos] == 69) {
+        let ep = pos + 1
+        if ep < bytes.len() && (bytes[ep] == 43 || bytes[ep] == 45) {
+            ep += 1
+        }
+        let exp_digits: u64 = 0
+        while ep < bytes.len() && bytes[ep] >= 48 && bytes[ep] <= 57 {
+            exp_digits += 1
+            ep += 1
+        }
+        if exp_digits > 0 {
+            exp_end = ep
+        }
+    }
+    let num_slice: view str = trimmed[0..exp_end]
+    let parsed: Option<f64> = try std.num.parse_f64(num_slice)
+    let _ = start
+    match parsed {
+        .Some(v) => v
+        .None => std.f64.from_bits(CANONICAL_QNAN_BITS)
+    }
+}
+
+priv fn is_uri_unescaped(b: u8, is_component: bool) -> bool {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+        return true
+    }
+    // - _ . ! ~ * ' ( )
+    if b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41 {
+        return true
+    }
+    if !is_component {
+        // ; / ? : @ & = + $ , #
+        if b == 59 || b == 47 || b == 63 || b == 58 || b == 64 || b == 38 || b == 61 || b == 43 || b == 36 || b == 44 || b == 35 {
+            return true
+        }
+    }
+    false
+}
+
+priv const HEX_UPPER: [u8; 16] = [
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70,
+]
+
+priv fn js_encode_uri(s: str, is_component: bool) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_uri_unescaped(b, is_component) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37) // '%'
+            out.push_byte(HEX_UPPER[((b >> 4) & 15).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 15).to_u64()])
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn is_uri_reserved(b: u8) -> bool {
+    b == 59 || b == 47 || b == 63 || b == 58 || b == 64 || b == 38 || b == 61 || b == 43 || b == 36 || b == 44 || b == 35
+}
+
+priv fn js_decode_uri(s: str, is_component: bool) -> Result<str, str> {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 37 {
+            if i + 2 >= bytes.len() {
+                return .Err("URI malformed")
+            }
+            let hi = vein_core.hex_digit_value(bytes[i + 1])
+            let lo = vein_core.hex_digit_value(bytes[i + 2])
+            if hi == 255 || lo == 255 {
+                return .Err("URI malformed")
+            }
+            let decoded = (hi << 4) | lo
+            if (decoded & 0x80u8) == 0 {
+                if !is_component && is_uri_reserved(decoded) {
+                    out.push_byte(37)
+                    out.push_byte(bytes[i + 1])
+                    out.push_byte(bytes[i + 2])
+                } else {
+                    out.push_byte(decoded)
+                }
+                i += 3
+            } else {
+                let seq_len: u64 = if (decoded & 0xe0u8) == 0xc0u8 { 2 }
+                    else if (decoded & 0xf0u8) == 0xe0u8 { 3 }
+                    else if (decoded & 0xf8u8) == 0xf0u8 { 4 }
+                    else { return .Err("URI malformed") }
+                if i + seq_len * 3 > bytes.len() { return .Err("URI malformed") }
+                let seq: Vec<u8> = Vec.with_capacity(seq_len)
+                seq.push(decoded)
+                for k in 1..seq_len {
+                    let off = i + k * 3
+                    if bytes[off] != 37 { return .Err("URI malformed") }
+                    let ch = vein_core.hex_digit_value(bytes[off + 1])
+                    let cl = vein_core.hex_digit_value(bytes[off + 2])
+                    if ch == 255 || cl == 255 { return .Err("URI malformed") }
+                    let cb = (ch << 4) | cl
+                    if (cb & 0xc0u8) != 0x80u8 { return .Err("URI malformed") }
+                    seq.push(cb)
+                }
+                let ok_opt: Option<str> = try std.text.from_utf8_slice(seq.view_of())
+                let ok_str = match ok_opt {
+                    .Some(u) => u
+                    .None => return .Err("URI malformed")
+                }
+                out.push_str(ok_str)
+                i += seq_len * 3
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let res: Option<str> = try std.bytes.Bytes.into_str(move out)
+    match res {
+        .Some(v) => .Ok(v)
+        .None => .Err("URI malformed")
+    }
+}

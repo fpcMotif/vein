@@ -1,0 +1,4 @@
+PASS: rAF timestamp non-negative number
+PASS: cancelAnimationFrame worked
+PASS: microtasks ran before rAF
+DONE

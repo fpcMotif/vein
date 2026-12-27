@@ -1,0 +1,9 @@
+PASS: child count
+PASS: textContent
+PASS: first outerHTML
+PASS: void br
+PASS: void img
+PASS: textContent escapes
+PASS: innerHTML escaped
+PASS: implicit p close
+DONE

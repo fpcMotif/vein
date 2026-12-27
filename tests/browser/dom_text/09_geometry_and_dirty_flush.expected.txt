@@ -1,0 +1,9 @@
+PASS: initial width
+PASS: initial height
+PASS: offsetWidth
+PASS: clientWidth
+PASS: initial sib y
+PASS: flushed width
+PASS: flushed height
+PASS: flushed sib y
+DONE

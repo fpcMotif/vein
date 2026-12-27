@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Grid template-areas named layout</title>
+<style>
+html, body { margin: 0; padding: 0; font: 16px/1 Ahem, monospace; }
+
+        .g {
+          display: grid; width: 400px; height: 300px; gap: 10px;
+          grid-template-columns: 120px 1fr;
+          grid-template-rows: 50px 1fr 40px;
+          grid-template-areas: "hdr hdr" "nav main" "ftr ftr";
+        }
+        .hdr { grid-area: hdr; }
+        .nav { grid-area: nav; }
+        .main { grid-area: main; }
+        .ftr { grid-area: ftr; }
+        
+</style>
+</head>
+<body>
+
+        <div class="g" data-t="g">
+          <div class="hdr" data-t="hdr"></div>
+          <div class="nav" data-t="nav"></div>
+          <div class="main" data-t="main"></div>
+          <div class="ftr" data-t="ftr"></div>
+        </div>
+        
+</body>
+</html>

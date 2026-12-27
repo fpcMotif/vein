@@ -1,0 +1,58 @@
+/// Statistical `-O3` HTML5 tokenizer and tree-construction benchmarks
+/// (`blood bench pkg/html --samples 3`).
+namespace vein_html
+
+/// Builds a realistic ~50 KB, ~1,500-node HTML5 document containing headings,
+/// paragraphs with inline formatting and named character references, tables,
+/// forms, inline SVG badges, comments, and `<template>` blocks.
+priv fn make_realistic_50kb_page() -> str {
+    let out = std.bytes.Bytes.with_capacity(55000)
+    out.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Vein Engine Benchmark &mdash; 50 KB Page</title><style>body{margin:0;font-family:sans-serif}.card{padding:12px;border:1px solid #ddd}</style></head><body><header><nav><a href=\"/\">Home</a><a href=\"/docs\">Docs</a><a href=\"/bench\">Benchmarks</a></nav></header><main id=\"app\">")
+    for i in 0..110 {
+        out.push_str("<article class=\"card\" data-idx=\"")
+        out.push_str("$i")
+        out.push_str("\"><h2>Section ")
+        out.push_str("$i")
+        out.push_str(" &amp; Overview</h2><p class=\"lead\">Fast <b>HTML5</b> &amp; <i>CSS</i> parsing with <a href=\"https://example.com/item/")
+        out.push_str("$i")
+        out.push_str("\">link ")
+        out.push_str("$i")
+        out.push_str("</a> &copy; 2026.</p><ul><li>Alpha</li><li>Beta &lt;2&gt;</li><li>Gamma</li></ul><table><thead><tr><th>Key</th><th>Val</th></tr></thead><tbody><tr><td>row-")
+        out.push_str("$i")
+        out.push_str("</td><td>ok</td></tr></tbody></table><svg viewbox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg><!-- item ")
+        out.push_str("$i")
+        out.push_str(" --></article>")
+    }
+    out.push_str("<template><div class=\"tpl\"><span>Cached</span></div></template><form action=\"/submit\"><input type=\"text\" name=\"q\"><select name=\"s\"><option>One</option><option selected>Two</option></select></form></main><footer><p>End of page &mdash; Vein</p></footer></body></html>")
+    out.into_str_lossy()
+}
+
+/// Benchmarks WHATWG HTML5 tokenization (`tokenize`) on a ~50 KB realistic page.
+pub fn bench_html5_tokenize_50kb(mut b: std.perf.Bencher) -> u64 {
+    let html = make_realistic_50kb_page()
+    let opts = TokenizerOptions {
+        initial_state: .Data,
+        last_start_tag: .None,
+        cdata_allowed: false,
+        coalesce_characters: true,
+        emit_errors: false,
+    }
+    let checksum: u64 = 0
+    while b.step() {
+        let res = tokenize_with_options(html, opts)
+        checksum += res.tokens.len()
+    }
+    checksum
+}
+
+/// Benchmarks full WHATWG HTML5 parsing (`parse_document`: tokenization + tree builder + DomArena)
+/// on a ~50 KB / ~1,500-node realistic page.
+pub fn bench_html5_parse_document_50kb(mut b: std.perf.Bencher) -> u64 {
+    let html = make_realistic_50kb_page()
+    let checksum: u64 = 0
+    while b.step() {
+        let dom = parse_document(html, true)
+        checksum += dom.live_count()
+    }
+    checksum
+}
