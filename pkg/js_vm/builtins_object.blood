@@ -123,6 +123,14 @@ pub fn collect_own_keys_str(mut vm: Vm, obj_id: ObjId, only_enumerable: bool) ->
             str_keys.push(vein_core.ATOM_LENGTH)
         }
     }
+    if vm.heap.objects[oidx].obj.kind is .Arguments(agi) {
+        for i in 0..vm.heap.arguments[agi.to_u64()].values.len() {
+            idx_keys.push(i.to_u32())
+        }
+        if !only_enumerable {
+            str_keys.push(vein_core.ATOM_LENGTH)
+        }
+    }
     let raw_atoms: Vec<vein_core.AtomId> = []
     if !vm.heap.objects[oidx].obj.is_dict {
         let sh = vm.heap.objects[oidx].obj.shape
@@ -784,15 +792,33 @@ pub fn dispatch_object_fn(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsVa
             if v.is_nullish() {
                 return .Err(JsValue.from_obj(vm.alloc_error("TypeError", "Cannot convert undefined or null to object")))
             }
+            if v.is_str() {
+                let skey = vm.to_prop_key(arg_at(args, 1))
+                let slen = vm.heap.strings[v.as_str().raw.to_u64()].s.len()
+                let in_range = if parse_array_index(skey) is .Some(si) { si.to_u64() < slen } else { false }
+                return .Ok(JsValue.from_bool(skey == "length" || in_range))
+            }
             if !v.is_obj() { return .Ok(JS_FALSE) }
             let kstr = vm.to_prop_key(arg_at(args, 1))
             let oid = v.as_obj()
+            if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Proxy(_) {
+                return match reflect_get_own_prop_desc(mut vm, [v, arg_at(args, 1)]) {
+                    .Ok(d) => .Ok(JsValue.from_bool(!d.is_undefined()))
+                    .Err(e) => .Err(e)
+                }
+            }
             if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Array(ai) {
                 if kstr == "length" { return .Ok(JS_TRUE) }
                 if parse_array_index(kstr) is .Some(idx) {
                     let u = idx.to_u64()
                     let has = u < vm.heap.arrays[ai.to_u64()].elems.len() && !vm.heap.arrays[ai.to_u64()].elems[u].is_empty()
                     return .Ok(JsValue.from_bool(has))
+                }
+            }
+            if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Arguments(agi) {
+                if kstr == "length" { return .Ok(JS_TRUE) }
+                if parse_array_index(kstr) is .Some(idx) && idx.to_u64() < vm.heap.arguments[agi.to_u64()].values.len() {
+                    return .Ok(JS_TRUE)
                 }
             }
             let atom = vm.atoms.intern(kstr)

@@ -702,6 +702,10 @@ priv fn Vm.lookup_prop_chain(vm: Vm, obj_id: ObjId, atom: vein_core.AtomId) -> O
                 let len = vm.heap.typed_arrays[ti.to_u64()].length
                 return .Some((JsValue.from_number(len.to_f64()), obj_id, 0, ATTR_READONLY))
             }
+            .Arguments(agi) => {
+                let len = vm.heap.arguments[agi.to_u64()].values.len()
+                return .Some((JsValue.from_number(len.to_f64()), obj_id, 0, ATTR_WRITABLE))
+            }
             _ => {}
         }
     }
@@ -824,6 +828,11 @@ pub fn Vm.get_elem(mut vm: Vm, obj_val: JsValue, key: JsValue) -> JsValue {
             return typed_array_get_elem(mut vm, ti, idx)
         }
     }
+    if okind is .Arguments(agi) && parse_array_index(key_str) is .Some(idx) {
+        if idx.to_u64() < vm.heap.arguments[agi.to_u64()].values.len() {
+            return vm.heap.arguments[agi.to_u64()].values[idx.to_u64()]
+        }
+    }
     let atom = vm.atoms.intern(key_str)
     vm.get_prop_readonly(obj_id, atom)
 }
@@ -891,6 +900,12 @@ pub fn Vm.set_elem(mut vm: Vm, obj_val: JsValue, key: JsValue, val: JsValue) -> 
                 .Ok(b) => b
                 .Err(_) => false
             }
+        }
+    }
+    if okind is .Arguments(agi) && parse_array_index(key_str) is .Some(idx) {
+        if idx.to_u64() < vm.heap.arguments[agi.to_u64()].values.len() {
+            vm.heap.arguments[agi.to_u64()].values[idx.to_u64()] = val
+            return true
         }
     }
     let atom = vm.atoms.intern(key_str)
@@ -5223,6 +5238,12 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                 }
                 if !(kv.is_int() && kv.as_i32() >= 0 && okind is .Array(_)) {
                     let ks = vm.to_prop_key(kv)
+                    if okind is .Arguments(agi) && parse_array_index(ks) is .Some(idx) {
+                        if idx.to_u64() < vm.heap.arguments[agi.to_u64()].values.len() {
+                            vm.heap.arguments[agi.to_u64()].values[idx.to_u64()] = vv
+                            return .Continue
+                        }
+                    }
                     if okind is .TypedArray(ti) {
                         if parse_array_index(ks) is .Some(idx) {
                             match typed_array_set_elem(mut vm, ti, idx, vv) {

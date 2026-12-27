@@ -568,7 +568,9 @@ pub fn FetchResponse.header(resp: FetchResponse, name: str) -> Option<str> from 
 }
 
 pub fn FetchResponse.body_str(resp: FetchResponse) -> str from {} {
-    decode_text_body(resp.body.view_of(), resp.header("content-type") ?? "")
+    // A local file's type is guessed from its name, so its charset is not a promise.
+    let declared = if resp.final_url.starts_with("file:") { "" } else { resp.header("content-type") ?? "" }
+    decode_text_body(resp.body.view_of(), declared)
 }
 
 /// Loads `data:` URLs, `file://` URLs, or bare local filesystem paths.

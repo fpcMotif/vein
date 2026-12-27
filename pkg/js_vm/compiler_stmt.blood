@@ -674,11 +674,18 @@ priv fn compile_stmt_labeled(
                 .With { object, body } => (object, body)
                 _ => (vein_js_ast.ExprId { raw: 0 }, sid)
             }
+            enter_scope(mut c)
             let mark = reg_mark(c)
             let tmp = alloc_reg(mut c)?
             compile_expr(mut c, mut vm, obj_e, tmp)?
             free_to(mut c, mark)
+            // A name no script can spell, unique so that nested functions capture the right object.
+            let with_atom = vm.atoms.intern("%with${c.with_atoms.len()}")
+            let obj_r = declare_local(mut c, with_atom, .Const, true)?
+            let _ = emit(mut c, .Move { dst: obj_r, src: tmp })
+            c.with_atoms.push(with_atom)
             compile_stmt(mut c, mut vm, body, track_completion)?
+            exit_scope(mut c)
         }
         20 => compile_labeled_stmt(mut c, mut vm, sid, track_completion)?
         21 => {

@@ -80,7 +80,8 @@ priv fn compile_operand(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId) ->
     }
     if is_ident is .Some(atom) {
         let fi = c.fns.len() - 1
-        if !(atom == vein_core.ATOM_ARGUMENTS && !c.fns[fi].is_script && !c.fns[fi].is_arrow) {
+        let plain = with_objects_for(mut c, mut vm, atom).len() == 0
+        if plain && !(atom == vein_core.ATOM_ARGUMENTS && !c.fns[fi].is_script && !c.fns[fi].is_arrow) {
             if find_local_idx(c, fi, atom) is .Some(lidx) {
                 let loc = c.fns[fi].locals[lidx]
                 let is_mapped = c.fns[fi].has_mapped_args && loc.kind == .Param
@@ -1425,6 +1426,39 @@ priv fn compile_call_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, 
                 }
             }
             let _ = emit(mut c, .EvalDirect { dst, src: eval_arg_r })
+            free_to(mut c, mark)
+            return
+        }
+    }
+
+    // `f()` inside `with (o)` calls `o.f` with `this = o` when `o` has `f`.
+    let callee_name: Option<vein_core.AtomId> = match c.prog.expr(callee).kind {
+        .Ident(a) => .Some(a)
+        _ => .None
+    }
+    if callee_name is .Some(name) {
+        let withs = with_objects_for(mut c, mut vm, name)
+        if withs.len() > 0 {
+            let mark = reg_mark(c)
+            let fn_r = alloc_reg(mut c)?
+            let this_r = alloc_reg(mut c)?
+            let _ = emit(mut c, .LoadUndef { dst: this_r })
+            let found_js: Vec<u32> = []
+            for wi in 0..withs.len() {
+                let inner = reg_mark(c)
+                let (obj_r, miss_j) = emit_with_test(mut c, mut vm, withs[wi], name)?
+                let _ = emit(mut c, .Move { dst: this_r, src: obj_r })
+                let ic = alloc_ic(mut c)
+                let _ = emit(mut c, .GetPropIC { dst: fn_r, obj: this_r, atom: name, ic })
+                found_js.push(emit_jump(mut c, .Jump { target: 0 }))
+                patch_jump_here(mut c, miss_j)
+                free_to(mut c, inner)
+            }
+            emit_get_binding(mut c, mut vm, name, fn_r, false)?
+            for ji in 0..found_js.len() { patch_jump_here(mut c, found_js[ji]) }
+            let args_arr = alloc_reg(mut c)?
+            compile_args_array(mut c, mut vm, args, args_arr)?
+            let _ = emit(mut c, .CallSpread { dst, callee: fn_r, this_reg: this_r, args_arr })
             free_to(mut c, mark)
             return
         }
