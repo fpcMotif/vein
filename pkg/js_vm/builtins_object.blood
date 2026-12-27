@@ -12,6 +12,7 @@ pub fn init_object_and_function_builtins(mut vm: Vm) {
 
     // Object constructor + static methods
     let obj_ctor = vm.alloc_native_fn(FN_OBJECT_CTOR)
+    ext_set_intrinsic(mut vm, "Object", JsValue.from_obj(obj_ctor))
     vm.define_native_prop(obj_ctor, "name", JsValue.from_str(vm.alloc_string("Object")), ATTR_CONFIGURABLE)
     vm.define_native_prop(obj_ctor, "length", JsValue.from_i32(1), ATTR_CONFIGURABLE)
     vm.define_native_prop(obj_ctor, "prototype", JsValue.from_obj(vm.object_proto), ATTR_READONLY)
@@ -125,7 +126,7 @@ pub fn collect_own_keys_str(mut vm: Vm, obj_id: ObjId, only_enumerable: bool) ->
     }
     if vm.heap.objects[oidx].obj.kind is .Arguments(agi) {
         for i in 0..vm.heap.arguments[agi.to_u64()].values.len() {
-            idx_keys.push(i.to_u32())
+            if vm.heap.listed_argument(agi, i) is .Some(_) { idx_keys.push(i.to_u32()) }
         }
         if !only_enumerable {
             str_keys.push(vein_core.ATOM_LENGTH)
@@ -244,6 +245,7 @@ priv fn apply_define_property(mut vm: Vm, target: ObjId, key_val: JsValue, desc_
     let desc = desc_val.as_obj()
     let key_str = vm.to_prop_key(key_val)
     let atom = vm.atoms.intern(key_str)
+    vm.unlist_argument(target, atom)
     let existing = vm.heap.get_own_prop(target, atom)
 
     let has_val = vm.has_prop(desc, vein_core.ATOM_VALUE)
@@ -583,6 +585,7 @@ pub fn dispatch_object_fn(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsVa
             if !target.is_obj() { return .Ok(JS_UNDEFINED) }
             let oid = target.as_obj()
             let atom = vm.atoms.intern(kstr)
+            vm.unlist_argument(oid, atom)
             let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
             if kind is .Array(ai) {
                 if atom == vein_core.ATOM_LENGTH {
@@ -817,7 +820,7 @@ pub fn dispatch_object_fn(mut vm: Vm, fn_id: u32, this_val: JsValue, args: [JsVa
             }
             if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Arguments(agi) {
                 if kstr == "length" { return .Ok(JS_TRUE) }
-                if parse_array_index(kstr) is .Some(idx) && idx.to_u64() < vm.heap.arguments[agi.to_u64()].values.len() {
+                if parse_array_index(kstr) is .Some(idx) && vm.heap.listed_argument(agi, idx.to_u64()) is .Some(_) {
                     return .Ok(JS_TRUE)
                 }
             }

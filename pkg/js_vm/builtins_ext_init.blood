@@ -682,9 +682,7 @@ priv fn ext_get_elem_checked(mut vm: Vm, obj: JsValue, idx: u64) -> Result<JsVal
             }
         }
         .Arguments(agi) => {
-            if idx < vm.heap.arguments[agi.to_u64()].values.len() {
-                return .Ok(vm.heap.arguments[agi.to_u64()].values[idx])
-            }
+            if vm.heap.listed_argument(agi, idx) is .Some(v) { return .Ok(v) }
             let atom = vm.atoms.intern("$idx")
             vm.get_prop_checked(obj, oid, atom)
         }

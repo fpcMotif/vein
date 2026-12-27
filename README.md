@@ -38,8 +38,8 @@ Requires the Blood toolchain (`blood` CLI on `PATH`).
 blood check
 blood lint
 
-# Run all 183 unit & property tests
-blood test --release     # 177 native release tests
+# Run all 185 unit & property tests
+blood test --release     # 179 native release tests
 blood test --engine vm   # includes 6 randomized property tests
 
 # Build the command-line program
@@ -123,7 +123,7 @@ On Linux the window also needs Clang 19, a Vulkan driver, `wgpu-native` v29 in `
 
 - **ES2024 + Node.js / WinterTC Differential Suite** (`tools/node_diff_runner.py --suite all --mode diff`): **210 / 210 (100.0%)** in **3.48s** bit-exact vs Node.js v22 (**175/175** across all 20 ES2024 categories + **35/35** Node.js & WinterTC).
 - **Official TC39 Test262 Native Sweep** (`tools/test262_runner.py --driver native -j 4`):
-  - **Every section** (all but the runner's own skip list): **57,938 / 83,966 (69.0%)**, 119 timeouts. The two lines below cover chosen sections only.
+  - **Every section** (all but the runner's own skip list): **58,073 / 83,966 (69.2%)**, 121 timeouts. The two lines below cover chosen sections only.
   - **Primary 18 ES2024 sections**: **2,396 / 2,621 (91.4%)** in **7.48s** (`language/block-scope` 100%, `language/literals` 100%, `built-ins/Promise` 100%, `built-ins/Error` 100%, `language/statements` 99.3%, `language/types` 97.3%, `built-ins/String` 96.2%, `built-ins/Math` 96.0%, `built-ins/Number` 94.7%, `built-ins/JSON` 94.7%, `built-ins/Set` 94.7%, `built-ins/Reflect` 93.3%).
   - **All 29 audited Test262 sections**: **3,120 / 3,553 (87.8%)** in **9.77s**, **0 timeouts, 0 crashes**.
 

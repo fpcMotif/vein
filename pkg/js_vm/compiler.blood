@@ -469,13 +469,13 @@ priv fn with_objects_for(mut c: Compiler, mut vm: Vm, name: vein_core.AtomId) ->
 }
 
 /// Emits `if (name in withObject)` for one `with` object. Leaves the object in the returned register
-/// and returns the jump taken when it lacks `name`. `Symbol.unscopables` is not consulted.
+/// and returns the jumps taken when it lacks `name` or hides it through `Symbol.unscopables`.
 priv fn emit_with_test(
     mut c: Compiler,
     mut vm: Vm,
     with_atom: vein_core.AtomId,
     name: vein_core.AtomId,
-) -> (u16, u32) fails { CompileError } {
+) -> (u16, Vec<u32>) fails { CompileError } {
     let obj_r = alloc_reg(mut c)?
     match resolve_var(mut c, with_atom) {
         .Local { reg, .. } => { let _ = emit(mut c, .Move { dst: obj_r, src: reg }) }
@@ -487,8 +487,15 @@ priv fn emit_with_test(
     let k_idx = add_const(mut c, JsValue.from_str(vm.alloc_string_from_atom(name)))
     let _ = emit(mut c, .LoadConst { dst: key_r, idx: k_idx })
     let _ = emit(mut c, .In { dst: has_r, prop: key_r, obj: obj_r })
-    let miss_j = emit_jump(mut c, .JumpIfFalse { cond: has_r, target: 0 })
-    (obj_r, miss_j)
+    let misses: Vec<u32> = [emit_jump(mut c, .JumpIfFalse { cond: has_r, target: 0 })]
+    let sym_idx = add_const(mut c, JsValue.from_sym(ext_get_well_known_sym(mut vm, "unscopables")))
+    let _ = emit(mut c, .LoadConst { dst: has_r, idx: sym_idx })
+    let _ = emit(mut c, .GetElem { dst: has_r, obj: obj_r, key: has_r })
+    let no_list_j = emit_jump(mut c, .JumpIfNullish { cond: has_r, target: 0 })
+    let _ = emit(mut c, .GetElem { dst: has_r, obj: has_r, key: key_r })
+    misses.push(emit_jump(mut c, .JumpIfTrue { cond: has_r, target: 0 }))
+    patch_jump_here(mut c, no_list_j)
+    (obj_r, misses)
 }
 
 /// Resolves an identifier in the current function to Local, Upval, or Global.
@@ -677,11 +684,11 @@ priv fn emit_get_var_opts(
     let done: Vec<u32> = []
     for wi in 0..withs.len() {
         let mark = reg_mark(c)
-        let (obj_r, miss_j) = emit_with_test(mut c, mut vm, withs[wi], name)?
+        let (obj_r, misses) = emit_with_test(mut c, mut vm, withs[wi], name)?
         let ic = alloc_ic(mut c)
         let _ = emit(mut c, .GetPropIC { dst, obj: obj_r, atom: name, ic })
         done.push(emit_jump(mut c, .Jump { target: 0 }))
-        patch_jump_here(mut c, miss_j)
+        for mi in 0..misses.len() { patch_jump_here(mut c, misses[mi]) }
         free_to(mut c, mark)
     }
     emit_get_binding(mut c, mut vm, name, dst, allow_undef_global)?
@@ -788,11 +795,11 @@ priv fn emit_set_var(mut c: Compiler, mut vm: Vm, name: vein_core.AtomId, val_re
     let done: Vec<u32> = []
     for wi in 0..withs.len() {
         let mark = reg_mark(c)
-        let (obj_r, miss_j) = emit_with_test(mut c, mut vm, withs[wi], name)?
+        let (obj_r, misses) = emit_with_test(mut c, mut vm, withs[wi], name)?
         let ic = alloc_ic(mut c)
         let _ = emit(mut c, .SetPropIC { obj: obj_r, atom: name, val: val_reg, ic })
         done.push(emit_jump(mut c, .Jump { target: 0 }))
-        patch_jump_here(mut c, miss_j)
+        for mi in 0..misses.len() { patch_jump_here(mut c, misses[mi]) }
         free_to(mut c, mark)
     }
     emit_set_binding(mut c, mut vm, name, val_reg)?
@@ -985,7 +992,11 @@ priv fn compile_program_inner(mut vm: Vm, move prog: vein_js_ast.Program) -> Pro
 
 /// Compiles a parsed `vein_js_ast.Program` into a register-window `FunctionProto` registered on `vm`.
 pub fn compile_program(mut vm: Vm, move prog: vein_js_ast.Program) -> Result<ProtoId, CompileError> {
-    try compile_program_inner(mut vm, move prog)
+    let was_paused = vm.heap.gc_paused
+    vm.heap.gc_paused = true
+    let res: Result<ProtoId, CompileError> = try compile_program_inner(mut vm, move prog)
+    vm.heap.gc_paused = was_paused
+    res
 }
 
 /// Parses and compiles an ECMAScript Script string into a `ProtoId` on `vm`.

@@ -1309,7 +1309,7 @@ priv fn compile_call_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, 
             let loc = c.fns[fi].locals[lidx]
             if !loc.is_initialized { continue }
             let nm = vm.atoms.get(loc.name)
-            if nm.len() == 0 || nm.starts_with("__vein_") { continue }
+            if nm.len() == 0 || nm.starts_with("__vein_") || c.with_atoms.contains(loc.name) { continue }
             let dup = for k in 0..vis_names.len() {
                 if vis_names[k] == loc.name { break true }
             } else { false }
@@ -1446,12 +1446,12 @@ priv fn compile_call_expr(mut c: Compiler, mut vm: Vm, eid: vein_js_ast.ExprId, 
             let found_js: Vec<u32> = []
             for wi in 0..withs.len() {
                 let inner = reg_mark(c)
-                let (obj_r, miss_j) = emit_with_test(mut c, mut vm, withs[wi], name)?
+                let (obj_r, misses) = emit_with_test(mut c, mut vm, withs[wi], name)?
                 let _ = emit(mut c, .Move { dst: this_r, src: obj_r })
                 let ic = alloc_ic(mut c)
                 let _ = emit(mut c, .GetPropIC { dst: fn_r, obj: this_r, atom: name, ic })
                 found_js.push(emit_jump(mut c, .Jump { target: 0 }))
-                patch_jump_here(mut c, miss_j)
+                for mi in 0..misses.len() { patch_jump_here(mut c, misses[mi]) }
                 free_to(mut c, inner)
             }
             emit_get_binding(mut c, mut vm, name, fn_r, false)?
