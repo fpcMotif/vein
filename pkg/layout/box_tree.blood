@@ -205,6 +205,14 @@ priv fn build_dom_node(
         }
     }
 
+    if own_text(dom, nid) is .Some(text) {
+        let tstyle = vein_css.ComputedStyle.inherit_from(tree.boxes[bid.raw.to_u64()].style.css)
+        tstyle.white_space = .Pre
+        let tbid = tree.alloc_box(.None, .TextRun, LayoutStyle.from_computed(move tstyle), text)
+        tree.add_child(bid, tbid)
+        return
+    }
+
     // Regular DOM children.
     let ch = dom.children(nid)
     for i in 0..ch.len() {
@@ -236,6 +244,42 @@ priv fn build_dom_node(
         }
     }
 }
+
+/// The text an element draws by itself, in place of its children: a line break, or what a form field holds.
+priv fn own_text(dom: vein_dom.DomArena, nid: vein_dom.NodeId) -> Option<str> {
+    let tag = dom.tag_name(nid) ?? ""
+    if tag == "br" { return .Some("\n") }
+    if tag == "select" {
+        let options = dom.get_elements_by_tag_name_in(nid, "option")
+        let chosen: u64 = 0
+        for i in 0..options.len() {
+            if dom.has_attr(options[i], "selected") { chosen = i }
+        }
+        return .Some(if options.len() > 0 { dom.text_content(options[chosen]).trim() } else { EMPTY_FIELD })
+    }
+    if tag != "input" { return .None }
+    let kind = vein_core.ascii_lower(dom.get_attr(nid, "type") ?? "text")
+    if kind == "checkbox" || kind == "radio" || kind == "range" || kind == "color" || kind == "image" { return .None }
+    let held = dom.get_attr(nid, "value") ?? ""
+    let value = std.text.from_utf8_slice(held) ?? ""
+    if value == "" && kind == "submit" { return .Some("Submit") }
+    if value == "" && kind == "reset" { return .Some("Reset") }
+    if kind == "password" {
+        let dots = std.bytes.Bytes.new()
+        let typed: [u8] = value
+        for i in 0..typed.len() {
+            // One dot for each character, not for each byte.
+            if (typed[i] & 0xC0u8) != 0x80u8 { dots.push_str("•") }
+        }
+        value = std.bytes.Bytes.into_str(move dots) ?? ""
+    }
+    if value == "" { value = std.text.from_utf8_slice(dom.get_attr(nid, "placeholder") ?? "") ?? "" }
+    // Without any text the box would lose its line, and with it its height.
+    .Some(if value == "" { EMPTY_FIELD } else { value })
+}
+
+/// A no-break space.
+priv const EMPTY_FIELD: str = "\u{A0}"
 
 /// Wraps runs of inline-level siblings in `AnonymousBlock` boxes whenever a block container
 /// contains BOTH block-level and inline-level children (CSS 2.2 §9.2.1.1).

@@ -1013,7 +1013,7 @@ priv fn layout_inline_children(
             .HardBreak { height } => {
                 let lh = f32_max(cur_h, height)
                 let align_dx = compute_text_align_dx(css.text_align, line_max_w, cur_w)
-                finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x + align_dx, y, cur_w, lh, cur_base)
+                finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x, align_dx, y, cur_w, lh, cur_base)
                 cur_frags = []
                 cur_atoms = []
                 cur_w = 0.0
@@ -1039,7 +1039,7 @@ priv fn layout_inline_children(
                 if allow_wrap && line_has_content && line_max_w > 0.0 && cur_w + pending_sp_w + width > line_max_w + 0.001 {
                     let lh = f32_max(cur_h, default_lh)
                     let align_dx = compute_text_align_dx(css.text_align, line_max_w, cur_w)
-                    finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x + align_dx, y, cur_w, lh, cur_base)
+                    finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x, align_dx, y, cur_w, lh, cur_base)
                     cur_frags = []
                     cur_atoms = []
                     cur_w = 0.0
@@ -1081,14 +1081,6 @@ priv fn layout_inline_children(
                         owner: owner,
                     })
                 }
-                // Update owner TextRun bounding box.
-                let o_idx = owner.raw.to_u64()
-                let wr = vein_core.Rect.new(fx, y, width, height)
-                if tree.boxes[o_idx].content_rect.w == 0.0 && tree.boxes[o_idx].content_rect.h == 0.0 {
-                    tree.boxes[o_idx].content_rect = wr
-                } else {
-                    tree.boxes[o_idx].content_rect = tree.boxes[o_idx].content_rect.union_rect(wr)
-                }
                 cur_w += width
                 cur_h = f32_max(cur_h, height)
                 cur_base = f32_max(cur_base, baseline)
@@ -1098,7 +1090,7 @@ priv fn layout_inline_children(
                 if allow_wrap && line_has_content && line_max_w > 0.0 && cur_w + pending_sp_w + width > line_max_w + 0.001 {
                     let lh = f32_max(cur_h, default_lh)
                     let align_dx = compute_text_align_dx(css.text_align, line_max_w, cur_w)
-                    finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x + align_dx, y, cur_w, lh, cur_base)
+                    finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x, align_dx, y, cur_w, lh, cur_base)
                     cur_frags = []
                     cur_atoms = []
                     cur_w = 0.0
@@ -1136,7 +1128,7 @@ priv fn layout_inline_children(
         }
         let lh = f32_max(cur_h, default_lh)
         let align_dx = compute_text_align_dx(css.text_align, line_max_w, cur_w)
-        finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x + align_dx, y, cur_w, lh, cur_base)
+        finish_inline_line(mut tree, mut lines, move cur_frags, move cur_atoms, line_x, align_dx, y, cur_w, lh, cur_base)
         y += lh
     }
 
@@ -1184,16 +1176,18 @@ priv fn finish_inline_line(
     move frags: Vec<TextFragment>,
     move atoms: Vec<(BoxId, f32)>,
     line_x: f32,
+    shift_x: f32,
     line_y: f32,
     line_w: f32,
     line_h: f32,
     baseline: f32,
 ) {
-    let shift_x = if frags.len() > 0 { line_x - frags[0].rect.x } else { 0.0 }
-    if shift_x != 0.0 {
-        for fi in 0..frags.len() {
-            frags[fi].rect.x += shift_x
-        }
+    for fi in 0..frags.len() {
+        frags[fi].rect.x += shift_x
+        // The text's own box covers all its pieces, where they end up after alignment.
+        let owner = frags[fi].owner.raw.to_u64()
+        let known = tree.boxes[owner].content_rect
+        tree.boxes[owner].content_rect = if known.w == 0.0 && known.h == 0.0 { frags[fi].rect } else { known.union_rect(frags[fi].rect) }
     }
     for ai in 0..atoms.len() {
         let aid = atoms[ai].0
@@ -1208,12 +1202,10 @@ priv fn finish_inline_line(
             .Px(px) => f32_max(0.0, baseline - item_base - px)
             _ => f32_max(0.0, baseline - item_base)
         }
-        if shift_x != 0.0 || dy != 0.0 {
-            shift_subtree(mut tree, aid, shift_x, dy)
-        }
+        shift_subtree(mut tree, aid, shift_x, dy)
     }
     lines.push(LineFragment {
-        rect: vein_core.Rect.new(line_x, line_y, line_w, line_h),
+        rect: vein_core.Rect.new(line_x + shift_x, line_y, line_w, line_h),
         baseline: baseline,
         fragments: move frags,
     })

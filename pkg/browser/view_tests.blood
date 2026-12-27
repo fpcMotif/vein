@@ -123,3 +123,20 @@ test "assigning to location asks to open the page, and scripts can still read it
     assert page.console_output().contains("object")
     assert page.take_navigation() == .Some("https://vein.test/dir/other.html")
 }
+
+test "br breaks the line and form fields show what they hold" {
+    let page = small_page("<body style='margin:0;font-size:10px;line-height:10px'><span id=a>one</span><br><span id=b>two</span><p><input id=i value=typed><input type=password value=abc><input type=hidden value=no><select><option>first<option selected>second</select>")
+    let rects = page.eval_js("a.getBoundingClientRect().top + ',' + b.getBoundingClientRect().top + ',' + b.getBoundingClientRect().left")
+    assert rects == .Ok("0,10,0")
+    let ink = page.dump_display_list()
+    assert ink.contains("\"typed\"") && ink.contains("\"•••\"") && ink.contains("\"second\"")
+    assert !ink.contains("\"first\"") && !ink.contains("\"no\"")
+}
+
+test "boxes and text share a line in order, and centred lines move as a whole" {
+    let page = small_page("<body style='margin:0;font-size:10px;line-height:10px'><div><b id=a style='display:inline-block;width:20px;height:10px;margin-left:5px'></b><span id=b>xx</span></div><div style='text-align:center'><b id=c style='display:inline-block;width:100px;height:10px'></b></div><div style='text-align:center'><a id=d href=x>xx</a></div>")
+    assert page.eval_js("[a,b,c,d].map(function(e){return e.getBoundingClientRect().left}).join()") == .Ok("5,25,150,190")
+    let dl = page.display_list()
+    assert page.link_at(dl, 195.0, 25.0) is .Some(_)
+    assert page.link_at(dl, 5.0, 25.0) is .None
+}
