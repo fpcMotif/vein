@@ -580,3 +580,43 @@ test "compiler: Test262 Boost (Annex B for-in init, catch var shadow, CallExpr L
 
 
 
+
+test "getters and setters on the global object work by bare name" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+    let src = "var log=[]; Object.defineProperty(globalThis,'gx',{get(){return 41},set(v){log.push(v)},configurable:true}); function f(){ gx = 7; return gx + 1 } f(); f() + ':' + log.join() + ':' + typeof gx"
+    match eval_js_sync(mut vm, src, false) {
+        .Ok(v) => { assert vm.to_utf8(v) == "42:7,7:number" }
+        .Err(e) => { assert vm.to_utf8(e) == "" }
+    }
+}
+
+test "compiler: with honours Symbol.unscopables and wraps primitives; arguments indices can be redefined" {
+    assert run_js_str("
+        var v = 1, out = [];
+        with ({ v: 2, [Symbol.unscopables]: { v: true } }) { out.push(v); v = 3 }
+        out.push(v);
+        with ('abc') { out.push(length) }
+        try { with (null) {} } catch (e) { out.push(e instanceof TypeError) }
+        (function (a, b, c) {
+            Object.defineProperty(arguments, 0, { get: function () { return 9 }, enumerable: true, configurable: true });
+            out.push(arguments[0], arguments.length, [...arguments].join('-'), Object.keys(arguments).join(''));
+            delete arguments[1];
+            out.push(1 in arguments, arguments[1] === undefined);
+            var keys = ''; for (var k in arguments) keys += k; out.push(keys);
+        })(1, 2, 3);
+        out.join()
+    ") == "1,3,3,true,9,3,9-2-3,012,false,true,02"
+}
+
+test "compiler: string constants survive a collection while their function is still compiling" {
+    let vm = Vm.new()
+    vm.init_core_builtins()
+    vm.set_gc_stress(true)
+    let r = eval_js_sync(mut vm, "function f() { return 'alpha' + 'beta' + 'gamma' + /delta/g.source + 'epsilon' } f()", false)
+    vm.set_gc_stress(false)
+    match r {
+        .Ok(v) => assert vm.to_utf8(v) == "alphabetagammadeltaepsilon"
+        .Err(e) => assert vm.to_utf8(e) == ""
+    }
+}

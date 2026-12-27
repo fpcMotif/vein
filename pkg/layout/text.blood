@@ -354,6 +354,7 @@ pub fn layout_text_lines(
                 font_size: config.font_size,
                 baseline: base_off,
                 node_id: node_id,
+                owner: BoxId { raw: 0 },
             })
         }
         out.push(LineFragment {
@@ -374,6 +375,11 @@ pub fn measure_intrinsic_text(
     ws: vein_css.WhiteSpace,
     ahem: bool,
 ) -> (f32, f32) {
+    intrinsic_text_with(text, ws) { t => measure_text_width(t, font_size, letter_spacing, ahem) }
+}
+
+/// Same, for any way of measuring one unbroken line.
+priv fn intrinsic_text_with(text: str, ws: vein_css.WhiteSpace, measure: str -> f32) -> (f32, f32) {
     let norm = normalize_whitespace(text, ws)
     let preserve = ws is .Pre | .PreWrap | .BreakSpaces
     let allow_wrap = ws is .Normal | .PreWrap | .PreLine | .BreakSpaces
@@ -383,7 +389,7 @@ pub fn measure_intrinsic_text(
 
     for hi in 0..hard_lines.len() {
         let line = if preserve { hard_lines[hi].clone() } else { trim_ascii_spaces(hard_lines[hi]) }
-        let lw = measure_text_width(line, font_size, letter_spacing, ahem)
+        let lw = measure(line)
         if lw > max_w {
             max_w = lw
         }
@@ -400,12 +406,10 @@ pub fn measure_intrinsic_text(
                     i += 1
                 }
                 let start = i
-                while i < n && bytes[i] != 32u8 {
-                    i += 1
-                }
+                i = next_break(bytes, i)
                 if i > start {
-                    let sl: view str = line[start..i]
-                    let ww = measure_text_width(sl, font_size, letter_spacing, ahem)
+                    let sl: str = std.text.from_utf8_slice(bytes[start..i]) ?? ""
+                    let ww = measure(sl)
                     if ww > min_w {
                         min_w = ww
                     }
@@ -414,4 +418,59 @@ pub fn measure_intrinsic_text(
         }
     }
     (min_w, max_w)
+}
+
+/// End of the unbreakable piece of text that starts at `i`: up to a space or newline, or one
+/// character of a script written without spaces, together with the punctuation it must stay next to.
+priv fn next_break(bytes: [u8], i: u64) -> u64 {
+    let k = i
+    let n = bytes.len()
+    while k < n && bytes[k] != 32u8 && bytes[k] != 10u8 {
+        let (cp, len) = vein_assets.decode_utf8(bytes, k)
+        k = std.num.min(k + len, n)
+        if k >= n || bytes[k] == 32u8 || bytes[k] == 10u8 { break }
+        let next = vein_assets.decode_utf8(bytes, k).0
+        let breakable = vein_assets.breaks_anywhere(cp) || vein_assets.breaks_anywhere(next)
+        if breakable && !vein_assets.sticks_to_previous(next) && !vein_assets.sticks_to_next(cp) { break }
+    }
+    k
+}
+
+// ============================================================================
+// Loaded fonts. Without any, and in Ahem mode, the built-in fixed-width metrics above apply.
+// ============================================================================
+
+pub fn LayoutTree.has_fonts(tree: LayoutTree) -> bool {
+    !tree.ahem && !tree.assets.fonts.is_empty()
+}
+
+/// The loaded faces for text of style `css`; no faces when the built-in metrics apply.
+pub fn LayoutTree.pick_fonts(tree: LayoutTree, css: vein_css.ComputedStyle) -> vein_assets.FontPick {
+    if !tree.has_fonts() {
+        return vein_assets.FontPick { faces: [], bold: false, italic: false }
+    }
+    tree.assets.fonts.pick(css.font_family.view_of(), css.font_weight, !(css.font_style is .Normal))
+}
+
+pub fn LayoutTree.text_width(tree: LayoutTree, pick: vein_assets.FontPick, text: str, css: vein_css.ComputedStyle) -> f32 {
+    if pick.faces.len() == 0 {
+        return measure_text_width(text, css.font_size, css.letter_spacing, tree.ahem)
+    }
+    tree.assets.fonts.width(pick, text, css.font_size, css.letter_spacing)
+}
+
+pub fn LayoutTree.line_height(tree: LayoutTree, pick: vein_assets.FontPick, css: vein_css.ComputedStyle) -> f32 {
+    if pick.faces.len() > 0 && css.line_height is .Normal {
+        let m = tree.assets.fonts.metrics(pick, css.font_size)
+        return m.0 + m.1 + m.2
+    }
+    resolved_line_height(css.line_height, css.font_size, tree.ahem)
+}
+
+pub fn LayoutTree.baseline(tree: LayoutTree, pick: vein_assets.FontPick, css: vein_css.ComputedStyle, line_height: f32) -> f32 {
+    if pick.faces.len() == 0 {
+        return baseline_offset(css.font_size, line_height, tree.ahem)
+    }
+    let m = tree.assets.fonts.metrics(pick, css.font_size)
+    (line_height - (m.0 + m.1)) * 0.5 + m.0
 }

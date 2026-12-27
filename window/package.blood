@@ -1,0 +1,14 @@
+/// The browser window. It is a program of its own because Blood's `ui` package talks to the operating
+/// system through C and Objective-C; the `vein` command stays free of both.
+Package {
+    name: "vein_window"
+    version: "0.1.0"
+    entry: "vein_window.main"
+    src: "."
+    deps: [
+        Dep { name: "vein_core" }
+        Dep { name: "vein_browser", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
+        Dep { name: "vein_render" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

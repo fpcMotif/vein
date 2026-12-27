@@ -13,6 +13,6 @@ Package {
         Dep { name: "vein_css" }
         Dep { name: "vein_layout" }
         Dep { name: "vein_render" }
-        Dep { name: "vein_browser" }
+        Dep { name: "vein_browser", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
     ]
 }

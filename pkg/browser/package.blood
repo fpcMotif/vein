@@ -10,7 +10,10 @@ Package {
         Dep { name: "vein_dom" }
         Dep { name: "vein_html" }
         Dep { name: "vein_css" }
+        Dep { name: "vein_assets" }
         Dep { name: "vein_layout" }
         Dep { name: "vein_render" }
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

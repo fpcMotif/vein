@@ -91,10 +91,11 @@ pub struct RafEntry {
 @derive(Copy, Eq, Show)
 pub struct TimerEntry {
     pub id: u32
-    pub delay_ms: u64
+    /// When it fires, on the page clock (`perf_tick_ms`).
+    pub due_ms: f64
+    /// The period of a `setInterval`.
+    pub repeat_ms: Option<f64>
     pub callback: vein_js_vm.JsValue
-    pub canceled: bool
-    pub fired: bool
 }
 
 /// Bidirectional 1:1 cache between `vein_dom.NodeId` and `vein_js_vm.ObjId` with recycled GC root slots.
@@ -121,6 +122,7 @@ pub struct BrowserDomBridge {
     pub viewport_h: u32
     pub history: SessionHistory
     pub cookies: CookieJar
+    pub now_secs: i64
     pub local_storage: OriginStorage
     pub session_storage: OriginStorage
     pub raf_queue: Vec<RafEntry>
@@ -148,6 +150,7 @@ pub fn BrowserDomBridge.new(initial_url: str, width: u32, height: u32) -> Browse
         viewport_h: height
         history: SessionHistory.new(initial_url)
         cookies: CookieJar.new()
+        now_secs: 0i64
         local_storage: OriginStorage.new()
         session_storage: OriginStorage.new()
         raf_queue: []
@@ -823,14 +826,14 @@ pub fn BrowserDomBridge.dispatch_core_dom_call(
         return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(href)))
     }
     if host_fn_id == HOST_COOKIE_GET {
-        let (_, host, path) = current_origin_parts(bridge)
-        let s = bridge.cookies.cookie_header(host, path, false)
+        let (orig, host, path) = current_origin_parts(bridge)
+        let s = bridge.cookies.cookie_header(host, path, .Script, bridge.now_secs, orig.starts_with("https:"))
         return .Some(vein_js_vm.JsValue.from_str(vm.alloc_string(s)))
     }
     if host_fn_id == HOST_COOKIE_SET {
-        let (_, host, path) = current_origin_parts(bridge)
+        let (orig, host, path) = current_origin_parts(bridge)
         let val = vm.to_utf8(arg_at(args, 0u64))
-        bridge.cookies.set_from_header(val, host, path)
+        bridge.cookies.set_from_header(val, host, path, bridge.now_secs, orig.starts_with("https:"), .Script)
         return .Some(vein_js_vm.JsValue.undefined())
     }
     if host_fn_id == HOST_STORAGE_GET {
@@ -930,18 +933,23 @@ pub fn BrowserDomBridge.dispatch_core_dom_call(
     if host_fn_id == HOST_SET_TIMEOUT {
         let cb = arg_at(args, 0u64)
         let delay = vm.to_i32(arg_at(args, 1u64))
-        let delay_ms = if delay > 0i32 { delay.to_u64() } else { 0u64 }
+        let delay_ms = if delay > 0i32 { delay.to_f64() } else { 0.0 }
+        let repeats = vm.to_bool(arg_at(args, 2u64))
+        // A 0 ms interval still advances the page clock, as the HTML timer clamp does.
+        let every = if delay_ms < 4.0 { 4.0 } else { delay_ms }
         let tid = bridge.next_timer_id
         bridge.next_timer_id += 1u32
         vm.pin_root(cb)
-        bridge.timers.push(TimerEntry { id: tid, delay_ms, callback: cb, canceled: false, fired: false })
+        bridge.timers.push(TimerEntry { id: tid, due_ms: bridge.perf_tick_ms + delay_ms, repeat_ms: if repeats { .Some(every) } else { .None }, callback: cb })
         return .Some(vein_js_vm.JsValue.from_i32(tid.to_i32()))
     }
     if host_fn_id == HOST_CLEAR_TIMEOUT {
         let target = vm.to_u32(arg_at(args, 0u64))
         for i in 0u64..bridge.timers.len() {
             if bridge.timers[i].id == target {
-                bridge.timers[i].canceled = true
+                vm.unpin_root(bridge.timers[i].callback)
+                let _gone: Option<TimerEntry> = try bridge.timers.remove(i)
+                break
             }
         }
         return .Some(vein_js_vm.JsValue.undefined())
@@ -1156,6 +1164,7 @@ pub fn browser_js_bootstrap_shim() -> str {
     out.push_str("  Event.prototype.preventDefault = function(){ if (this.cancelable) this.defaultPrevented = true; };\n")
     out.push_str("  function CustomEvent(type, init){ init = init || {}; Event.call(this, type, init); this.detail = ('detail' in init) ? init.detail : null; }\n")
     out.push_str("  CustomEvent.prototype = Object.create(Event.prototype); CustomEvent.prototype.constructor = CustomEvent;\n")
+    out.push_str("  ['UIEvent', 'MouseEvent', 'PointerEvent', 'KeyboardEvent', 'InputEvent', 'FocusEvent'].forEach(function(name){ if (g[name]) return; var C = function(type, init){ Event.call(this, type, init); init = init || {}; for (var k in init) if (!(k in this)) this[k] = init[k]; }; C.prototype = Object.create(Event.prototype); C.prototype.constructor = C; g[name] = C; });\n")
     out.push_str("  var _LSYM = Symbol('vein.listeners'); var _hasAnyListener = {};\n")
     out.push_str("  function _getL(t){ var m = t[_LSYM]; if (!m){ m = {}; t[_LSYM] = m; } return m; }\n")
     out.push_str("  function _addL(t, type, fn, opt){ if (typeof fn !== 'function') return; var cap = typeof opt === 'boolean' ? opt : !!(opt && opt.capture); var once = typeof opt === 'object' && opt ? !!opt.once : false; var m = _getL(t); var arr = m[type] || (m[type] = []); for (var i=0;i<arr.length;i++){ if (arr[i].fn===fn && arr[i].cap===cap) return; } arr.push({fn:fn, cap:cap, once:once}); _hasAnyListener[type] = true; }\n")
@@ -1371,18 +1380,27 @@ pub fn browser_js_bootstrap_shim() -> str {
     out.push_str("  g.__vein_notify_mutation = _notifyMutation;\n")
     out.push_str("  function _logArgs(a){ var s = ''; for (var i=0;i<a.length;i++){ if (i>0) s += ' '; s += String(a[i]); } g.__vein_console_log(s); }\n")
     out.push_str("  g.console = { log: function(){ _logArgs(arguments); }, info: function(){ _logArgs(arguments); }, warn: function(){ _logArgs(arguments); }, error: function(){ _logArgs(arguments); }, debug: function(){ _logArgs(arguments); } };\n")
-    out.push_str("  g.setTimeout = function(cb, ms){ return g.__vein_set_timeout(cb, ms || 0); };\n")
+    out.push_str("  function _timer(cb, ms, args, rep){ if (typeof cb !== 'function'){ var src = String(cb); cb = function(){ (0, eval)(src); }; } var fn = args.length ? function(){ return cb.apply(g, args); } : cb; return g.__vein_set_timeout(fn, ms || 0, rep); }\n")
+    out.push_str("  g.setTimeout = function(cb, ms){ return _timer(cb, ms, Array.prototype.slice.call(arguments, 2), false); };\n")
+    out.push_str("  g.setInterval = function(cb, ms){ return _timer(cb, ms, Array.prototype.slice.call(arguments, 2), true); };\n")
+    out.push_str("  g.clearInterval = function(id){ g.__vein_clear_timeout(id); };\n")
     out.push_str("  g.clearTimeout = function(id){ g.__vein_clear_timeout(id); };\n")
     out.push_str("  g.queueMicrotask = function(cb){ g.__vein_queue_microtask(cb); };\n")
     out.push_str("  g.performance = { now: function(){ return g.__vein_perf_now(); } };\n")
     out.push_str("  Object.defineProperty(g, 'innerWidth', { get: function(){ return g.__vein_win_size()[0]; }, configurable: true });\n")
     out.push_str("  Object.defineProperty(g, 'innerHeight', { get: function(){ return g.__vein_win_size()[1]; }, configurable: true });\n")
-    out.push_str("  g.location = {\n")
+    out.push_str("  var _location = {\n")
     out.push_str("    get href(){ return g.__vein_loc_href(); },\n")
+    out.push_str("    set href(u){ g.__vein_navigate = String(u); },\n")
+    out.push_str("    assign: function(u){ g.__vein_navigate = String(u); },\n")
+    out.push_str("    replace: function(u){ g.__vein_navigate = String(u); },\n")
+    out.push_str("    reload: function(){ g.__vein_navigate = g.__vein_loc_href(); },\n")
+    out.push_str("    toString: function(){ return g.__vein_loc_href(); },\n")
     out.push_str("    get pathname(){ var h = g.__vein_loc_href(); var i = h.indexOf('://'); var p = i >= 0 ? h.indexOf('/', i + 3) : 0; if (p < 0) return '/'; var q = h.indexOf('?', p); var ha = h.indexOf('#', p); var e = h.length; if (q >= 0 && q < e) e = q; if (ha >= 0 && ha < e) e = ha; return h.slice(p, e); },\n")
     out.push_str("    get search(){ var h = g.__vein_loc_href(); var q = h.indexOf('?'); if (q < 0) return ''; var ha = h.indexOf('#', q); return ha >= 0 ? h.slice(q, ha) : h.slice(q); },\n")
     out.push_str("    get hash(){ var h = g.__vein_loc_href(); var ha = h.indexOf('#'); return ha >= 0 ? h.slice(ha) : ''; }\n")
     out.push_str("  };\n")
+    out.push_str("  Object.defineProperty(g, 'location', { get: function(){ return _location; }, set: function(u){ g.__vein_navigate = String(u); }, enumerable: true });\n")
     out.push_str("  function _illegalCtor(){ throw new TypeError('Illegal constructor'); }\n")
     out.push_str("  function Node(){ _illegalCtor(); }\n")
     out.push_str("  Node.prototype = Object.create(EventTarget.prototype); Node.prototype.constructor = Node;\n")
@@ -1458,6 +1476,7 @@ pub fn browser_js_bootstrap_shim() -> str {
     out.push_str("  Element.prototype.prepend = function(){ var first = this.firstChild; for (var i=0;i<arguments.length;i++){ var a = arguments[i]; this.insertBefore(typeof a === 'string' ? g.document.createTextNode(a) : a, first); } };\n")
     out.push_str("  Element.prototype.replaceWith = function(){ var p = this.parentNode; if (!p) return; for (var i=0;i<arguments.length;i++){ var a = arguments[i]; p.insertBefore(typeof a === 'string' ? g.document.createTextNode(a) : a, this); } p.removeChild(this); };\n")
     out.push_str("  Element.prototype.click = function(){ var ev = new Event('click', { bubbles: true, cancelable: true }); var h = this.getAttribute('onclick'); if (h){ var fn = g.__vein_compile_handler(h); if (typeof fn === 'function') fn.call(this, ev); } this.dispatchEvent(ev); };\n")
+    out.push_str("  g.__vein_click = function(el){ if (el.nodeType !== 1) el = el.parentElement; if (!el) return true; var opts = { bubbles: true, cancelable: true, button: 0, detail: 1 }; el.dispatchEvent(new MouseEvent('mousedown', opts)); el.dispatchEvent(new MouseEvent('mouseup', opts)); var ev = new MouseEvent('click', opts); for (var n = el; n && n.nodeType === 1; n = n.parentElement){ var h = n.getAttribute('onclick'); if (!h) continue; var fn = g.__vein_compile_handler(h); if (typeof fn === 'function' && fn.call(n, ev) === false) ev.preventDefault(); } el.dispatchEvent(ev); return !ev.defaultPrevented; };\n")
     out.push_str("  function HTMLElement(){ _illegalCtor(); }\n")
     out.push_str("  HTMLElement.prototype = Object.create(Element.prototype); HTMLElement.prototype.constructor = HTMLElement;\n")
     out.push_str("  function HTMLDivElement(){ _illegalCtor(); }\n")
@@ -1502,6 +1521,31 @@ pub fn browser_js_bootstrap_shim() -> str {
     out.push_str("  DOMParser.prototype.parseFromString = function(str){ var d = g.document.implementation.createHTMLDocument(''); d.body.innerHTML = String(str); return d; };\n")
     out.push_str("  g.DOMParser = DOMParser; g.Range = Range;\n")
     out.push_str("  g.getSelection = function(){ return { rangeCount: 0, getRangeAt: function(){ return new Range(); }, removeAllRanges: function(){}, addRange: function(){} }; };\n")
+    out.push_str("  function _domClass(name, parent){ var C = function(){ _illegalCtor(); }; C.prototype = Object.create(parent.prototype); Object.defineProperty(C.prototype, 'constructor', { value: C, writable: true, configurable: true }); Object.defineProperty(C, 'name', { value: name, configurable: true }); g[name] = C; return C; }\n")
+    out.push_str("  function _tagClass(name, tags){ var C = _domClass(name, HTMLElement); Object.defineProperty(C, Symbol.hasInstance, { value: function(v){ return !!v && v.nodeType === 1 && tags.indexOf(v.localName) !== -1; } }); }\n")
+    out.push_str("  _tagClass('HTMLIFrameElement', ['iframe']); _tagClass('HTMLInputElement', ['input']); _tagClass('HTMLTextAreaElement', ['textarea']); _tagClass('HTMLSelectElement', ['select']); _tagClass('HTMLOptionElement', ['option']); _tagClass('HTMLButtonElement', ['button']); _tagClass('HTMLFormElement', ['form']); _tagClass('HTMLAnchorElement', ['a']); _tagClass('HTMLImageElement', ['img']); _tagClass('HTMLScriptElement', ['script']); _tagClass('HTMLStyleElement', ['style']); _tagClass('HTMLTemplateElement', ['template']); _tagClass('HTMLCanvasElement', ['canvas']); _tagClass('HTMLVideoElement', ['video']); _tagClass('HTMLMediaElement', ['video', 'audio']);\n")
+    out.push_str("  var _SVG = _domClass('SVGElement', Element); Object.defineProperty(_SVG, Symbol.hasInstance, { value: function(v){ return !!v && v.nodeType === 1 && v.namespaceURI === 'http://www.w3.org/2000/svg'; } });\n")
+    out.push_str("  _domClass('MathMLElement', Element); _domClass('ShadowRoot', DocumentFragment); _domClass('CharacterData', Node);\n")
+    out.push_str("  Node.ELEMENT_NODE = 1; Node.TEXT_NODE = 3; Node.COMMENT_NODE = 8; Node.DOCUMENT_NODE = 9; Node.DOCUMENT_FRAGMENT_NODE = 11;\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'ownerDocument', { get: function(){ return this === g.document ? null : g.document; }, configurable: true });\n")
+    out.push_str("  Object.defineProperty(Node.prototype, 'nodeValue', { get: function(){ var t = this.nodeType; return (t === 3 || t === 8) ? this.data : null; }, set: function(v){ var t = this.nodeType; if (t === 3 || t === 8) this.data = v == null ? '' : String(v); }, configurable: true });\n")
+    out.push_str("  Node.prototype.getRootNode = function(){ var n = this; while (n.parentNode) n = n.parentNode; return n; };\n")
+    out.push_str("  Node.prototype.hasChildNodes = function(){ return this.firstChild !== null; };\n")
+    out.push_str("  Object.defineProperty(Element.prototype, 'localName', { get: function(){ var n = g.__vein_dom_node_name(this); return this.namespaceURI === 'http://www.w3.org/1999/xhtml' ? n.toLowerCase() : n; }, configurable: true });\n")
+    out.push_str("  Element.prototype.setAttributeNS = function(ns, n, v){ this.setAttribute(n, v); };\n")
+    out.push_str("  Element.prototype.getAttributeNS = function(ns, n){ return this.getAttribute(n); };\n")
+    out.push_str("  Element.prototype.removeAttributeNS = function(ns, n){ this.removeAttribute(n); };\n")
+    out.push_str("  Element.prototype.focus = function(){}; Element.prototype.blur = function(){}; Element.prototype.scrollIntoView = function(){};\n")
+    out.push_str("  Element.prototype.insertAdjacentElement = function(w, n){ w = String(w).toLowerCase(); if (w === 'beforebegin') this.before(n); else if (w === 'afterbegin') this.prepend(n); else if (w === 'beforeend') this.append(n); else this.after(n); return n; };\n")
+    out.push_str("  Element.prototype.insertAdjacentHTML = function(w, h){ var f = new Range().createContextualFragment(h); this.insertAdjacentElement(w, f); };\n")
+    out.push_str("  Object.defineProperty(Document.prototype, 'defaultView', { get: function(){ return g; } });\n")
+    out.push_str("  Object.defineProperty(Document.prototype, 'activeElement', { get: function(){ return this.body; } });\n")
+    out.push_str("  Object.defineProperty(Document.prototype, 'location', { get: function(){ return g.location; }, set: function(u){ g.__vein_navigate = String(u); } });\n")
+    out.push_str("  function MessagePort(){ this.onmessage = null; this._peer = null; }\n")
+    out.push_str("  MessagePort.prototype.postMessage = function(d){ var p = this._peer; g.setTimeout(function(){ if (typeof p.onmessage === 'function') p.onmessage({ data: d, target: p }); }, 0); };\n")
+    out.push_str("  MessagePort.prototype.start = function(){}; MessagePort.prototype.close = function(){};\n")
+    out.push_str("  g.MessageChannel = function MessageChannel(){ this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1._peer = this.port2; this.port2._peer = this.port1; };\n")
+    out.push_str("  g.matchMedia = function(q){ return { matches: false, media: String(q), addListener: function(){}, removeListener: function(){}, addEventListener: function(){}, removeEventListener: function(){} }; };\n")
     out.push_str("  g.Node = Node; g.Element = Element; g.HTMLElement = HTMLElement; g.HTMLDivElement = HTMLDivElement; g.HTMLUnknownElement = HTMLUnknownElement; g.Text = Text; g.Comment = Comment; g.DocumentFragment = DocumentFragment; g.Document = Document;\n")
     out.push_str("  g.__vein_set_dom_protos(Document.prototype, HTMLElement.prototype, Text.prototype, Comment.prototype, DocumentFragment.prototype, HTMLDivElement.prototype, HTMLUnknownElement.prototype);\n")
     out.push_str("  g.document = g.__vein_dom_doc();\n")

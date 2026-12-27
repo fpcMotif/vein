@@ -50,6 +50,14 @@ pub enum DisplayItem {
         color: vein_core.Color
         bold: bool
         ahem: bool
+        /// Glyphs from loaded fonts, with `y` as their baseline. Empty when the built-in font draws the text.
+        glyphs: Vec<vein_assets.PlacedGlyph>
+        italic: bool
+    }
+    /// Picture `picture` of the page's assets, scaled to `rect`.
+    Picture {
+        rect: vein_core.Rect
+        picture: u32
     }
     PushClip {
         rect: vein_core.Rect
@@ -145,6 +153,8 @@ pub fn DisplayList.text_run(
         color: style.color
         bold: style.bold
         ahem: style.ahem
+        glyphs: []
+        italic: false
     })
 }
 
@@ -304,7 +314,7 @@ pub fn dump_display_list(dl: DisplayList) -> str {
                 }
                 out.push_byte(10u8)
             }
-            .TextRun { x, y, text, font_size, color, bold, ahem } => {
+            .TextRun { x, y, text, font_size, color, bold, ahem, .. } => {
                 push_indent(mut out, depth)
                 out.push_str("TextRun [")
                 out.push_str(fmt_f32(x))
@@ -319,6 +329,12 @@ pub fn dump_display_list(dl: DisplayList) -> str {
                 out.push_str(" \"")
                 out.push_str(text)
                 out.push_str("\"\n")
+            }
+            .Picture { rect, picture } => {
+                push_indent(mut out, depth)
+                out.push_str("Picture ")
+                out.push_str(fmt_rect(rect))
+                out.push_str(" #$picture\n")
             }
             .HitRegion { rect, node_id } => {
                 push_indent(mut out, depth)
@@ -373,4 +389,68 @@ pub fn hit_test(dl: DisplayList, x: f32, y: f32) -> Option<u32> {
         }
     }
     hit
+}
+
+priv fn scaled_rect(r: vein_core.Rect, k: f32) -> vein_core.Rect {
+    vein_core.Rect.new(r.x * k, r.y * k, r.w * k, r.h * k)
+}
+
+priv fn scaled_radii(r: [f32; 4], k: f32) -> [f32; 4] {
+    [r[0] * k, r[1] * k, r[2] * k, r[3] * k]
+}
+
+/// The same drawing `k` times as large, for screens with more than one pixel to a CSS pixel.
+pub fn DisplayList.scaled(dl: DisplayList, k: f32) -> DisplayList {
+    let out = DisplayList.with_capacity(dl.items.len())
+    for i in 0u64..dl.items.len() {
+        let .Some(item) = dl.items.get_view(i) else { continue }
+        match item {
+            .FillRect { rect, color } => out.push(.FillRect { rect: scaled_rect(rect, k), color })
+            .FillRoundedRect { rect, radii, color } => {
+                out.push(.FillRoundedRect { rect: scaled_rect(rect, k), radii: scaled_radii(radii, k), color })
+            }
+            .StrokeBorder { rect, widths, colors, radii } => out.push(.StrokeBorder {
+                rect: scaled_rect(rect, k)
+                widths: vein_core.Edges { top: widths.top * k, right: widths.right * k, bottom: widths.bottom * k, left: widths.left * k }
+                colors
+                radii: scaled_radii(radii, k)
+            })
+            .LinearGradient { rect, angle_deg, stops } => {
+                out.push(.LinearGradient { rect: scaled_rect(rect, k), angle_deg, stops: stops.clone() })
+            }
+            .BoxShadow { rect, offset_x, offset_y, blur, spread, color, inset } => out.push(.BoxShadow {
+                rect: scaled_rect(rect, k)
+                offset_x: offset_x * k
+                offset_y: offset_y * k
+                blur: blur * k
+                spread: spread * k
+                color
+                inset
+            })
+            .TextRun { x, y, text, font_size, color, bold, ahem, glyphs, italic } => {
+                let placed: Vec<vein_assets.PlacedGlyph> = Vec.with_capacity(glyphs.len())
+                for g in 0u64..glyphs.len() {
+                    placed.push(vein_assets.PlacedGlyph { face: glyphs[g].face, glyph: glyphs[g].glyph, x: glyphs[g].x * k })
+                }
+                out.push(.TextRun {
+                    x: x * k
+                    y: y * k
+                    text: text.clone()
+                    font_size: font_size * k
+                    color
+                    bold
+                    ahem
+                    glyphs: move placed
+                    italic
+                })
+            }
+            .Picture { rect, picture } => out.push(.Picture { rect: scaled_rect(rect, k), picture })
+            .PushClip { rect, radii } => out.push(.PushClip { rect: scaled_rect(rect, k), radii: scaled_radii(radii, k) })
+            .PopClip => out.push(.PopClip)
+            .PushOpacity { opacity } => out.push(.PushOpacity { opacity })
+            .PopOpacity => out.push(.PopOpacity)
+            .HitRegion { rect, node_id } => out.push(.HitRegion { rect: scaled_rect(rect, k), node_id })
+        }
+    }
+    out
 }

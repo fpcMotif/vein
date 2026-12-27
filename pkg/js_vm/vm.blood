@@ -284,6 +284,18 @@ pub fn Vm.pin_root(mut vm: Vm, val: JsValue) {
     vm.pinned_roots.push(val)
 }
 
+/// Drops one earlier `pin_root` of `val`, so finished timers and frames do not leak.
+pub fn Vm.unpin_root(mut vm: Vm, val: JsValue) {
+    let i = vm.pinned_roots.len()
+    while i > 0u64 {
+        i -= 1u64
+        if vm.pinned_roots[i].bits == val.bits {
+            let _gone: Option<JsValue> = try vm.pinned_roots.remove(i)
+            return
+        }
+    }
+}
+
 pub fn Vm.push_temp_root(mut vm: Vm, val: JsValue) {
     vm.temp_roots.push(val)
 }
@@ -690,6 +702,10 @@ priv fn Vm.lookup_prop_chain(vm: Vm, obj_id: ObjId, atom: vein_core.AtomId) -> O
                 let len = vm.heap.typed_arrays[ti.to_u64()].length
                 return .Some((JsValue.from_number(len.to_f64()), obj_id, 0, ATTR_READONLY))
             }
+            .Arguments(agi) => {
+                let len = vm.heap.arguments[agi.to_u64()].values.len()
+                return .Some((JsValue.from_number(len.to_f64()), obj_id, 0, ATTR_WRITABLE))
+            }
             _ => {}
         }
     }
@@ -739,7 +755,28 @@ pub fn Vm.define_prop(mut vm: Vm, obj_id: ObjId, atom: vein_core.AtomId, val: Js
     vm.heap.define_own_prop(obj_id, atom, val, attrs)
 }
 
+/// Reads `arguments[idx]` for iteration, including an index that is no longer listed.
+priv fn Vm.argument_at(mut vm: Vm, args_val: JsValue, idx: u64) -> Result<JsValue, JsValue> {
+    let oid = args_val.as_obj()
+    if vm.heap.objects[oid.raw.to_u64()].obj.kind is .Arguments(agi) && vm.heap.listed_argument(agi, idx) is .Some(v) {
+        return .Ok(v)
+    }
+    let atom = vm.atoms.intern("$idx")
+    vm.get_prop_checked(args_val, oid, atom)
+}
+
+/// Turns one listed `arguments` index into an ordinary property, so it can be redefined, inspected or deleted.
+pub fn Vm.unlist_argument(mut vm: Vm, obj_id: ObjId, atom: vein_core.AtomId) {
+    if vm.heap.objects[obj_id.raw.to_u64()].obj.kind is .Arguments(agi) && parse_array_index(vm.atoms.get(atom)) is .Some(idx) {
+        if vm.heap.listed_argument(agi, idx.to_u64()) is .Some(v) {
+            vm.heap.arguments[agi.to_u64()].values[idx.to_u64()] = JS_EMPTY
+            vm.heap.define_own_prop(obj_id, atom, v, ATTR_DEFAULT)
+        }
+    }
+}
+
 pub fn Vm.delete_prop(mut vm: Vm, obj_id: ObjId, atom: vein_core.AtomId) -> bool {
+    vm.unlist_argument(obj_id, atom)
     vm.heap.delete_own_prop(obj_id, atom)
 }
 
@@ -812,6 +849,9 @@ pub fn Vm.get_elem(mut vm: Vm, obj_val: JsValue, key: JsValue) -> JsValue {
             return typed_array_get_elem(mut vm, ti, idx)
         }
     }
+    if okind is .Arguments(agi) && parse_array_index(key_str) is .Some(idx) {
+        if vm.heap.listed_argument(agi, idx.to_u64()) is .Some(v) { return v }
+    }
     let atom = vm.atoms.intern(key_str)
     vm.get_prop_readonly(obj_id, atom)
 }
@@ -879,6 +919,12 @@ pub fn Vm.set_elem(mut vm: Vm, obj_val: JsValue, key: JsValue, val: JsValue) -> 
                 .Ok(b) => b
                 .Err(_) => false
             }
+        }
+    }
+    if okind is .Arguments(agi) && parse_array_index(key_str) is .Some(idx) {
+        if vm.heap.listed_argument(agi, idx.to_u64()) is .Some(_) {
+            vm.heap.arguments[agi.to_u64()].values[idx.to_u64()] = val
+            return true
         }
     }
     let atom = vm.atoms.intern(key_str)
@@ -1159,7 +1205,7 @@ pub fn Vm.has_prop_checked(mut vm: Vm, obj_id: ObjId, atom: vein_core.AtomId) ->
         .Arguments(agi) => {
             if atom == vein_core.ATOM_LENGTH { return .Ok(true) }
             if parse_array_index(ks) is .Some(idx) {
-                if idx.to_u64() < vm.heap.arguments[agi.to_u64()].values.len() {
+                if vm.heap.listed_argument(agi, idx.to_u64()) is .Some(_) {
                     return .Ok(true)
                 }
             }
@@ -5084,6 +5130,10 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                 }
                 if kv.is_int() && kv.as_i32() >= 0 && okind is .Arguments(agi) {
                     let u = kv.as_i32().to_u64()
+                    if vm.heap.listed_argument(agi, u) is .Some(v) {
+                        vm.regs[(base + dst.to_u32()).to_u64()] = v
+                        return .Continue
+                    }
                     let arg_atom = vm.atoms.intern("$u")
                     if vm.heap.get_own_prop(oid, arg_atom) is .Some(_) {
                         match vm.get_prop_ic_dispatch(proto_idx, 0xffff_ffffu64, ov, arg_atom, dst, stop_depth) {
@@ -5094,12 +5144,7 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                         }
                         return .Continue
                     }
-                    let v = if u < vm.heap.arguments[agi.to_u64()].values.len() {
-                        vm.heap.arguments[agi.to_u64()].values[u]
-                    } else {
-                        JS_UNDEFINED
-                    }
-                    vm.regs[(base + dst.to_u32()).to_u64()] = v
+                    vm.regs[(base + dst.to_u32()).to_u64()] = vm.get_prop_readonly(oid, arg_atom)
                     return .Continue
                 }
                 if kv.is_int() && kv.as_i32() >= 0 && okind is .TypedArray(ti) {
@@ -5211,6 +5256,12 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                 }
                 if !(kv.is_int() && kv.as_i32() >= 0 && okind is .Array(_)) {
                     let ks = vm.to_prop_key(kv)
+                    if okind is .Arguments(agi) && parse_array_index(ks) is .Some(idx) {
+                        if vm.heap.listed_argument(agi, idx.to_u64()) is .Some(_) {
+                            vm.heap.arguments[agi.to_u64()].values[idx.to_u64()] = vv
+                            return .Continue
+                        }
+                    }
                     if okind is .TypedArray(ti) {
                         if parse_array_index(ks) is .Some(idx) {
                             match typed_array_set_elem(mut vm, ti, idx, vv) {
@@ -5464,6 +5515,24 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                     return .Continue
                 }
             }
+            // `innerWidth` and its like are getters on the global object.
+            if vm.lookup_prop_chain(vm.global_obj, atom) is .Some(found) && (found.3 & ATTR_ACCESSOR) != 0 {
+                let getter = vm.heap.get_accessor_pair(found.1, found.0).getter
+                if getter.is_obj() {
+                    let outcome = vm.invoke_with_post_action(getter, JsValue.from_obj(vm.global_obj), [], dst, true, stop_depth, .WriteDst)
+                    match outcome {
+                        .Value(v) => vm.regs[(base + dst.to_u32()).to_u64()] = v
+                        .PushedFrame => {}
+                        .YieldHost { host_fn_id, this_val: ht, args: hargs } => {
+                            return .Yield(.HostCall { host_fn_id, this_val: ht, args: hargs })
+                        }
+                        .Thrown(err) => {
+                            if !vm.unwind_exception(err, stop_depth) { return .Yield(.Throw(err)) }
+                        }
+                    }
+                    return .Continue
+                }
+            }
             let v = vm.get_prop_readonly(vm.global_obj, atom)
             vm.regs[(base + dst.to_u32()).to_u64()] = v
             return .Continue
@@ -5493,6 +5562,22 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                         vm.heap.objects[gidx].obj.dict[si].value = v
                         return .Continue
                     }
+                }
+            }
+            if vm.lookup_prop_chain(vm.global_obj, atom) is .Some(found) && (found.3 & ATTR_ACCESSOR) != 0 {
+                let setter = vm.heap.get_accessor_pair(found.1, found.0).setter
+                if setter.is_obj() {
+                    match vm.invoke_with_post_action(setter, JsValue.from_obj(vm.global_obj), [v], 0, true, stop_depth, .Discard) {
+                        .Value(_) => {}
+                        .PushedFrame => {}
+                        .YieldHost { host_fn_id, this_val: ht, args: hargs } => {
+                            return .Yield(.HostCall { host_fn_id, this_val: ht, args: hargs })
+                        }
+                        .Thrown(err) => {
+                            if !vm.unwind_exception(err, stop_depth) { return .Yield(.Throw(err)) }
+                        }
+                    }
+                    return .Continue
                 }
             }
             let _ = vm.set_prop(vm.global_obj, atom, v)
@@ -6140,6 +6225,11 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                             }
                         }
                     }
+                    if vm.heap.objects[oidx].obj.kind is .Arguments(agi) {
+                        for i in 0..vm.heap.arguments[agi.to_u64()].values.len() {
+                            if vm.heap.listed_argument(agi, i) is .Some(_) { idx_keys.push(i.to_u32()) }
+                        }
+                    }
                     let raw_atoms: Vec<vein_core.AtomId> = []
                     if !vm.heap.objects[oidx].obj.is_dict {
                         let sh = vm.heap.objects[oidx].obj.shape
@@ -6269,7 +6359,10 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                             }
                             .Arguments(agi) => {
                                 if idx < vm.heap.arguments[agi.to_u64()].values.len() {
-                                    let v = vm.heap.arguments[agi.to_u64()].values[idx]
+                                    let v = match vm.argument_at(target, idx) {
+                                        .Ok(x) => x
+                                        .Err(e) => { if !vm.unwind_exception(e, stop_depth) { return .Yield(.Throw(e)) }; return .Continue }
+                                    }
                                     vm.heap.seq_iters[si.to_u64()].index += 1
                                     vm.regs[(base + dst.to_u32()).to_u64()] = v
                                     return .Continue
@@ -6381,7 +6474,11 @@ priv fn Vm.exec_cold_op(mut vm: Vm, op: Op, fidx: u64, proto_idx: u64, base: u32
                         .Arguments(agi) => {
                             let slen = vm.heap.arguments[agi.to_u64()].values.len()
                             for i in 0..slen {
-                                vm.heap.arrays[dai.to_u64()].elems.push(vm.heap.arguments[agi.to_u64()].values[i])
+                                let v = match vm.argument_at(sv, i) {
+                                    .Ok(x) => x
+                                    .Err(e) => { if !vm.unwind_exception(e, stop_depth) { return .Yield(.Throw(e)) }; return .Continue }
+                                }
+                                vm.heap.arrays[dai.to_u64()].elems.push(v)
                                 vm.heap.arrays[dai.to_u64()].length += 1
                             }
                         }

@@ -124,7 +124,7 @@ priv fn run_conformance_cli(kind: str, file: str) -> u8 needs { std.sys.Fs, std.
 }
 
 /// Runs browser commands (`open`, `shot`, `html`, `dump-layout`, `dump-rects`, `dump-display-list`, `eval`).
-priv fn run_browser_cli(cmd: vein_browser.CliCommand) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+priv fn run_browser_cli(cmd: vein_browser.CliCommand) -> u8 needs { vein_browser.LoadHost, std.sys.Stdio } {
     match cmd {
         .Open { url, config } => vein_browser.run_open_interactive(url, config)
         .Shot { url, out_path, config } => vein_browser.run_shot(url, out_path, config)

@@ -1,0 +1,119 @@
+/// What a window needs from a page: its height, a picture of any part of it, and what a click does.
+namespace vein_browser
+
+/// Height of everything a reader can scroll to, in CSS pixels; at least the window's height.
+pub fn BrowserPage.content_height(mut page: BrowserPage) -> f32 {
+    page.flush_layout()
+    let bottom = page.config.height.to_f32()
+    let todo: Vec<vein_layout.BoxId> = [page.layout.root]
+    while todo.len() > 0u64 {
+        let next: Option<vein_layout.BoxId> = try todo.pop()
+        let .Some(id) = next else { break }
+        let b = page.layout.boxes[id.raw.to_u64()]
+        let r = b.border_box()
+        // An empty box has nothing to scroll to.
+        if r.w > 0.0 && r.h > 0.0 { bottom = std.f32.max(bottom, r.y + r.h) }
+        // What a clipping box hides does not make the page longer.
+        if b.overflow_clip && b.parent is .Some(_) { continue }
+        for i in 0u64..b.children.len() { todo.push(b.children[i]) }
+    }
+    std.f32.min(std.f32.ceil(bottom), 1.0e7)
+}
+
+/// The page's drawing commands. They stay valid until the page changes, so scrolling can reuse them.
+pub fn BrowserPage.display_list(mut page: BrowserPage) -> vein_render.DisplayList {
+    page.flush_layout()
+    vein_render.build_display_list(page.dom, page.layout, page.config.ahem)
+}
+
+/// Paints the part of the page that starts at `scroll_y` into `width`×`height` device pixels,
+/// `scale` of them to a CSS pixel. `dl` comes from `display_list().scaled(scale)`.
+pub fn BrowserPage.paint_view(
+    page: BrowserPage,
+    dl: vein_render.DisplayList,
+    width: u32,
+    height: u32,
+    scroll_y: f32,
+    scale: f32,
+) -> vein_render.Framebuffer {
+    let fb = vein_render.Framebuffer.new(width, height, page_bg_color(page.config))
+    vein_render.rasterize_with(dl, mut fb, page.layout.assets, std.f32.round(scroll_y * scale))
+    fb
+}
+
+/// Changes the size the page is laid out for, and tells its scripts.
+pub fn BrowserPage.resize(mut page: BrowserPage, width: u32, height: u32) {
+    if page.config.width == width && page.config.height == height { return }
+    page.config.width = width
+    page.config.height = height
+    page.bridge.viewport_w = width
+    page.bridge.viewport_h = height
+    page.dirty_style = true
+    if page.vm_ready && !page.scripts_halted {
+        if run_script_src(mut page, "window.dispatchEvent(new Event('resize'));", false) is .Err(e) {
+            page.script_failed(e)
+        }
+        drain_page_event_loop(mut page)
+    }
+    page.flush_layout()
+}
+
+pub fn BrowserPage.title(page: BrowserPage) -> str {
+    let titles = page.dom.get_elements_by_tag_name("title")
+    if titles.len() == 0u64 { return "" }
+    page.dom.text_content(titles[0]).trim()
+}
+
+/// Where the link at `(x, y)` leads, or `.None` when there is none. `y` counts from the page's top.
+pub fn BrowserPage.link_at(mut page: BrowserPage, dl: vein_render.DisplayList, x: f32, y: f32) -> Option<str> {
+    let .Some(raw) = vein_render.hit_test(dl, x, y) else { return .None }
+    page.link_around(vein_dom.NodeId.new(raw))
+}
+
+priv fn BrowserPage.link_around(page: BrowserPage, from: vein_dom.NodeId) -> Option<str> {
+    let cur = from
+    for _ in 0u32..10_000u32 {
+        if page.dom.is_element(cur) && vein_core.ascii_eq_ignore_case(page.dom.tag_name(cur) ?? "", "a") {
+            if page.dom.get_attr(cur, "href") is .Some(href) {
+                return .Some(resolve_subresource_url(page.url, own_page_str(href).trim()))
+            }
+        }
+        let .Some(up) = page.dom.parent(cur) else { break }
+        cur = up
+    }
+    .None
+}
+
+/// Clicks the element at `(x, y)`: runs the page's click handlers and returns the address to open, if any.
+pub fn BrowserPage.click(mut page: BrowserPage, dl: vein_render.DisplayList, x: f32, y: f32) -> Option<str> {
+    let .Some(raw) = vein_render.hit_test(dl, x, y) else { return .None }
+    let node = vein_dom.NodeId.new(raw)
+    let link = page.link_around(node)
+    if !page.config.no_js && page.vm_ready && !page.scripts_halted {
+        let obj = page.bridge.wrap_node_in(mut page.vm, page.dom, node)
+        page.vm.set_global("__vein_clicked", vein_js_vm.JsValue.from_obj(obj))
+        match run_script_src(mut page, "__vein_click(__vein_clicked)", false) {
+            .Ok(kept) => {
+                // The page called `preventDefault()`: the click was its own business.
+                if page.vm.to_utf8(kept) == "false" { link = .None }
+            }
+            .Err(e) => page.script_failed(e)
+        }
+        drain_page_event_loop(mut page)
+        page.flush_layout()
+        if page.take_navigation() is .Some(url) { return .Some(url) }
+    }
+    if link is .Some(url) && vein_core.ascii_lower(url).starts_with("javascript:") { return .None }
+    link
+}
+
+/// The address a script asked for with `location.href = …` or `location.assign(…)`, once.
+pub fn BrowserPage.take_navigation(mut page: BrowserPage) -> Option<str> {
+    if !page.vm_ready { return .None }
+    let wanted = page.vm.get_global("__vein_navigate")
+    if wanted.is_undefined() { return .None }
+    let url = page.vm.to_utf8(wanted)
+    page.vm.set_global("__vein_navigate", vein_js_vm.JsValue.undefined())
+    if url == "" { return .None }
+    .Some(resolve_subresource_url(page.url, url))
+}

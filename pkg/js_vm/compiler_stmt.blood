@@ -674,11 +674,30 @@ priv fn compile_stmt_labeled(
                 .With { object, body } => (object, body)
                 _ => (vein_js_ast.ExprId { raw: 0 }, sid)
             }
+            enter_scope(mut c)
             let mark = reg_mark(c)
             let tmp = alloc_reg(mut c)?
             compile_expr(mut c, mut vm, obj_e, tmp)?
+            // `null` and `undefined` throw here; other primitives are wrapped by the original `Object`.
+            let nullish_j = emit_jump(mut c, .JumpIfNullish { cond: tmp, target: 0 })
+            let ok_j = emit_jump(mut c, .Jump { target: 0 })
+            patch_jump_here(mut c, nullish_j)
+            let _ = emit(mut c, .GetElem { dst: tmp, obj: tmp, key: tmp })
+            patch_jump_here(mut c, ok_j)
+            let ctor_r = alloc_reg(mut c)?
+            let arg_r = alloc_reg(mut c)?
+            let ctor_idx = add_const(mut c, ext_get_intrinsic(mut vm, "Object"))
+            let _ = emit(mut c, .LoadConst { dst: ctor_r, idx: ctor_idx })
+            let _ = emit(mut c, .Move { dst: arg_r, src: tmp })
+            let _ = emit(mut c, .Call { dst: tmp, callee: ctor_r, arg_base: arg_r, argc: 1 })
             free_to(mut c, mark)
+            // A name no script can spell, unique so that nested functions capture the right object.
+            let with_atom = vm.atoms.intern("%with${c.with_atoms.len()}")
+            let obj_r = declare_local(mut c, with_atom, .Const, true)?
+            let _ = emit(mut c, .Move { dst: obj_r, src: tmp })
+            c.with_atoms.push(with_atom)
             compile_stmt(mut c, mut vm, body, track_completion)?
+            exit_scope(mut c)
         }
         20 => compile_labeled_stmt(mut c, mut vm, sid, track_completion)?
         21 => {

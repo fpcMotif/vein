@@ -681,6 +681,11 @@ priv fn ext_get_elem_checked(mut vm: Vm, obj: JsValue, idx: u64) -> Result<JsVal
                 .Ok(JS_UNDEFINED)
             }
         }
+        .Arguments(agi) => {
+            if vm.heap.listed_argument(agi, idx) is .Some(v) { return .Ok(v) }
+            let atom = vm.atoms.intern("$idx")
+            vm.get_prop_checked(obj, oid, atom)
+        }
         .Proxy(pxi) => {
             let kstr = vm.alloc_string("$idx")
             proxy_get(mut vm, pxi, JsValue.from_str(kstr), obj)

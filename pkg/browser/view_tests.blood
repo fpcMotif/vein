@@ -1,0 +1,151 @@
+/// What pages may load, what clicks do, and what a window shows.
+namespace vein_browser
+
+priv fn small_page(html: str) -> BrowserPage {
+    let cfg = BrowserConfig.default()
+    cfg.width = 400u32
+    cfg.height = 300u32
+    cfg.ahem = true
+    BrowserPage.from_html("https://vein.test/dir/page.html", html, cfg)
+}
+
+test "a web page cannot load or open local files" {
+    assert !may_load("https://a.test/", "file:///etc/passwd")
+    assert !may_load("http://a.test/", "/etc/passwd")
+    assert !may_load("data:text/html,x", "file:///etc/passwd")
+    assert !may_load("https://a.test/", "http://a.test/x.js")
+    assert may_load("https://a.test/", "https://b.test/x.js")
+    assert may_load("file:///site/index.html", "file:///site/a.css")
+
+    assert !may_open("https://a.test/", "file:///etc/passwd")
+    assert !may_open("http://a.test/", "javascript:alert(1)")
+    assert may_open("https://a.test/", "http://b.test/")
+    assert may_open("file:///a.html", "file:///b.html")
+}
+
+test "private addresses are recognised" {
+    assert is_private_target("http://localhost:3000/")
+    assert is_private_target("http://127.0.0.1/")
+    assert is_private_target("http://192.168.1.1/")
+    assert is_private_target("http://[::1]/")
+    assert !is_private_target("https://example.com/")
+}
+
+test "a web page's local script and stylesheet are refused and reported" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write("/secret.js", std.slice.to_vec<u8>("window.secret = 'stolen'"))?
+        let cookies = CookieJar.new()
+        let page = BrowserPage.load("data:text/html,<script src='file:///secret.js'></script><script>console.log('got ' + window.secret)</script>", BrowserConfig.default(), mut cookies)?
+        assert page.console_output().contains("got undefined")
+        assert page.problems.len() == 1u64
+    }
+}
+
+test "endless scripts and repeating timers stop" {
+    let cfg = BrowserConfig.default()
+    cfg.wait_ms = 20u64
+    let page = BrowserPage.from_html("https://vein.test/", "<p id=a>kept</p><script>while(true){}</script><script>a.textContent='late'</script>", cfg)
+    assert page.scripts_halted
+    assert page.dump_dom(false).contains("kept")
+
+    let ticking = BrowserPage.from_html("https://vein.test/", "<script>var n=0;setInterval(function(){n++},5);setTimeout(function(){console.log('n='+n)},16)</script>", cfg)
+    assert ticking.console_output().contains("n=3")
+}
+
+test "script errors are kept for the reader" {
+    let page = small_page("<script>nothingHere()</script><script>console.log('next runs')</script>")
+    assert page.problems.len() == 1u64
+    assert page.problems[0].contains("nothingHere")
+    assert page.console_output().contains("next runs")
+}
+
+test "very deep pages do not crash" {
+    let html = std.bytes.Bytes.new()
+    for _ in 0u32..20_000u32 { html.push_str("<div>") }
+    html.push_str("bottom")
+    let page = small_page(std.bytes.Bytes.into_str(move html) ?? "")
+    assert page.content_height() >= 300.0
+}
+
+test "text that is not UTF-8 is still shown" {
+    let latin: Vec<u8> = [99u8, 97u8, 102u8, 0xE9u8]
+    assert decode_text_body(latin.view_of(), "text/html") == "café"
+    assert decode_text_body(latin.view_of(), "text/html; charset=iso-8859-1") == "café"
+}
+
+test "a click runs handlers, and a cancelled link stays put" {
+    let page = small_page("<body style='margin:0'><a id=l href='next.html' style='display:block;height:20px'>x</a><a href='no.html' onclick='return false' style='display:block;height:20px'>x</a><div id=d style='height:20px'>x</div><script>document.getElementById('d').addEventListener('click',function(e){console.log(e.type+e.button);location.href='/go'})</script>")
+    let dl = page.display_list()
+    assert page.link_at(dl, 5.0, 10.0) == .Some("https://vein.test/dir/next.html")
+    assert page.click(dl, 5.0, 10.0) == .Some("https://vein.test/dir/next.html")
+    assert page.click(dl, 5.0, 30.0) is .None
+    assert page.click(dl, 5.0, 50.0) == .Some("https://vein.test/go")
+    assert page.console_output().contains("click0")
+    assert page.take_navigation() is .None
+}
+
+test "javascript: links open nothing" {
+    let page = small_page("<body style='margin:0'><a href='javascript:void(0)' style='display:block;height:20px'>x</a>")
+    let dl = page.display_list()
+    assert page.click(dl, 5.0, 10.0) is .None
+}
+
+test "scrolling and scale paint the right part of a long page" {
+    let page = small_page("<title> Long </title><body style='margin:0'><div style='height:500px;background:#f00'></div><div style='height:500px;background:#00f'></div>")
+    assert page.title() == "Long"
+    assert page.content_height() == 1000.0
+    let big = page.display_list().scaled(2.0)
+    let fb = page.paint_view(big, 800u32, 600u32, 350.0, 2.0)
+    assert fb.get_pixel(10u32, 299u32) == vein_core.Color.rgb(255u8, 0u8, 0u8)
+    assert fb.get_pixel(10u32, 300u32) == vein_core.Color.rgb(0u8, 0u8, 255u8)
+
+    page.config.full_page = true
+    let all = page.render_framebuffer()
+    assert all.height == 1000u32
+}
+
+test "resizing lays the page out again and tells its scripts" {
+    let page = small_page("<body style='margin:0'><div id=a style='height:10px'></div><script>addEventListener('resize',function(){console.log('w='+innerWidth+','+a.getBoundingClientRect().width)})</script>")
+    page.resize(500u32, 300u32)
+    assert page.console_output().contains("w=500,500")
+}
+
+test "WOFF2 data that is cut short is refused" {
+    let head: Vec<u8> = [0x77u8, 0x4Fu8, 0x46u8, 0x32u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 60u8, 0u8, 9u8]
+    assert unpack_web_font(head.clone()) is .None
+    let plain: Vec<u8> = [0u8, 1u8, 0u8, 0u8]
+    assert unpack_web_font(plain.clone()) == .Some(plain)
+}
+
+test "assigning to location asks to open the page, and scripts can still read it" {
+    let page = small_page("<script>console.log(location.pathname);location='other.html';console.log(typeof location)</script>")
+    assert page.console_output().contains("/dir/page.html")
+    assert page.console_output().contains("object")
+    assert page.take_navigation() == .Some("https://vein.test/dir/other.html")
+}
+
+test "br breaks the line and form fields show what they hold" {
+    let page = small_page("<body style='margin:0;font-size:10px;line-height:10px'><span id=a>one</span><br><span id=b>two</span><p><input id=i value=typed><input type=password value=abc><input type=hidden value=no><select><option>first<option selected>second</select>")
+    let rects = page.eval_js("a.getBoundingClientRect().top + ',' + b.getBoundingClientRect().top + ',' + b.getBoundingClientRect().left")
+    assert rects == .Ok("0,10,0")
+    let ink = page.dump_display_list()
+    assert ink.contains("\"typed\"") && ink.contains("\"•••\"") && ink.contains("\"second\"")
+    assert !ink.contains("\"first\"") && !ink.contains("\"no\"")
+}
+
+test "boxes and text share a line in order, and centred lines move as a whole" {
+    let page = small_page("<body style='margin:0;font-size:10px;line-height:10px'><div><b id=a style='display:inline-block;width:20px;height:10px;margin-left:5px'></b><span id=b>xx</span></div><div style='text-align:center'><b id=c style='display:inline-block;width:100px;height:10px'></b></div><div style='text-align:center'><a id=d href=x>xx</a></div>")
+    assert page.eval_js("[a,b,c,d].map(function(e){return e.getBoundingClientRect().left}).join()") == .Ok("5,25,150,190")
+    let dl = page.display_list()
+    assert page.link_at(dl, 195.0, 25.0) is .Some(_)
+    assert page.link_at(dl, 5.0, 25.0) is .None
+}
+
+test "plain text keeps its lines and is not read as HTML" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        let cookies = CookieJar.new()
+        let page = BrowserPage.load("data:text/plain,a <b>c</b>%0Ad", BrowserConfig.default(), mut cookies)?
+        assert page.dom.get_elements_by_tag_name("b").len() == 0u64
+        assert page.dom.text_content(page.dom.get_elements_by_tag_name("pre")[0]) == "a <b>c</b>\nd"
+    }
+}

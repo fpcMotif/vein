@@ -514,6 +514,28 @@ pub fn compute_styles(
                 }
             }
 
+            // `<img width height>` act as styles that any page rule overrides.
+            if dom.tag_name(nid) is .Some(tag) && vein_core.ascii_eq_ignore_case(tag, "img") {
+                for hint in ["width", "height"] {
+                    let raw = dom.get_attr(nid, hint) ?? ""
+                    let px: Option<u64> = try std.num.parse_u64(raw.trim())
+                    if px is .Some(n) && n <= 100_000 {
+                        let items = parse_declaration_list("$hint: ${n}px")
+                        for ii in 0..items.len() {
+                            if items[ii] is .Decl(d) {
+                                matched_decls.push(CascadeDecl {
+                                    origin_rank: cascade_origin_rank(StyleOrigin.UserAgent, false)
+                                    specificity: Specificity.new(0, 0, 0)
+                                    rule_order: next_order
+                                    decl_order: 0
+                                    decl: d.clone()
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+
             // Inline `style="..."` declarations
             if dom.inline_style(nid) is .Some(inline_v) {
                 let inline_str: str = std.text.from_utf8_slice(inline_v) ?? ""

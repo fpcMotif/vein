@@ -92,6 +92,13 @@ priv fn array_like_has(mut vm: Vm, v: JsValue, idx: u64) -> bool {
         return false
     }
     let atom = vm.atoms.intern("$idx")
+    let kind = vm.heap.objects[oid.raw.to_u64()].obj.kind
+    if kind is .Arguments(_) || kind is .TypedArray(_) {
+        return match vm.has_prop_checked(oid, atom) {
+            .Ok(b) => b
+            .Err(_) => false
+        }
+    }
     vm.has_prop(oid, atom)
 }
 

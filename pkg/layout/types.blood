@@ -69,6 +69,8 @@ pub struct TextFragment {
     pub font_size: f32
     pub baseline: f32
     pub node_id: Option<vein_dom.NodeId>
+    /// The text box it came from, whose style it is painted with.
+    pub owner: BoxId
 }
 
 /// A single laid-out line box containing one or more text fragments.
@@ -193,6 +195,8 @@ pub struct LayoutBox {
     pub opacity: f32
     pub rel_dx: f32
     pub rel_dy: f32
+    /// Index into `LayoutTree.assets.pictures` for an `<img>`.
+    pub picture: Option<u32>
 }
 
 /// Returns the padding box (`content_rect` outset by `padding`).
@@ -249,6 +253,7 @@ pub struct LayoutTree {
     pub viewport: vein_core.Size
     pub ahem: bool
     pub node_to_box: Map<u32, BoxId>
+    pub assets: vein_assets.PageAssets
 }
 
 /// Creates a new `LayoutTree` with an initial `Viewport` box at `BoxId(0)`.
@@ -279,6 +284,7 @@ pub fn LayoutTree.new(viewport: vein_core.Size, ahem: bool) -> LayoutTree {
         opacity: 1.0,
         rel_dx: 0.0,
         rel_dy: 0.0,
+        picture: .None,
     })
     LayoutTree {
         boxes: move boxes,
@@ -286,6 +292,7 @@ pub fn LayoutTree.new(viewport: vein_core.Size, ahem: bool) -> LayoutTree {
         viewport: viewport,
         ahem: ahem,
         node_to_box: Map.new(),
+        assets: vein_assets.PageAssets.empty(),
     }
 }
 
@@ -377,6 +384,7 @@ pub fn LayoutTree.alloc_box(
         opacity: op,
         rel_dx: 0.0,
         rel_dy: 0.0,
+        picture: .None,
     })
     if node_id is .Some(nid) {
         if !(tree.node_to_box.contains(nid.raw)) {

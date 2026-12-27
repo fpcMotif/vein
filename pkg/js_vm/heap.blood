@@ -345,6 +345,8 @@ pub struct Heap {
     pub next_gc_threshold: u64
     pub gc_count: u64
     pub gc_stress: bool
+    /// Set while compiling: constants of an unfinished function are not reachable from any root yet.
+    pub gc_paused: bool
     priv mark_worklist: Vec<JsValue>
 }
 
@@ -401,13 +403,14 @@ pub fn Heap.new() -> Heap {
         next_gc_threshold: DEFAULT_GC_THRESHOLD
         gc_count: 0
         gc_stress: false
+        gc_paused: false
         mark_worklist: Vec.with_capacity(256)
     }
 }
 
 @inline
 pub fn Heap.should_collect(h: Heap) -> bool {
-    h.gc_stress || h.alloc_bytes >= h.next_gc_threshold
+    !h.gc_paused && (h.gc_stress || h.alloc_bytes >= h.next_gc_threshold)
 }
 
 // ============================================================================
@@ -780,6 +783,16 @@ pub fn Heap.alloc_arguments(mut h: Heap, move values: Vec<JsValue>, proto: Optio
         i
     }
     h.alloc_obj(.Arguments(idx), proto)
+}
+
+/// The value `arguments[idx]` still keeps in its list. `None` once the index is out of range, deleted, or
+/// moved to an ordinary property by `Vm.unlist_argument`.
+pub fn Heap.listed_argument(h: Heap, agi: u32, idx: u64) -> Option<JsValue> {
+    let a = agi.to_u64()
+    if idx < h.arguments[a].values.len() && !h.arguments[a].values[idx].is_empty() {
+        return .Some(h.arguments[a].values[idx])
+    }
+    .None
 }
 
 /// Defines or updates an own accessor property (`get`/`set`) with `ATTR_ACCESSOR`.

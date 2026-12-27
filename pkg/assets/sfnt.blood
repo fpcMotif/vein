@@ -1,0 +1,452 @@
+/// TrueType (`glyf`) font reader for `.ttf` files and `.ttc` collections.
+///
+/// Font bytes can come from any website, so every read is bounds-checked and yields 0 past the end:
+/// a damaged font draws wrong or empty glyphs, and never traps. PostScript (`CFF`) outlines are refused.
+namespace vein_assets
+
+@derive(Copy)
+pub enum FontError {
+    NotAFont
+    NoTrueTypeOutlines
+}
+
+priv fn rd8(d: [u8], at: u64) -> u32 {
+    if at < d.len() { d[at].to_u32() } else { 0u32 }
+}
+
+priv fn rd16(d: [u8], at: u64) -> u32 {
+    (rd8(d, at) << 8u32) | rd8(d, at + 1u64)
+}
+
+priv fn rd16s(d: [u8], at: u64) -> i32 {
+    let v = rd16(d, at).to_i32()
+    if v >= 32768i32 { v - 65536i32 } else { v }
+}
+
+priv fn rd32(d: [u8], at: u64) -> u64 {
+    (rd16(d, at).to_u64() << 16u64) | rd16(d, at + 2u64).to_u64()
+}
+
+/// One font face, ready to look up and outline glyphs.
+pub struct Font {
+    data: Vec<u8>
+    glyf: u64
+    loca: u64
+    hmtx: u64
+    cmap: u64
+    cmap_format: u32
+    long_loca: bool
+    pub glyph_count: u32
+    h_metrics: u32
+    units_per_em: f32
+    /// Fractions of the font size; `descent` is positive downwards.
+    pub ascent: f32
+    pub descent: f32
+    pub line_gap: f32
+    pub weight: u16
+    pub italic: bool
+    ascii: [u32; 128]
+}
+
+/// Number of faces in the file: 1, unless it is a `.ttc` collection.
+pub fn face_count(data: [u8]) -> u32 {
+    if rd32(data, 0u64) == 0x74746366u64 { std.num.min(rd32(data, 8u64), 64u64).to_u32() } else { 1u32 }
+}
+
+priv fn face_offset(data: [u8], index: u32) -> u64 {
+    if rd32(data, 0u64) == 0x74746366u64 { rd32(data, 12u64 + index.to_u64() * 4u64) } else { 0u64 }
+}
+
+/// Offset of a table named by its four-byte tag, or 0.
+priv fn table_at(data: [u8], base: u64, tag: u64) -> u64 {
+    let n = rd16(data, base + 4u64).to_u64()
+    for i in 0u64..n {
+        let rec = base + 12u64 + i * 16u64
+        if rd32(data, rec) == tag {
+            return rd32(data, rec + 8u64)
+        }
+    }
+    0u64
+}
+
+/// `(weight, italic)` of face `index`, read without loading the whole face.
+pub fn face_style(data: [u8], index: u32) -> (u16, bool) {
+    let os2 = table_at(data, face_offset(data, index), 0x4F532F32u64)
+    let head = table_at(data, face_offset(data, index), 0x68656164u64)
+    let mac = if head > 0u64 { rd16(data, head + 44u64) } else { 0u32 }
+    if os2 == 0u64 {
+        return (if (mac & 1u32) != 0u32 { 700u16 } else { 400u16 }, (mac & 2u32) != 0u32)
+    }
+    let w = rd16(data, os2 + 4u64)
+    let fs = rd16(data, os2 + 62u64)
+    (std.num.clamp(w, 1u32, 1000u32).to_u16(), (fs & 0x201u32) != 0u32 || (mac & 2u32) != 0u32)
+}
+
+/// Parses face `index` of `data`.
+pub fn Font.parse(move data: Vec<u8>, index: u32) -> Font fails { FontError } {
+    let base = face_offset(data, index)
+    let magic = rd32(data, base)
+    if magic == 0x4F54544Fu64 { fail .NoTrueTypeOutlines }
+    if magic != 0x00010000u64 && magic != 0x74727565u64 { fail .NotAFont }
+
+    let head = table_at(data, base, 0x68656164u64)
+    let maxp = table_at(data, base, 0x6D617870u64)
+    let hhea = table_at(data, base, 0x68686561u64)
+    let hmtx = table_at(data, base, 0x686D7478u64)
+    let cmap = table_at(data, base, 0x636D6170u64)
+    let loca = table_at(data, base, 0x6C6F6361u64)
+    let glyf = table_at(data, base, 0x676C7966u64)
+    if head == 0u64 || maxp == 0u64 || hhea == 0u64 || hmtx == 0u64 || cmap == 0u64 { fail .NotAFont }
+    if loca == 0u64 || glyf == 0u64 { fail .NoTrueTypeOutlines }
+
+    let upm = rd16(data, head + 18u64)
+    if upm < 16u32 || upm > 16384u32 { fail .NotAFont }
+    let em = upm.to_f32()
+    let asc = rd16s(data, hhea + 4u64).to_f32() / em
+    let desc = 0.0 - rd16s(data, hhea + 6u64).to_f32() / em
+    let gap = rd16s(data, hhea + 8u64).to_f32() / em
+    let style = face_style(data, index)
+    let (sub, format) = pick_cmap(data, cmap)
+    if format == 0u32 { fail .NotAFont }
+
+    let font = Font {
+        glyf, loca, hmtx
+        cmap: sub
+        cmap_format: format
+        long_loca: rd16(data, head + 50u64) != 0u32
+        glyph_count: rd16(data, maxp + 4u64)
+        h_metrics: rd16(data, hhea + 34u64)
+        units_per_em: em
+        ascent: if asc > 0.0 && asc < 4.0 { asc } else { 0.8 }
+        descent: if desc >= 0.0 && desc < 4.0 { desc } else { 0.2 }
+        line_gap: if gap >= 0.0 && gap < 4.0 { gap } else { 0.0 }
+        weight: style.0
+        italic: style.1
+        ascii: [0u32; 128]
+        data: move data
+    }
+    for c in 0u64..128u64 {
+        font.ascii[c] = lookup_cmap(font, c.to_u32())
+    }
+    font
+}
+
+/// Best Unicode subtable: full-range format 12 first, then the 16-bit format 4.
+priv fn pick_cmap(d: [u8], cmap: u64) -> (u64, u32) {
+    let n = rd16(d, cmap + 2u64).to_u64()
+    let best: (u64, u32) = (0u64, 0u32)
+    for i in 0u64..n {
+        let rec = cmap + 4u64 + i * 8u64
+        let platform = rd16(d, rec)
+        let encoding = rd16(d, rec + 2u64)
+        if platform != 0u32 && !(platform == 3u32 && (encoding == 1u32 || encoding == 10u32)) { continue }
+        let sub = cmap + rd32(d, rec + 4u64)
+        let format = rd16(d, sub)
+        if (format == 12u32 || format == 4u32) && format > best.1 {
+            best = (sub, format)
+        }
+    }
+    best
+}
+
+/// Glyph index for a Unicode code point; 0 when the font lacks it.
+@inline
+pub fn Font.glyph(font: Font, cp: u32) -> u32 {
+    if cp < 128u32 { font.ascii[cp.to_u64()] } else { lookup_cmap(font, cp) }
+}
+
+priv fn lookup_cmap(font: Font, cp: u32) -> u32 {
+    let d: [u8] = font.data
+    let sub = font.cmap
+    let gid = if font.cmap_format == 12u32 {
+        let lo: u64 = 0u64
+        let hi = rd32(d, sub + 12u64)
+        let found: u64 = 0u64
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            let rec = sub + 16u64 + mid * 12u64
+            let first = rd32(d, rec)
+            if cp.to_u64() < first {
+                hi = mid
+            } else if cp.to_u64() > rd32(d, rec + 4u64) {
+                lo = mid + 1u64
+            } else {
+                found = rd32(d, rec + 8u64) + (cp.to_u64() - first)
+                break
+            }
+        }
+        found
+    } else {
+        if cp > 0xFFFFu32 { return 0u32 }
+        let segs = (rd16(d, sub + 6u64) / 2u32).to_u64()
+        let ends = sub + 14u64
+        let starts = ends + segs * 2u64 + 2u64
+        let lo: u64 = 0u64
+        let hi = segs
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            if rd16(d, ends + mid * 2u64) < cp { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo >= segs || rd16(d, starts + lo * 2u64) > cp { return 0u32 }
+        let delta = rd16(d, starts + segs * 2u64 + lo * 2u64)
+        let range_at = starts + segs * 4u64 + lo * 2u64
+        let range = rd16(d, range_at)
+        if range == 0u32 {
+            ((cp + delta) & 0xFFFFu32).to_u64()
+        } else {
+            let g = rd16(d, range_at + range.to_u64() + (cp - rd16(d, starts + lo * 2u64)).to_u64() * 2u64)
+            if g == 0u32 { 0u64 } else { ((g + delta) & 0xFFFFu32).to_u64() }
+        }
+    }
+    if gid < font.glyph_count.to_u64() { gid.to_u32() } else { 0u32 }
+}
+
+/// Horizontal advance as a fraction of the font size.
+pub fn Font.advance(font: Font, gid: u32) -> f32 {
+    if font.h_metrics == 0u32 { return 0.0 }
+    let i = std.num.min(gid, font.h_metrics - 1u32).to_u64()
+    rd16(font.data, font.hmtx + i * 4u64).to_f32() / font.units_per_em
+}
+
+/// Receives outline segments in font units scaled by the transform given to `Font.outline`.
+pub struct Outline {
+    /// Flattened segments as `x0, y0, x1, y1`, y pointing down, baseline at 0.
+    pub segs: Vec<f32>
+}
+
+@derive(Copy)
+priv struct Affine {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    e: f32
+    f: f32
+}
+
+/// Outlines `gid` at `size` pixels per em. `slant` leans it right, for fonts without an italic.
+pub fn Font.outline(font: Font, gid: u32, size: f32, slant: f32) -> Outline {
+    let out = Outline { segs: [] }
+    let s = size / font.units_per_em
+    add_glyph(font, gid, Affine { a: s, b: 0.0, c: s * slant, d: s, e: 0.0, f: 0.0 }, 0u32, mut out)
+    out
+}
+
+/// Segments after which a hostile glyph stops growing.
+priv const MAX_SEGMENTS: u64 = 400_000u64
+
+priv fn add_glyph(font: Font, gid: u32, m: Affine, depth: u32, mut out: Outline) {
+    if gid >= font.glyph_count || depth > 6u32 || out.segs.len() > MAX_SEGMENTS * 4u64 { return }
+    let d: [u8] = font.data
+    let g = gid.to_u64()
+    let start: u64 = if font.long_loca { rd32(d, font.loca + g * 4u64) } else { rd16(d, font.loca + g * 2u64).to_u64() * 2u64 }
+    let end: u64 = if font.long_loca { rd32(d, font.loca + g * 4u64 + 4u64) } else { rd16(d, font.loca + g * 2u64 + 2u64).to_u64() * 2u64 }
+    if end <= start { return }
+    let at = font.glyf + start
+    let contours = rd16s(d, at)
+    if contours >= 0i32 {
+        add_simple(d, at, contours.to_u64(), m, mut out)
+    } else {
+        add_composite(font, at + 10u64, m, depth, mut out)
+    }
+}
+
+priv fn add_composite(font: Font, first: u64, m: Affine, depth: u32, mut out: Outline) {
+    let d: [u8] = font.data
+    let p = first
+    for _ in 0u32..64u32 {
+        let flags = rd16(d, p)
+        let child = rd16(d, p + 2u64)
+        p += 4u64
+        let dx: f32 = 0.0
+        let dy: f32 = 0.0
+        let as_xy = (flags & 2u32) != 0u32
+        if (flags & 1u32) != 0u32 {
+            if as_xy { dx = rd16s(d, p).to_f32(); dy = rd16s(d, p + 2u64).to_f32() }
+            p += 4u64
+        } else {
+            if as_xy { dx = signed8(rd8(d, p)); dy = signed8(rd8(d, p + 1u64)) }
+            p += 2u64
+        }
+        let a: f32 = 1.0
+        let b: f32 = 0.0
+        let c: f32 = 0.0
+        let e: f32 = 1.0
+        if (flags & 8u32) != 0u32 {
+            a = rd16s(d, p).to_f32() / 16384.0
+            e = a
+            p += 2u64
+        } else if (flags & 0x40u32) != 0u32 {
+            a = rd16s(d, p).to_f32() / 16384.0
+            e = rd16s(d, p + 2u64).to_f32() / 16384.0
+            p += 4u64
+        } else if (flags & 0x80u32) != 0u32 {
+            a = rd16s(d, p).to_f32() / 16384.0
+            b = rd16s(d, p + 2u64).to_f32() / 16384.0
+            c = rd16s(d, p + 4u64).to_f32() / 16384.0
+            e = rd16s(d, p + 6u64).to_f32() / 16384.0
+            p += 8u64
+        }
+        let next = Affine {
+            a: m.a * a + m.c * b
+            b: m.b * a + m.d * b
+            c: m.a * c + m.c * e
+            d: m.b * c + m.d * e
+            e: m.a * dx + m.c * dy + m.e
+            f: m.b * dx + m.d * dy + m.f
+        }
+        add_glyph(font, child, next, depth + 1u32, mut out)
+        if (flags & 0x20u32) == 0u32 { return }
+    }
+}
+
+priv fn signed8(v: u32) -> f32 {
+    if v >= 128u32 { v.to_f32() - 256.0 } else { v.to_f32() }
+}
+
+priv fn add_simple(d: [u8], at: u64, contours: u64, m: Affine, mut out: Outline) {
+    if contours == 0u64 { return }
+    let ends = at + 10u64
+    let n = rd16(d, ends + contours * 2u64 - 2u64).to_u64() + 1u64
+    let p = ends + contours * 2u64
+    p += 2u64 + rd16(d, p).to_u64()
+    if p + n / 128u64 > d.len() { return }
+
+    let flags: Vec<u8> = Vec.with_capacity(n)
+    while flags.len() < n {
+        let f = rd8(d, p)
+        p += 1u64
+        flags.push(f.to_u8())
+        if (f & 8u32) != 0u32 {
+            let reps = rd8(d, p).to_u64()
+            p += 1u64
+            for _ in 0u64..reps {
+                if flags.len() < n { flags.push(f.to_u8()) }
+            }
+        }
+    }
+    let xs = read_coords(d, mut p, flags, 2u32, 16u32)
+    let ys = read_coords(d, mut p, flags, 4u32, 32u32)
+
+    let first: u64 = 0u64
+    for ci in 0u64..contours {
+        let last = rd16(d, ends + ci * 2u64).to_u64()
+        if last >= n || last < first { return }
+        add_contour(flags, xs, ys, first, last, m, mut out)
+        first = last + 1u64
+    }
+}
+
+priv fn read_coords(d: [u8], mut p: u64, flags: Vec<u8>, short_bit: u32, same_bit: u32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(flags.len())
+    let v: i32 = 0i32
+    for i in 0u64..flags.len() {
+        let f = flags[i].to_u32()
+        if (f & short_bit) != 0u32 {
+            let step = rd8(d, p).to_i32()
+            p += 1u64
+            v = if (f & same_bit) != 0u32 { v + step } else { v - step }
+        } else if (f & same_bit) == 0u32 {
+            v += rd16s(d, p)
+            p += 2u64
+        }
+        out.push(v.to_f32())
+    }
+    out
+}
+
+@derive(Copy)
+priv struct CurvePoint {
+    x: f32
+    y: f32
+    on: bool
+}
+
+/// Walks one closed contour of on-curve points and quadratic control points.
+priv fn add_contour(flags: Vec<u8>, xs: Vec<f32>, ys: Vec<f32>, first: u64, last: u64, m: Affine, mut out: Outline) {
+    let n = last - first + 1u64
+    if n < 2u64 { return }
+    let pts: Vec<CurvePoint> = Vec.with_capacity(n)
+    for k in first..last + 1u64 {
+        pts.push(CurvePoint {
+            x: m.a * xs[k] + m.c * ys[k] + m.e
+            // Fonts point y up; pixels point it down.
+            y: 0.0 - (m.b * xs[k] + m.d * ys[k] + m.f)
+            on: (flags[k].to_u32() & 1u32) != 0u32
+        })
+    }
+
+    // Start on a curve point, or half-way between two control points when there is none.
+    let begin: u64 = for i in 0u64..n {
+        if pts[i].on { break i }
+    } else {
+        n
+    }
+    let all_off = begin == n
+    let base = if all_off { 0u64 } else { begin }
+    let sx = if all_off { (pts[n - 1u64].x + pts[0u64].x) * 0.5 } else { pts[base].x }
+    let sy = if all_off { (pts[n - 1u64].y + pts[0u64].y) * 0.5 } else { pts[base].y }
+    let cx = sx
+    let cy = sy
+    let i: u64 = if all_off { 0u64 } else { 1u64 }
+    let stop: u64 = if all_off { n } else { n + 1u64 }
+    while i < stop {
+        let k = base + i
+        if pts[k % n].on {
+            let x = pts[k % n].x
+            let y = pts[k % n].y
+            push_line(cx, cy, x, y, mut out)
+            cx = x
+            cy = y
+        } else {
+            let qx = pts[k % n].x
+            let qy = pts[k % n].y
+            let end_x = sx
+            let end_y = sy
+            if i + 1u64 < stop || !all_off {
+                if pts[(k + 1u64) % n].on {
+                    end_x = pts[(k + 1u64) % n].x
+                    end_y = pts[(k + 1u64) % n].y
+                    i += 1u64
+                } else {
+                    end_x = (qx + pts[(k + 1u64) % n].x) * 0.5
+                    end_y = (qy + pts[(k + 1u64) % n].y) * 0.5
+                }
+            }
+            push_quad(cx, cy, qx, qy, end_x, end_y, mut out)
+            cx = end_x
+            cy = end_y
+        }
+        i += 1u64
+    }
+    push_line(cx, cy, sx, sy, mut out)
+}
+
+@inline
+priv fn push_line(x0: f32, y0: f32, x1: f32, y1: f32, mut out: Outline) {
+    if y0 == y1 { return }
+    out.segs.push(x0)
+    out.segs.push(y0)
+    out.segs.push(x1)
+    out.segs.push(y1)
+}
+
+/// Splits a quadratic into lines that stay within about a tenth of a pixel of it.
+priv fn push_quad(x0: f32, y0: f32, qx: f32, qy: f32, x1: f32, y1: f32, mut out: Outline) {
+    let ddx = x0 - qx * 2.0 + x1
+    let ddy = y0 - qy * 2.0 + y1
+    let bend = std.f32.abs(ddx) + std.f32.abs(ddy)
+    let steps = std.f32.clamp(std.f32.ceil(std.f32.sqrt(bend * 2.5)), 1.0, 32.0)
+    let n = steps.to_u32()
+    let ax = x0
+    let ay = y0
+    for i in 1u32..n + 1u32 {
+        let t = i.to_f32() / steps
+        let u = 1.0 - t
+        let bx = u * u * x0 + 2.0 * u * t * qx + t * t * x1
+        let by = u * u * y0 + 2.0 * u * t * qy + t * t * y1
+        push_line(ax, ay, bx, by, mut out)
+        ax = bx
+        ay = by
+    }
+}

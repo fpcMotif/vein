@@ -1,0 +1,149 @@
+/// The window's contents: a toolbar, an address field, the page's picture and a status line.
+namespace vein_window
+
+pub enum Msg {
+    Back
+    Forward
+    Reload
+    Go
+    FocusAddress
+    Address { change: ui.FieldChange }
+    Click { x: f32, y: f32 }
+    Hover { x: f32, y: f32 }
+    /// Scrolls by this many CSS pixels.
+    Scroll { by: f32 }
+    /// Scrolls by this share of the window's height.
+    ScrollPage { by: f32 }
+    ScrollTo { top: bool }
+    Quit
+}
+
+/// What the main loop has to do next. Drawing code cannot load pages, so it only asks.
+@derive(Eq, Show)
+pub enum Task {
+    Open { url: str }
+    Back
+    Forward
+    Reload
+    Click { x: f32, y: f32 }
+    Hover { x: f32, y: f32 }
+}
+
+pub struct Shown {
+    pub address: ui.TextField = ui.TextField {}
+    pub status: str = ""
+    pub picture: ui.ImageId = ui.ImageId.none()
+    pub can_back: bool = false
+    pub can_forward: bool = false
+    pub loading: bool = false
+    pub scroll_y: f32 = 0.0
+    pub view_w: f32 = 0.0
+    pub view_h: f32 = 0.0
+    pub content_h: f32 = 0.0
+    pub tasks: Vec<Task> = []
+}
+
+pub const TOOLBAR_H: f32 = 44.0
+pub const STATUS_H: f32 = 22.0
+
+pub fn Shown.scroll_to(mut s: Shown, y: f32) {
+    let end = std.f32.max(s.content_h - s.view_h, 0.0)
+    s.scroll_y = std.f32.clamp(y, 0.0, end)
+}
+
+/// Turns what a person typed into an address: `example.com` gets `https://`, a path stays a path.
+pub fn typed_address(text: str) -> str {
+    let t = text.trim()
+    if t == "" || t.contains("://") || t.starts_with("data:") || t.starts_with("/") || t.starts_with("./") || t.starts_with("../") {
+        return t
+    }
+    // Servers on this computer rarely speak HTTPS.
+    if t.starts_with("localhost") || t.starts_with("127.") || t.starts_with("[::1]") { return "http://$t" }
+    "https://$t"
+}
+
+pub fn draw(s: Shown, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let cmd = ui.Mods { cmd: true }
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'l' }, cmd, .FocusAddress)
+        v.key(ui.KeyIn.Char { ch: 'r' }, cmd, .Reload)
+        v.key(ui.KeyIn.Char { ch: '[' }, cmd, .Back)
+        v.key(ui.KeyIn.Char { ch: ']' }, cmd, .Forward)
+        v.key(ui.KeyIn.Char { ch: 'q' }, cmd, .Quit)
+        v.key(ui.KeyIn.Char { ch: 'w' }, cmd, .Quit)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Go)
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Scroll { by: -40.0 })
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Scroll { by: 40.0 })
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, .ScrollPage { by: -0.9 })
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, .ScrollPage { by: 0.9 })
+        v.key(ui.KeyIn.Up, cmd, .ScrollTo { top: true })
+        v.key(ui.KeyIn.Down, cmd, .ScrollTo { top: false })
+
+        let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(8.0, 5.0) })
+        v.row("bar", ui.Box { h: .Fixed { pt: TOOLBAR_H }, gap: 6.0, align: .Center, style: bar }) { mut v =>
+            tool(mut v, "back", "Back", "‹", s.can_back, .Back)
+            tool(mut v, "forward", "Forward", "›", s.can_forward, .Forward)
+            tool(mut v, "reload", "Reload", "↻", true, .Reload)
+            let field = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text), radius: 7.0, border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(10.0, 6.0) })
+            v.text_field("address", "Address", s.address, ui.FieldSpec { style: field }) { move change => Msg.Address { change: move change } }
+        }
+        v.stack("page", ui.Box { h: .Fill }) { mut v =>
+            v.image("picture", ui.Size { w: s.view_w, h: s.view_h }, s.picture)
+        }
+        v.on_input() { move e => page_input(e) }
+        let line = v.style(ui.Style { bg: .Some(t.surface), color: .Some(t.muted), font: ui.Font { size_pt: 11.0 }, pad: ui.Insets.xy(10.0, 3.0) })
+        v.text_box("status", if s.loading { "Loading…" } else { s.status }, .Fill, .Fixed { pt: STATUS_H }, line)
+    }
+}
+
+priv fn tool(mut v: ui.View<Msg>, key: str, label: str, sign: str, on: bool, move msg: Msg) {
+    let t = ui.Theme.light()
+    let look = v.style(ui.Style {
+        color: .Some(if on { t.text } else { t.subtle })
+        radius: 6.0
+        hover_bg: if on { .Some(t.border) } else { .None }
+        font: ui.Font { size_pt: 18.0, align: ui.TextAlign.Center }
+    })
+    v.button_box(key, sign, .Fixed { pt: 32.0 }, .Fixed { pt: 30.0 }, look, move msg)
+    v.describe_click_label(label)
+}
+
+priv fn page_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = e.x
+    let y = e.y
+    match e.kind {
+        // Letting go outside the page takes a click back.
+        .Up { button: .Left } => if x >= 0.0 && y >= 0.0 && x < e.rect.w && y < e.rect.h { .Send(.Click { x, y }) } else { .Take }
+        .Move => .Send(.Hover { x, y })
+        // Enter opens the typed address only while the address field has the keyboard.
+        .Key { key: .Enter, .. } => .Take
+        .Wheel { dy, .. } => .Send(.Scroll { by: dy })
+        .Down { .. } => .Take
+        _ => .Pass
+    }
+}
+
+pub fn on(mut s: Shown, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Back => if s.can_back { s.tasks.push(.Back) }
+        .Forward => if s.can_forward { s.tasks.push(.Forward) }
+        .Reload => s.tasks.push(.Reload)
+        .Go => {
+            let url = typed_address(s.address.value)
+            if url != "" { s.tasks.push(.Open { url }) }
+        }
+        .FocusAddress => {
+            s.address.select_all()
+            cmds.focus(ui.key("root").child("bar").child("address"))
+        }
+        .Address { change } => { let _ = s.address.apply_change(change) }
+        .Click { x, y } => s.tasks.push(.Click { x, y })
+        .Hover { x, y } => s.tasks.push(.Hover { x, y })
+        .Scroll { by } => s.scroll_to(s.scroll_y + by)
+        .ScrollPage { by } => s.scroll_to(s.scroll_y + by * s.view_h)
+        .ScrollTo { top } => s.scroll_to(if top { 0.0 } else { s.content_h })
+        .Quit => cmds.quit()
+    }
+    move cmds
+}

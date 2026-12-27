@@ -1,0 +1,236 @@
+/// `vein-window [URL]`: Vein in a window of its own.
+namespace vein_window
+
+/// The open page with everything needed to show it again quickly.
+pub struct Tab {
+    /// Empty until the first page opens, then exactly one: a list because an `Option` cannot be changed in place.
+    page: Vec<vein_browser.BrowserPage> = []
+    /// The page's drawing in CSS pixels, for finding what is under the pointer.
+    hits: vein_render.DisplayList = vein_render.DisplayList { items: [] }
+    /// The same drawing in device pixels.
+    ink: vein_render.DisplayList = vein_render.DisplayList { items: [] }
+    cookies: vein_browser.CookieJar
+    config: vein_browser.BrowserConfig
+    visited: Vec<str> = []
+    at: u64 = 0u64
+    scale: f32 = 1.0
+    width: f32 = 0.0
+    height: f32 = 0.0
+    /// The picture on screen no longer matches the page.
+    stale: bool = true
+}
+
+pub fn Tab.new(move config: vein_browser.BrowserConfig) -> Tab {
+    Tab { cookies: vein_browser.CookieJar.new(), config: move config }
+}
+
+pub fn Tab.address(t: Tab) -> str { if t.at < t.visited.len() { t.visited[t.at].clone() } else { "" } }
+
+/// Loads `url`. On failure the old page stays and the status line says why.
+priv fn Tab.show(mut t: Tab, mut s: Shown, url: str) -> bool needs { vein_browser.LoadHost } {
+    match vein_browser.open_page(url, t.config, mut t.cookies) {
+        .Ok(page) => {
+            t.page = [move page]
+            t.page_changed(mut s)
+            s.scroll_y = 0.0
+            true
+        }
+        .Err(why) => {
+            s.status = why
+            false
+        }
+    }
+}
+
+/// Opens a new address and forgets the pages that "forward" would have led to.
+pub fn Tab.open(mut t: Tab, mut s: Shown, url: str) needs { vein_browser.LoadHost } {
+    if !t.show(mut s, url) { return }
+    if t.visited.len() > 0u64 { t.visited.truncate(t.at + 1u64) }
+    let shown = if t.page.len() > 0u64 { t.page[0].url.clone() } else { url.clone() }
+    t.visited.push(move shown)
+    t.at = t.visited.len() - 1u64
+    t.sync(mut s)
+}
+
+/// Goes to another page of this tab's history.
+priv fn Tab.visit(mut t: Tab, mut s: Shown, at: u64) needs { vein_browser.LoadHost } {
+    if at >= t.visited.len() { return }
+    let url = t.visited[at].clone()
+    if t.show(mut s, url) { t.at = at }
+    t.sync(mut s)
+}
+
+priv fn Tab.sync(t: Tab, mut s: Shown) {
+    s.address.value = t.address()
+    s.address.select_all()
+    s.can_back = t.at > 0u64
+    s.can_forward = t.at + 1u64 < t.visited.len()
+}
+
+/// Redoes the drawings after the page or its size changed.
+priv fn Tab.page_changed(mut t: Tab, mut s: Shown) {
+    if t.page.len() > 0u64 {
+        t.hits = t.page[0].display_list()
+        t.ink = t.hits.scaled(t.scale)
+        s.content_h = t.page[0].content_height()
+        let n = t.page[0].problems.len()
+        s.status = if n > 0u64 { t.page[0].problems[n - 1u64].clone() } else { "" }
+    }
+    s.scroll_to(s.scroll_y)
+    t.stale = true
+}
+
+/// Fits the page to the room the window gives it.
+pub fn Tab.fit(mut t: Tab, mut s: Shown, width: f32, height: f32, scale: f32) {
+    if width < 1.0 || height < 1.0 || (width == t.width && height == t.height && scale == t.scale) { return }
+    t.width = width
+    t.height = height
+    t.scale = scale
+    s.view_w = width
+    s.view_h = height
+    t.config.width = width.to_u32()
+    t.config.height = height.to_u32()
+    if t.page.len() > 0u64 { t.page[0].resize(t.config.width, t.config.height) }
+    t.page_changed(mut s)
+}
+
+pub fn Tab.do_task(mut t: Tab, mut s: Shown, task: Task) needs { vein_browser.LoadHost } {
+    match task {
+        .Open { url } => t.open(mut s, url)
+        .Back => if t.at > 0u64 { t.visit(mut s, t.at - 1u64) }
+        .Forward => t.visit(mut s, t.at + 1u64)
+        .Reload => t.visit(mut s, t.at)
+        .Hover { x, y } => {
+            if t.page.len() > 0u64 { s.status = t.page[0].link_at(t.hits, x, y + s.scroll_y) ?? "" }
+        }
+        .Click { x, y } => {
+            let next: Option<str> = .None
+            let from = ""
+            if t.page.len() == 0u64 { return }
+            next = t.page[0].click(t.hits, x, y + s.scroll_y)
+            from = t.page[0].url.clone()
+            t.page_changed(mut s)
+            let .Some(url) = next else { return }
+            if vein_browser.may_open(from, url) { t.open(mut s, url) } else { s.status = "blocked: this page may not open $url" }
+        }
+    }
+}
+
+/// The visible part of the page in device pixels, or `.None` while there is nothing to show.
+pub fn Tab.picture(t: Tab, s: Shown) -> Option<vein_render.Framebuffer> {
+    if t.page.len() == 0u64 { return .None }
+    let w = std.f32.round(t.width * t.scale).to_u32()
+    let h = std.f32.round(t.height * t.scale).to_u32()
+    .Some(t.page[0].paint_view(t.ink, w, h, s.scroll_y, t.scale))
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ok: bool = try {
+        std.sys.Stdio.write_err_bytes(text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv const START_W: f32 = 1100.0
+priv const START_H: f32 = 760.0
+
+pub fn main() -> u8 needs { vein_browser.LoadHost, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let config = vein_browser.BrowserConfig.default()
+    let start = ""
+    for i in 0u64..args.len() {
+        if args[i] == "--help" || args[i] == "-h" {
+            say("usage: vein-window [URL] [--dark] [--no-js]\n")
+            return 0u8
+        }
+        if args[i] == "--dark" { config.dark_mode = true }
+        else if args[i] == "--no-js" { config.no_js = true }
+        else if args[i].starts_with("-") {
+            say("vein-window: unknown option '${args[i]}'\n")
+            return 2u8
+        } else { start = typed_address(args[i]) }
+    }
+    provide { ui.WindowHost } { run(move config, start) }
+}
+
+priv fn run(move config: vein_browser.BrowserConfig, start: str) -> u8 needs { vein_browser.LoadHost, std.sys.Stdio, ui.WindowHost } {
+    let sh = ui.Window.open(START_W, START_H, "Vein", ui.tokens.Theme.Light, ui.SurfaceMode.Standard { min_w_pt: 360.0, min_h_pt: 240.0 })
+    if !sh.is_open() {
+        say("vein-window: could not open a window\n")
+        return 2u8
+    }
+    let scene = ui.Scene.open<Msg>(64u64, START_W, START_H)
+    let text = ui.OutlineText { advance: 8.0 }
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let tab = Tab.new(move config)
+    let s = Shown {}
+    if start != "" {
+        s.address.value = start.clone()
+        s.tasks.push(.Open { url: start.clone() })
+    }
+    let painted_at: f32 = -1.0
+    let spent = ui.ImageId.none()
+    let open = true
+    while open {
+        // One frame first, so that "Loading…" shows before a slow page holds up the window.
+        s.loading = s.tasks.len() > 0u64 && !(s.tasks[0] is .Hover { .. }) && !(s.tasks[0] is .Click { .. })
+        if s.loading || tab.width == 0.0 {
+            scene.invalidate()
+            show_frame(mut scene, mut sh, s, text)
+        }
+
+        if scene.rect_of(ui.key("root").child("page")) is .Some(room) {
+            tab.fit(mut s, std.f32.floor(room.w), std.f32.floor(room.h), device_scale(sh, room, scene))
+        }
+        let had_tasks = s.tasks.len() > 0u64
+        let tasks = std.mem.replace(mut s.tasks, [])
+        for i in 0u64..tasks.len() {
+            // Only the pointer's last place matters.
+            if tasks[i] is .Hover { .. } && i + 1u64 < tasks.len() { continue }
+            tab.do_task(mut s, tasks[i])
+        }
+        s.loading = false
+        // The toolkit notices changes made in `on`, not the ones made here.
+        if had_tasks { scene.invalidate() }
+        if had_tasks && tab.page.len() > 0u64 {
+            let name = tab.page[0].title()
+            let _ = sh.set_title(if name == "" { "Vein" } else { name })
+        }
+        if tab.stale || painted_at != s.scroll_y {
+            if tab.picture(s) is .Some(fb) {
+                // A new image each time: the toolkit redraws when the image's number changes, not its pixels.
+                spent = s.picture
+                s.picture = sh.upload_image(fb.pixels.view_of(), fb.width.to_u64(), fb.height.to_u64())
+            }
+            scene.invalidate()
+            tab.stale = false
+            painted_at = s.scroll_y
+        }
+        show_frame(mut scene, mut sh, s, text)
+        sh.release_image(spent)
+        spent = ui.ImageId.none()
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
+            sh.poll_inputs_with(if scene.wants_frame() || sh.has_pending_submit() { 8u64 } else { 250u64 }, mut into, mut scene, mut s, text, draw, on)
+        }
+    }
+    sh.close()
+    0u8
+}
+
+priv fn show_frame(mut scene: ui.Scene<Msg>, mut sh: ui.Window, s: Shown, text: ui.OutlineText) needs { ui.WindowHost } {
+    let kind = scene.step_with(s, mut sh, text, draw)
+    let active = scene.wants_frame()
+    // The screen may still be busy with the last frame; then the new one waits here for its turn.
+    if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+        let _ = sh.present(mut scene, kind, active)
+    }
+}
+
+/// Device pixels to a point, so that text stays sharp on a Retina screen.
+priv fn device_scale(sh: ui.Window, room: ui.Rect, scene: ui.Scene<Msg>) -> f32 needs { ui.WindowHost } {
+    let px = sh.pixel_size()
+    let .Some(all) = scene.rect_of(ui.key("root")) else { return 1.0 }
+    if px.is_empty() || all.w < 1.0 { return 1.0 }
+    std.f32.clamp(std.f32.round(px.w.to_f32() / all.w * 4.0) / 4.0, 1.0, 4.0)
+}

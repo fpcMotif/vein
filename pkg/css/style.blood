@@ -352,6 +352,16 @@ pub enum WhiteSpace {
     BreakSpaces
 }
 
+/// How a picture fills its box when the two have different shapes.
+@derive(Copy, Eq, Hash, Show)
+pub enum ObjectFit {
+    Fill
+    Contain
+    Cover
+    None
+    ScaleDown
+}
+
 @derive(Copy, Eq, Show)
 pub enum VerticalAlign {
     Baseline
@@ -476,6 +486,7 @@ pub struct ComputedStyle {
     pub white_space: WhiteSpace
     pub letter_spacing: f32
     pub vertical_align: VerticalAlign
+    pub object_fit: ObjectFit
     pub list_style_type: ListStyleType
     pub box_shadows: Vec<BoxShadow>
     pub background_gradient: Option<LinearGradient>
@@ -556,6 +567,7 @@ pub fn ComputedStyle.initial() -> ComputedStyle {
         white_space: WhiteSpace.Normal
         letter_spacing: 0.0
         vertical_align: VerticalAlign.Baseline
+        object_fit: ObjectFit.Fill
         list_style_type: ListStyleType.Disc
         box_shadows: Vec.new()
         background_gradient: .None
@@ -2366,6 +2378,19 @@ pub fn apply_longhand_property(
         }
         return
     }
+    if prop == "object-fit" {
+        if first is .Preserved(Token.Ident(s)) {
+            match vein_core.ascii_lower(s) {
+                "fill" => style.object_fit = ObjectFit.Fill
+                "contain" => style.object_fit = ObjectFit.Contain
+                "cover" => style.object_fit = ObjectFit.Cover
+                "none" => style.object_fit = ObjectFit.None
+                "scale-down" => style.object_fit = ObjectFit.ScaleDown
+                _ => {}
+            }
+        }
+        return
+    }
     if prop == "background-image" {
         if cv_is_ident_ci(first, "none") {
             style.background_gradient = .None
@@ -2662,6 +2687,7 @@ priv fn copy_property_from(mut dst: ComputedStyle, src: ComputedStyle, prop: str
         "white-space" => dst.white_space = src.white_space
         "letter-spacing" => dst.letter_spacing = src.letter_spacing
         "vertical-align" => dst.vertical_align = src.vertical_align
+        "object-fit" => dst.object_fit = src.object_fit
         "list-style-type" => dst.list_style_type = src.list_style_type
         "box-shadow" => dst.box_shadows = src.box_shadows.clone()
         "content" => dst.content = src.content.clone()

@@ -123,6 +123,8 @@ priv struct Compiler {
     pub const_err_tdz: Option<JsValue>
     pub const_err_const: Option<JsValue>
     pub const_err_ctor_new: Option<JsValue>
+    /// Hidden locals that hold the object of each `with` statement compiled so far.
+    pub with_atoms: Vec<vein_core.AtomId>
 }
 
 priv fn compiler_new(move prog: vein_js_ast.Program) -> Compiler {
@@ -133,6 +135,7 @@ priv fn compiler_new(move prog: vein_js_ast.Program) -> Compiler {
         const_err_tdz: .None
         const_err_const: .None
         const_err_ctor_new: .None
+        with_atoms: []
     }
 }
 
@@ -440,6 +443,61 @@ priv fn resolve_upvalue(mut c: Compiler, fn_idx: u64, name: vein_core.AtomId) ->
     .None
 }
 
+/// Hidden locals of the `with` objects between this point and the binding of `name`, innermost first.
+priv fn with_objects_for(mut c: Compiler, mut vm: Vm, name: vein_core.AtomId) -> Vec<vein_core.AtomId> {
+    let found: Vec<vein_core.AtomId> = []
+    // `with` is rare, so ordinary code stops here.
+    if c.with_atoms.len() == 0 || vm.atoms.get(name).starts_with("__vein_") {
+        return found
+    }
+    let f = c.fns.len()
+    while f > 0 {
+        f -= 1
+        let i = c.fns[f].locals.len()
+        while i > 0 {
+            i -= 1
+            let lname = c.fns[f].locals[i].name
+            if lname == name {
+                return found
+            }
+            if c.with_atoms.contains(lname) {
+                found.push(lname)
+            }
+        }
+    }
+    found
+}
+
+/// Emits `if (name in withObject)` for one `with` object. Leaves the object in the returned register
+/// and returns the jumps taken when it lacks `name` or hides it through `Symbol.unscopables`.
+priv fn emit_with_test(
+    mut c: Compiler,
+    mut vm: Vm,
+    with_atom: vein_core.AtomId,
+    name: vein_core.AtomId,
+) -> (u16, Vec<u32>) fails { CompileError } {
+    let obj_r = alloc_reg(mut c)?
+    match resolve_var(mut c, with_atom) {
+        .Local { reg, .. } => { let _ = emit(mut c, .Move { dst: obj_r, src: reg }) }
+        .Upval { idx, .. } => { let _ = emit(mut c, .GetUpval { dst: obj_r, idx }) }
+        .Global { .. } => { let _ = emit(mut c, .LoadUndef { dst: obj_r }) }
+    }
+    let key_r = alloc_reg(mut c)?
+    let has_r = alloc_reg(mut c)?
+    let k_idx = add_const(mut c, JsValue.from_str(vm.alloc_string_from_atom(name)))
+    let _ = emit(mut c, .LoadConst { dst: key_r, idx: k_idx })
+    let _ = emit(mut c, .In { dst: has_r, prop: key_r, obj: obj_r })
+    let misses: Vec<u32> = [emit_jump(mut c, .JumpIfFalse { cond: has_r, target: 0 })]
+    let sym_idx = add_const(mut c, JsValue.from_sym(ext_get_well_known_sym(mut vm, "unscopables")))
+    let _ = emit(mut c, .LoadConst { dst: has_r, idx: sym_idx })
+    let _ = emit(mut c, .GetElem { dst: has_r, obj: obj_r, key: has_r })
+    let no_list_j = emit_jump(mut c, .JumpIfNullish { cond: has_r, target: 0 })
+    let _ = emit(mut c, .GetElem { dst: has_r, obj: has_r, key: key_r })
+    misses.push(emit_jump(mut c, .JumpIfTrue { cond: has_r, target: 0 }))
+    patch_jump_here(mut c, no_list_j)
+    (obj_r, misses)
+}
+
 /// Resolves an identifier in the current function to Local, Upval, or Global.
 priv fn resolve_var(mut c: Compiler, name: vein_core.AtomId) -> VarLoc {
     let fi = c.fns.len() - 1
@@ -622,6 +680,29 @@ priv fn emit_get_var_opts(
     dst: u16,
     allow_undef_global: bool,
 ) fails { CompileError } {
+    let withs = with_objects_for(mut c, mut vm, name)
+    let done: Vec<u32> = []
+    for wi in 0..withs.len() {
+        let mark = reg_mark(c)
+        let (obj_r, misses) = emit_with_test(mut c, mut vm, withs[wi], name)?
+        let ic = alloc_ic(mut c)
+        let _ = emit(mut c, .GetPropIC { dst, obj: obj_r, atom: name, ic })
+        done.push(emit_jump(mut c, .Jump { target: 0 }))
+        for mi in 0..misses.len() { patch_jump_here(mut c, misses[mi]) }
+        free_to(mut c, mark)
+    }
+    emit_get_binding(mut c, mut vm, name, dst, allow_undef_global)?
+    for di in 0..done.len() { patch_jump_here(mut c, done[di]) }
+}
+
+/// Reads the lexical or global binding of `name`, ignoring `with` objects.
+priv fn emit_get_binding(
+    mut c: Compiler,
+    mut vm: Vm,
+    name: vein_core.AtomId,
+    dst: u16,
+    allow_undef_global: bool,
+) fails { CompileError } {
     let fi = c.fns.len() - 1
     // Special `arguments` binding inside non-arrow functions AND lexically inherited by arrow functions!
     if name == vein_core.ATOM_ARGUMENTS && !c.fns[fi].is_script {
@@ -710,6 +791,23 @@ priv fn emit_get_var_opts(
 
 /// Emits a write of `val_reg` to `name`, enforcing `const`/NFE immutability, TDZ, mapped args, and strict globals.
 priv fn emit_set_var(mut c: Compiler, mut vm: Vm, name: vein_core.AtomId, val_reg: u16) fails { CompileError } {
+    let withs = with_objects_for(mut c, mut vm, name)
+    let done: Vec<u32> = []
+    for wi in 0..withs.len() {
+        let mark = reg_mark(c)
+        let (obj_r, misses) = emit_with_test(mut c, mut vm, withs[wi], name)?
+        let ic = alloc_ic(mut c)
+        let _ = emit(mut c, .SetPropIC { obj: obj_r, atom: name, val: val_reg, ic })
+        done.push(emit_jump(mut c, .Jump { target: 0 }))
+        for mi in 0..misses.len() { patch_jump_here(mut c, misses[mi]) }
+        free_to(mut c, mark)
+    }
+    emit_set_binding(mut c, mut vm, name, val_reg)?
+    for di in 0..done.len() { patch_jump_here(mut c, done[di]) }
+}
+
+/// Writes the lexical or global binding of `name`, ignoring `with` objects.
+priv fn emit_set_binding(mut c: Compiler, mut vm: Vm, name: vein_core.AtomId, val_reg: u16) fails { CompileError } {
     let fi = c.fns.len() - 1
     match resolve_var(mut c, name) {
         .Local { reg, kind, is_initialized } => {
@@ -894,7 +992,11 @@ priv fn compile_program_inner(mut vm: Vm, move prog: vein_js_ast.Program) -> Pro
 
 /// Compiles a parsed `vein_js_ast.Program` into a register-window `FunctionProto` registered on `vm`.
 pub fn compile_program(mut vm: Vm, move prog: vein_js_ast.Program) -> Result<ProtoId, CompileError> {
-    try compile_program_inner(mut vm, move prog)
+    let was_paused = vm.heap.gc_paused
+    vm.heap.gc_paused = true
+    let res: Result<ProtoId, CompileError> = try compile_program_inner(mut vm, move prog)
+    vm.heap.gc_paused = was_paused
+    res
 }
 
 /// Parses and compiles an ECMAScript Script string into a `ProtoId` on `vm`.

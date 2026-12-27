@@ -1,0 +1,125 @@
+/// Decoded pictures.
+namespace vein_assets
+
+pub struct Picture {
+    pub url: str
+    /// Size in CSS pixels. Vector pictures keep more pixels than this.
+    pub w: f32
+    pub h: f32
+    pub px_w: u32
+    pub px_h: u32
+    pub rgba: Vec<u8>
+}
+
+/// A picture's pixels above this are refused, so one file cannot use up the memory.
+pub const MAX_PICTURE_PIXELS: u64 = 40_000_000u64
+
+/// Decodes PNG, JPEG, GIF (first frame), WebP, BMP or SVG.
+pub fn decode_picture(url: str, data: [u8]) -> Option<Picture> {
+    if looks_like_svg(data) { return decode_svg(url, data) }
+    let caps = image.Caps { max_pixels: MAX_PICTURE_PIXELS }
+    let decoded: Option<image.Image> = try image.decode(data, caps)
+    let .Some(img) = decoded else { return .None }
+    if img.w == 0u32 || img.h == 0u32 { return .None }
+    .Some(Picture { url: url.clone(), w: img.w.to_f32(), h: img.h.to_f32(), px_w: img.w, px_h: img.h, rgba: img.pixels })
+}
+
+priv fn looks_like_svg(data: [u8]) -> bool {
+    let head = std.text.from_utf8_lossy(data[0u64..std.num.min(data.len(), 1024u64)])
+    head.contains("<svg")
+}
+
+/// Number after `name="` in the first `<svg ...>` tag; percentages and missing values give 0.
+priv fn svg_number(tag: str, name: str) -> f32 {
+    let d: [u8] = tag
+    let key: [u8] = name
+    if d.len() < key.len() { return 0.0 }
+    for i in 0u64..d.len() - key.len() {
+        if d[i..i + key.len()] != key { continue }
+        let k = i + key.len()
+        let v: f32 = 0.0
+        let scale: f32 = 0.0
+        while k < d.len() {
+            let c = d[k]
+            if c >= 48u8 && c <= 57u8 {
+                if scale == 0.0 {
+                    v = std.f32.min(v * 10.0 + (c - 48u8).to_f32(), 1.0e6)
+                } else {
+                    v += (c - 48u8).to_f32() * scale
+                    scale *= 0.1
+                }
+            } else if c == 46u8 && scale == 0.0 {
+                scale = 0.1
+            } else {
+                break
+            }
+            k += 1u64
+        }
+        return if k < d.len() && d[k] == 37u8 { 0.0 } else { v }
+    }
+    0.0
+}
+
+priv fn decode_svg(url: str, data: [u8]) -> Option<Picture> {
+    let text = std.text.from_utf8_lossy(data)
+    let start: Option<u64> = try text.find("<svg")
+    let .Some(open) = start else { return .None }
+    let rest: view str = text[open..text.len()]
+    let close = rest.find(">") ?? rest.len()
+    let tag: view str = rest[0u64..close]
+    let w = svg_number(tag, " width=\"")
+    let h = svg_number(tag, " height=\"")
+    if w <= 0.0 || h <= 0.0 {
+        let (vw, vh) = view_box_size(tag)
+        if vw > 0.0 && vh > 0.0 {
+            if w > 0.0 { h = w * vh / vw } else if h > 0.0 { w = h * vw / vh } else { w = vw; h = vh }
+        } else {
+            if w <= 0.0 { w = 300.0 }
+            if h <= 0.0 { h = 150.0 }
+        }
+    }
+    // Twice the size keeps edges sharp when the page enlarges it a little.
+    let px_w = std.f32.clamp(std.f32.ceil(w * 2.0), 1.0, 4096.0).to_u64()
+    let px_h = std.f32.clamp(std.f32.ceil(h * 2.0), 1.0, 4096.0).to_u64()
+    let drawn: Option<svg.Surface> = try svg.render(data, px_w, px_h)
+    let .Some(surface) = drawn else { return .None }
+    .Some(Picture { url: url.clone(), w, h, px_w: px_w.to_u32(), px_h: px_h.to_u32(), rgba: surface.pixels })
+}
+
+priv fn view_box_size(tag: str) -> (f32, f32) {
+    let start: Option<u64> = try tag.find("viewBox=\"")
+    let .Some(at) = start else { return (0.0, 0.0) }
+    let d: [u8] = tag
+    let nums: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = at + 9u64
+    while i < d.len() {
+        let c = d[i]
+        if c == 32u8 || c == 44u8 || c == 34u8 {
+            if !cur.is_empty() {
+                nums.push(std.bytes.Bytes.into_str(move cur) ?? "")
+                cur = std.bytes.Bytes.new()
+            }
+            if c == 34u8 { break }
+        } else {
+            cur.push_byte(c)
+        }
+        i += 1u64
+    }
+    if nums.len() != 4u64 { return (0.0, 0.0) }
+    let w: Option<f64> = try std.num.parse_f64(nums[2])
+    let h: Option<f64> = try std.num.parse_f64(nums[3])
+    ((w ?? 0.0).to_f32(), (h ?? 0.0).to_f32())
+}
+
+/// What a page has loaded so far.
+pub struct PageAssets {
+    pub fonts: FontBook
+    pub pictures: Vec<Picture>
+    /// Picture index for each `<img>` node.
+    pub node_picture: Map<u32, u32>
+}
+
+pub fn PageAssets.empty() -> PageAssets {
+    PageAssets { fonts: FontBook.empty(), pictures: [], node_picture: Map.new() }
+}

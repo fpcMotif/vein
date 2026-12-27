@@ -100,30 +100,30 @@ test "CookieJar matching, HttpOnly filtering, expiry, and MemFs profile persiste
         jar.set_from_header("sub=ok; Domain=.example.com; Path=/", "api.example.com", "/")
 
         // HTTP request includes HttpOnly cookies
-        let http_hdr = jar.cookie_header("example.com", "/app/page", true)
+        let http_hdr = jar.cookie_header("example.com", "/app/page", .Server)
         assert http_hdr.contains("seen=1")
         assert http_hdr.contains("secret=2")
         assert http_hdr.contains("sub=ok")
 
         // document.cookie omits HttpOnly cookies
-        let js_hdr = jar.cookie_header("example.com", "/app/page", false)
+        let js_hdr = jar.cookie_header("example.com", "/app/page", .Script)
         assert js_hdr.contains("seen=1")
         assert !js_hdr.contains("secret=2")
 
         // Path scoping excludes /app cookie from /other
-        let other_hdr = jar.cookie_header("example.com", "/other", true)
+        let other_hdr = jar.cookie_header("example.com", "/other", .Server)
         assert other_hdr.contains("seen=1")
         assert !other_hdr.contains("secret=2")
 
         // Max-Age=0 expires existing cookie
         jar.set_from_header("seen=0; Path=/; Max-Age=0", "example.com", "/")
-        assert !jar.cookie_header("example.com", "/", true).contains("seen=")
+        assert !jar.cookie_header("example.com", "/", .Server).contains("seen=")
 
         // Save and reload via MemFs
         jar.save_to_profile("/profile")?
         let jar2 = CookieJar.new()
         jar2.load_from_profile("/profile")?
-        let reloaded = jar2.cookie_header("example.com", "/app/page", true)
+        let reloaded = jar2.cookie_header("example.com", "/app/page", .Server)
         assert reloaded.contains("secret=2")
         assert reloaded.contains("sub=ok")
     }
@@ -359,7 +359,7 @@ test "BrowserSession multi-tab lifecycle, DevTools console, styles, and MemFs pr
 
         let sess2 = BrowserSession.new(cfg, "http://vein.test/")
         sess2.load_profile()?
-        assert sess2.cookies.cookie_header("vein.test", "/", true) == "sid=abc"
+        assert sess2.cookies.cookie_header("vein.test", "/", .Server) == "sid=abc"
         assert sess2.local_storage.get_item("http://vein.test", "theme") == .Some("dark")
 
         // Closing active tab switches back cleanly; closing last remaining tab is prevented
@@ -406,7 +406,7 @@ test "BrowserPage end-to-end WHATWG DOM 2.9 events, classList, style, and Mutati
 }
 
 test "BrowserPage.load resolves external stylesheet and external script via MemFs" {
-    provide { std.sys.MemFs(), std.sys.Net.Live, std.sys.Dns.Live } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, http.Client.Stub(.empty()) } {
         std.sys.Fs.make_dir_all("/site")?
         let html_s = "<!DOCTYPE html><html><head><link rel='stylesheet' href='app.css'></head><body><div id='hero' data-t='hero'></div><script src='app.js'></script></body></html>"
         let css_s = "html,body{margin:0;padding:0;} #hero{width:120px;height:60px;background:#0000ff;}"
@@ -503,8 +503,4 @@ test "WebAssembly 1.0 MVP binary decode, validate, execute add(a,b), and live JS
     assert page.last_js_error is .None
     assert page.console_output().contains("WASM=true:42")
 }
-
-
-
-
 

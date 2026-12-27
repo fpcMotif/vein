@@ -1,0 +1,97 @@
+/// Loads what a page is made of besides its HTML, within the time `--wait` allows.
+namespace vein_browser
+
+/// Fetches parts of one page until its deadline.
+pub struct PartLoader {
+    pub page_url: str
+    pub now_secs: i64
+    /// `Clock.now()` after which nothing more is fetched.
+    pub deadline: u64
+    pub cookies: CookieJar
+}
+
+/// Fetches `url` for the page, or says in one line why it could not.
+pub fn PartLoader.fetch(mut loader: PartLoader, url: str) -> Result<FetchResponse, str> needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= loader.deadline { return .Err("not loaded: ${short_url(url)} (time ran out)") }
+    let left_ms = (loader.deadline - now) / 1_000_000u64 + 1u64
+    let resp = try {
+        fetch_resource(url, loader.page_url, loader.now_secs, left_ms, mut loader.cookies)?
+    } catch {
+        e => return .Err("not loaded: ${short_url(url)} ($e)")
+    }
+    if resp.status >= 400u16 { return .Err("not loaded: ${short_url(url)} (HTTP ${resp.status})") }
+    .Ok(resp)
+}
+
+/// Keeps a long `data:` address out of messages.
+priv fn short_url(url: str) -> str {
+    if url.len() <= 200u64 { return url.clone() }
+    let d: [u8] = url
+    "${std.text.from_utf8_lossy(d[0u64..200u64])}..."
+}
+
+/// Pictures beyond this many bytes of decoded pixels are left out.
+priv const MAX_PICTURE_BYTES: u64 = 400u64 * 1024u64 * 1024u64
+
+/// Fetches and decodes every `<img>` not seen before, and links the nodes to them.
+priv fn load_page_pictures(
+    mut page: BrowserPage,
+    mut assets: vein_assets.PageAssets,
+    mut loader: PartLoader,
+) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let imgs = page.dom.get_elements_by_tag_name("img")
+    let used: u64 = 0u64
+    let by_url: Map<str, u32> = Map.new()
+    for i in 0u64..assets.pictures.len() {
+        used += assets.pictures[i].rgba.len()
+        by_url.insert(assets.pictures[i].url.clone(), i.to_u32())
+    }
+    assets.node_picture = Map.new()
+    for i in 0u64..imgs.len() {
+        let src = own_page_str(page.dom.get_attr(imgs[i], "src") ?? "").trim()
+        if src == "" { continue }
+        let url = resolve_subresource_url(page.url, src)
+        let known: Option<u32> = try by_url.get(url)
+        if known is .Some(k) {
+            assets.node_picture.insert(imgs[i].raw, k)
+            continue
+        }
+        if page.failed_pictures.contains(url) { continue }
+        let why = ""
+        if used >= MAX_PICTURE_BYTES {
+            why = "not loaded: ${short_url(url)} (the page has too many pictures)"
+        } else {
+            match loader.fetch(url) {
+                .Ok(resp) => {
+                    if vein_assets.decode_picture(url, resp.body.view_of()) is .Some(pic) {
+                        let k = assets.pictures.len().to_u32()
+                        used += pic.rgba.len()
+                        assets.pictures.push(move pic)
+                        by_url.insert(url.clone(), k)
+                        assets.node_picture.insert(imgs[i].raw, k)
+                    } else {
+                        why = "not shown: ${short_url(url)} (not a picture this browser can read)"
+                    }
+                }
+                .Err(e) => why = e
+            }
+        }
+        if why != "" {
+            page.report(why)
+            page.failed_pictures.insert(move url, true)
+        }
+    }
+}
+
+/// Loads the fonts and pictures the page needs now, then lays it out again if there were any.
+priv fn load_page_assets(mut page: BrowserPage, mut loader: PartLoader) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    page.flush_layout()
+    // Ahem mode measures every glyph as a square, so real fonts and pictures would only disturb it.
+    if page.config.ahem { return }
+    let assets = std.mem.replace(mut page.layout.assets, vein_assets.PageAssets.empty())
+    load_page_fonts(mut page, mut assets.fonts, mut loader)
+    load_page_pictures(mut page, mut assets, mut loader)
+    page.layout.assets = move assets
+    page.relayout()
+}

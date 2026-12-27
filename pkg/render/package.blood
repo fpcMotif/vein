@@ -7,6 +7,9 @@ Package {
         Dep { name: "vein_core" }
         Dep { name: "vein_dom" }
         Dep { name: "vein_css" }
+        Dep { name: "vein_assets" }
         Dep { name: "vein_layout" }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
     ]
 }

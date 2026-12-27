@@ -43,12 +43,12 @@ priv fn init_symbol_builtin(mut vm: Vm) {
     ext_set_intrinsic(mut vm, "Symbol.registry", JsValue.from_obj(sym_reg))
     ext_set_intrinsic(mut vm, "Symbol.prototype", JsValue.from_obj(sym_proto))
 
-    // Allocate all 11 well-known symbols
-    let wk_names: [str; 11] = [
+    // Allocate all 12 well-known symbols
+    let wk_names: [str; 12] = [
         "iterator", "asyncIterator", "toStringTag", "toPrimitive", "hasInstance",
-        "species", "isConcatSpreadable", "match", "replace", "search", "split",
+        "species", "isConcatSpreadable", "match", "replace", "search", "split", "unscopables",
     ]
-    for i in 0..11 {
+    for i in 0..12 {
         let name = wk_names[i]
         let sid = vm.alloc_symbol(.Some("Symbol.$name"))
         let sv = JsValue.from_sym(sid)
@@ -56,6 +56,20 @@ priv fn init_symbol_builtin(mut vm: Vm) {
         vm.define_prop(sym_ctor, atom, sv, ATTR_READONLY)
         ext_set_intrinsic(mut vm, "Symbol.$name", sv)
     }
+
+    // Array.prototype[@@unscopables]: newer method names that `with (array)` must not capture
+    let hidden = vm.alloc_object_with_proto(.None)
+    let hidden_names: [str; 16] = [
+        "at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex",
+        "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values",
+    ]
+    for i in 0..16 {
+        let atom = vm.atoms.intern(hidden_names[i])
+        vm.define_prop(hidden, atom, JS_TRUE, ATTR_DEFAULT)
+    }
+    let unscopables = JsValue.from_sym(ext_get_well_known_sym(mut vm, "unscopables"))
+    let hidden_atom = vm.atoms.intern(ext_to_prop_key(vm, unscopables))
+    vm.define_prop(vm.array_proto, hidden_atom, JsValue.from_obj(hidden), ATTR_CONFIGURABLE)
 
     ext_set_global_builtin(mut vm, "Symbol", JsValue.from_obj(sym_ctor))
 }
@@ -3159,6 +3173,7 @@ priv fn reflect_get_own_prop_desc(mut vm: Vm, args: [JsValue]) -> Result<JsValue
         }
     }
     let atom = vm.atoms.intern(kstr)
+    vm.unlist_argument(oid, atom)
     let .Some(found) = vm.heap.get_own_prop(oid, atom) else {
         return .Ok(JS_UNDEFINED)
     }

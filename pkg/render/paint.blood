@@ -154,6 +154,58 @@ priv fn resolve_canvas_background(layout: vein_layout.LayoutTree) -> Option<vein
     .None
 }
 
+/// The first line of text in or under `id`, which a list marker stands beside.
+priv fn first_line(layout: vein_layout.LayoutTree, id: vein_layout.BoxId) -> Option<vein_layout.LineFragment> {
+    let cur = id
+    for _ in 0u32..100u32 {
+        let b = layout.boxes[cur.raw.to_u64()]
+        if b.text_lines.len() > 0u64 { return .Some(b.text_lines[0].clone()) }
+        if b.children.len() == 0u64 { break }
+        cur = b.children[0]
+    }
+    .None
+}
+
+/// Draws a list item's bullet or number to the left of its first line.
+priv fn paint_list_marker(layout: vein_layout.LayoutTree, box_id: vein_layout.BoxId, mut dl: DisplayList) {
+    let b = layout.boxes[box_id.raw.to_u64()]
+    let css = b.style.css
+    let kind = css.list_style_type
+    if !(css.display is .ListItem) || kind is .None || !(css.visibility is .Visible) { return }
+    let .Some(line) = first_line(layout, box_id) else { return }
+    let em = css.font_size
+    let left = b.content_rect.x
+    let base = line.rect.y + line.baseline
+    if kind is .Decimal {
+        let number: u32 = 1u32
+        if b.parent is .Some(up) {
+            let kids = layout.boxes[up.raw.to_u64()].children
+            for i in 0u64..kids.len() {
+                if kids[i] == box_id { break }
+                if layout.boxes[kids[i].raw.to_u64()].style.css.display is .ListItem { number += 1u32 }
+            }
+        }
+        let text = "$number."
+        let pick = layout.pick_fonts(css)
+        let x = left - layout.text_width(pick, text, css) - em * 0.35
+        if pick.faces.len() == 0u64 {
+            dl.text_run(x, line.rect.y, move text, TextStyle { font_size: em, color: css.color, bold: false, ahem: false })
+            return
+        }
+        let glyphs = layout.assets.fonts.shape(pick, text, em, css.letter_spacing).0
+        dl.push(DisplayItem.TextRun { x, y: base, text: move text, font_size: em, color: css.color, bold: css.font_weight >= 600u16, ahem: false, glyphs, italic: pick.italic })
+        return
+    }
+    let d = std.f32.max(std.f32.round(em * 0.33), 3.0)
+    let dot = vein_core.Rect.new(std.f32.round(left - em * 0.95), std.f32.round(base - em * 0.33 - d * 0.5), d, d)
+    let r = d * 0.5
+    match kind {
+        .Square => dl.fill_rect(dot, css.color)
+        .Circle => dl.stroke_border(dot, vein_core.Edges { top: 1.0, right: 1.0, bottom: 1.0, left: 1.0 }, [css.color, css.color, css.color, css.color], [r, r, r, r])
+        _ => dl.fill_rounded_rect(dot, [r, r, r, r], css.color)
+    }
+}
+
 /// Emits background, box-shadows, gradient, border, and hit-region for a single `LayoutBox`.
 priv fn paint_box_decoration(
     layout: vein_layout.LayoutTree,
@@ -238,10 +290,61 @@ priv fn paint_box_decoration(
         dl.stroke_border(bb, bw, colors, radii)
     }
 
+    if b.picture is .Some(pi) {
+        paint_picture(layout.assets.pictures[pi.to_u64()], pi, b, radii, rounded, mut dl)
+    }
+
     // 6. Hit-testing region for DOM elements.
     if b.node_id is .Some(nid) && b.pseudo == 0u8 {
         dl.hit_region(bb, nid.raw)
     }
+}
+
+/// Draws an `<img>` into its content box as `object-fit` asks.
+priv fn paint_picture(
+    pic: vein_assets.Picture,
+    index: u32,
+    b: vein_layout.LayoutBox,
+    radii: [f32; 4],
+    rounded: bool,
+    mut dl: DisplayList,
+) {
+    let r = b.content_rect
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let fit_w = r.w / pic.w
+    let fit_h = r.h / pic.h
+    let scale: Option<f32> = match b.style.css.object_fit {
+        .Fill => .None
+        .Contain => .Some(std.f32.min(fit_w, fit_h))
+        .Cover => .Some(std.f32.max(fit_w, fit_h))
+        .None => .Some(1.0)
+        .ScaleDown => .Some(std.f32.min(1.0, std.f32.min(fit_w, fit_h)))
+    }
+    let drawn = if scale is .Some(s) {
+        vein_core.Rect.new(r.x + (r.w - pic.w * s) * 0.5, r.y + (r.h - pic.h * s) * 0.5, pic.w * s, pic.h * s)
+    } else {
+        r
+    }
+    dl.push_clip(r, if rounded { padding_radii_array(b.style.css.border_radius, b.border) } else { radii })
+    dl.push(DisplayItem.Picture { rect: drawn, picture: index })
+    dl.pop_clip()
+}
+
+/// The underline or strike-through that text gets from the elements around it, up to its block.
+priv fn line_decoration(
+    layout: vein_layout.LayoutTree,
+    owner: vein_layout.BoxId,
+    block: vein_layout.BoxId,
+) -> vein_css.TextDecoration {
+    let cur = if owner.raw == 0u32 { block } else { owner }
+    for _ in 0u32..1000u32 {
+        let b = layout.boxes[cur.raw.to_u64()]
+        if !(b.style.css.text_decoration is .None) { return b.style.css.text_decoration }
+        if cur == block { break }
+        let .Some(up) = b.parent else { break }
+        cur = up
+    }
+    .None
 }
 
 /// Emits all `TextRun` and `text-decoration` display items for `box_id.text_lines`.
@@ -255,13 +358,6 @@ priv fn paint_box_text_lines(
     if !b.is_visible || b.text_lines.len() == 0u64 {
         return
     }
-    let css = b.style.css
-    let bold = css.font_weight >= 600u16
-    let color = css.color
-    if color.is_transparent() {
-        return
-    }
-
     for li in 0u64..b.text_lines.len() {
         let line = b.text_lines[li]
         for fi in 0u64..line.fragments.len() {
@@ -269,19 +365,45 @@ priv fn paint_box_text_lines(
             if frag.text == "" {
                 continue
             }
-            let style = TextStyle {
-                font_size: frag.font_size,
-                color: color,
-                bold: bold,
-                ahem: ahem,
+            // Text built without an owner (`layout_text_lines`) takes the block's style.
+            let css = if frag.owner.raw == 0u32 { b.style.css } else { layout.boxes[frag.owner.raw.to_u64()].style.css }
+            let color = css.color
+            if color.is_transparent() || !(css.visibility is .Visible) {
+                continue
             }
-            dl.text_run(frag.rect.x, frag.rect.y, frag.text.clone(), style)
+            let bold = css.font_weight >= 600u16
+            let pick = layout.pick_fonts(css)
+            // Every piece of a line stands on the line's baseline, whatever its size.
+            let shift = line.baseline - frag.baseline
+            if pick.faces.len() > 0u64 {
+                let glyphs = layout.assets.fonts.shape(pick, frag.text, frag.font_size, css.letter_spacing).0
+                dl.push(DisplayItem.TextRun {
+                    x: frag.rect.x
+                    y: frag.rect.y + line.baseline
+                    text: frag.text.clone()
+                    font_size: frag.font_size
+                    color
+                    bold
+                    ahem: false
+                    glyphs
+                    italic: pick.italic
+                })
+            } else {
+                let style = TextStyle {
+                    font_size: frag.font_size,
+                    color: color,
+                    bold: bold,
+                    ahem: ahem,
+                }
+                dl.text_run(frag.rect.x, frag.rect.y, frag.text.clone(), style)
+            }
 
             // Text decoration (underline / overline / line-through).
             let thickness = std.f32.max(1.0, frag.font_size / 16.0)
-            match css.text_decoration {
+            match line_decoration(layout, frag.owner, box_id) {
                 .Underline => {
-                    let uy = frag.rect.y + std.f32.min(frag.rect.h - thickness, frag.baseline + 1.0)
+                    let drop = if pick.faces.len() > 0u64 { shift } else { 0.0 }
+                    let uy = frag.rect.y + drop + std.f32.min(frag.rect.h - thickness, frag.baseline + 1.0)
                     dl.fill_rect(vein_core.Rect.new(frag.rect.x, uy, frag.rect.w, thickness), color)
                 }
                 .Overline => {
@@ -323,6 +445,7 @@ priv fn paint_step3_blocks(
             continue
         }
         paint_box_decoration(layout, cid, mut dl)
+        if !layout.ahem { paint_list_marker(layout, cid, mut dl) }
         let pushed_clip = cb.overflow_clip
         if pushed_clip {
             dl.push_clip(cb.padding_box(), padding_radii_array(cb.style.css.border_radius, cb.border))
@@ -579,7 +702,9 @@ pub fn paint_layout(
     ahem: bool,
 ) -> Framebuffer {
     let dl = build_display_list(dom, layout, ahem)
-    rasterize(dl, width, height, bg)
+    let fb = Framebuffer.new(width, height, bg)
+    rasterize_with(dl, mut fb, layout.assets, 0.0)
+    fb
 }
 
 /// Paints `layout` into an RGBA8 framebuffer and encodes it as a lossless PNG byte buffer.

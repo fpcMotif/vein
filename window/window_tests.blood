@@ -1,0 +1,54 @@
+/// The toolbar and page area, driven through a scene without a real window.
+namespace vein_window
+
+priv fn at_rest() -> (ui.Scene<Msg>, Shown) {
+    let w = ui.Scene.open<Msg>(64u64, 800.0, 600.0)
+    let s = Shown { view_w: 800.0, view_h: 534.0, content_h: 2000.0 }
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw)
+    (move w, move s)
+}
+
+test "typed addresses get a scheme only when they need one" {
+    assert typed_address(" example.com/a ") == "https://example.com/a"
+    assert typed_address("localhost:8000") == "http://localhost:8000"
+    assert typed_address("127.0.0.1:8000/x") == "http://127.0.0.1:8000/x"
+    assert typed_address("http://example.com") == "http://example.com"
+    assert typed_address("/tmp/page.html") == "/tmp/page.html"
+    assert typed_address("data:text/html,hi") == "data:text/html,hi"
+    assert typed_address("   ") == ""
+}
+
+test "wheel, keys and clicks on the page area reach the page" {
+    let (w, s) = at_rest()
+    w.input_with(mut s, .Wheel { x: 300.0, y: 300.0, dy: 120.0 }, draw, on)
+    assert s.scroll_y == 120.0
+    w.input_with(mut s, .Key { key: .Down, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.scroll_y == 2000.0 - 534.0
+    w.input_with(mut s, .Wheel { x: 300.0, y: 300.0, dy: 500.0 }, draw, on)
+    assert s.scroll_y == 2000.0 - 534.0
+    w.input_with(mut s, .Key { key: .Up, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.scroll_y == 0.0
+
+    s.tasks = []
+    w.input_with(mut s, .Down { x: 300.0, y: 144.0 }, draw, on)
+    w.input_with(mut s, .Up { x: 300.0, y: 144.0 }, draw, on)
+    assert s.tasks.contains(.Click { x: 300.0, y: 100.0 })
+}
+
+test "letting go outside the page is not a click" {
+    let (w, s) = at_rest()
+    w.input_with(mut s, .Down { x: 300.0, y: 144.0 }, draw, on)
+    w.input_with(mut s, .Up { x: 300.0, y: 10.0 }, draw, on)
+    for i in 0u64..s.tasks.len() { assert !(s.tasks[i] is .Click { .. }) }
+}
+
+test "back and forward ask for nothing at the ends of history" {
+    let s = Shown {}
+    let c = on(mut s, .Back, ui.Cmds.new<Msg>())
+    c = on(mut s, .Forward, move c)
+    assert s.tasks.len() == 0u64
+    s.can_back = true
+    let _ = on(mut s, .Back, move c)
+    assert s.tasks == [Task.Back]
+}
