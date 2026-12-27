@@ -284,6 +284,18 @@ pub fn Vm.pin_root(mut vm: Vm, val: JsValue) {
     vm.pinned_roots.push(val)
 }
 
+/// Drops one earlier `pin_root` of `val`, so finished timers and frames do not leak.
+pub fn Vm.unpin_root(mut vm: Vm, val: JsValue) {
+    let i = vm.pinned_roots.len()
+    while i > 0u64 {
+        i -= 1u64
+        if vm.pinned_roots[i].bits == val.bits {
+            let _gone: Option<JsValue> = try vm.pinned_roots.remove(i)
+            return
+        }
+    }
+}
+
 pub fn Vm.push_temp_root(mut vm: Vm, val: JsValue) {
     vm.temp_roots.push(val)
 }

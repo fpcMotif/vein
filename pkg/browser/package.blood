@@ -12,5 +12,6 @@ Package {
         Dep { name: "vein_css" }
         Dep { name: "vein_layout" }
         Dep { name: "vein_render" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

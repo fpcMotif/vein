@@ -32,6 +32,38 @@ pub struct BrowserPage {
     pub dirty_layout: bool
     pub vm_ready: bool
     pub last_js_error: Option<str>
+    /// Every uncaught script error and blocked or failed sub-resource, oldest first.
+    pub problems: Vec<str>
+    /// Set once a script runs out of its budget. The page keeps what it has drawn and runs no more code.
+    pub scripts_halted: bool
+}
+
+/// Interpreter steps one page may spend per `--wait` millisecond (about real time on a laptop core).
+priv const STEPS_PER_WAIT_MS: u64 = 50_000u64
+
+priv fn step_budget(cfg: BrowserConfig) -> u64 {
+    let ms = std.num.clamp(cfg.wait_ms, 1u64, 600_000u64)
+    ms * STEPS_PER_WAIT_MS
+}
+
+priv fn BrowserPage.report(mut page: BrowserPage, message: str) {
+    if page.problems.len() < 200u64 {
+        page.problems.push(own_page_str(message))
+    }
+}
+
+/// Records an uncaught script error, and stops the page's code if it ran out of budget.
+priv fn BrowserPage.script_failed(mut page: BrowserPage, error: str) {
+    if page.vm.steps >= page.vm.step_limit {
+        if !page.scripts_halted {
+            page.scripts_halted = true
+            page.report("script stopped: it ran for longer than --wait allows")
+        }
+        page.last_js_error = .Some("script stopped")
+        return
+    }
+    page.report("Uncaught $error")
+    page.last_js_error = .Some(own_page_str(error))
 }
 
 priv fn own_page_str(s: str) -> str from {} {
@@ -260,7 +292,8 @@ priv fn drain_page_microtasks(mut page: BrowserPage) {
         let next_y = page.vm.step_microtask()
         if next_y is .Some(y) {
             if pump_page_yield(mut page, move y) is .Err(e) {
-                page.last_js_error = .Some("microtask: $e")
+                page.script_failed(e)
+                if page.scripts_halted { return }
             }
         } else {
             break
@@ -268,64 +301,56 @@ priv fn drain_page_microtasks(mut page: BrowserPage) {
     }
 }
 
+/// Runs timers and animation frames on the page's own clock, which jumps straight to the next due
+/// timer, until nothing is left or the clock passes `--wait`.
 priv fn drain_page_event_loop(mut page: BrowserPage) {
     drain_page_microtasks(mut page)
-    // Run pending setTimeout callbacks (ascending delay_ms) and requestAnimationFrame callbacks
-    let round: u32 = 0u32
-    while round < 64u32 {
-        round += 1u32
-        let did_work = false
-
-        // 1. Fire ready timers in ascending delay_ms order (FIFO tie-break)
-        let fired_any_timer = true
-        while fired_any_timer {
-            fired_any_timer = false
-            let best_idx: Option<u64> = .None
-            let best_delay: u64 = std.u64.MAX
-            for ti in 0u64..page.bridge.timers.len() {
-                let entry = page.bridge.timers[ti]
-                if !entry.canceled && !entry.fired && entry.delay_ms < best_delay {
-                    best_delay = entry.delay_ms
-                    best_idx = .Some(ti)
-                }
-            }
-            if best_idx is .Some(bi) {
-                let entry = page.bridge.timers[bi]
-                page.bridge.timers[bi].fired = true
-                did_work = true
-                fired_any_timer = true
-                let y = page.vm.call_js_function(entry.callback, vein_js_vm.JsValue.undefined(), [])
-                let _ = pump_page_yield(mut page, move y)
-                drain_page_microtasks(mut page)
-            }
+    let deadline = page.bridge.perf_tick_ms + page.config.wait_ms.to_f64()
+    while !page.scripts_halted {
+        let next: Option<u64> = .None
+        for ti in 0u64..page.bridge.timers.len() {
+            if next is .Some(bi) && page.bridge.timers[ti].due_ms >= page.bridge.timers[bi].due_ms { continue }
+            next = .Some(ti)
         }
+        let has_frame = page.bridge.raf_queue.len() > 0u64
+        let frame_at = page.bridge.perf_tick_ms + 16.0
+        let timer_first = if next is .Some(bi) { !has_frame || page.bridge.timers[bi].due_ms <= frame_at } else { false }
 
-        // 2. Fire queued requestAnimationFrame callbacks
-        let r_count = page.bridge.raf_queue.len()
-        if r_count > 0u64 {
-            let batch: Vec<RafEntry> = Vec.with_capacity(r_count)
-            for ri in 0u64..r_count {
-                batch.push(page.bridge.raf_queue[ri])
+        if timer_first {
+            let .Some(bi) = next else { break }
+            let entry = page.bridge.timers[bi]
+            if entry.due_ms > deadline { break }
+            if entry.due_ms > page.bridge.perf_tick_ms { page.bridge.perf_tick_ms = entry.due_ms }
+            if entry.repeat_ms is .Some(every) {
+                page.bridge.timers[bi].due_ms = page.bridge.perf_tick_ms + every
+            } else {
+                let _gone: Option<TimerEntry> = try page.bridge.timers.remove(bi)
             }
-            page.bridge.raf_queue = []
-            let ts = page.bridge.perf_tick_ms
-            page.bridge.perf_tick_ms += 16.0
+            run_page_callback(mut page, entry.callback, [])
+            if entry.repeat_ms is .None { page.vm.unpin_root(entry.callback) }
+        } else if has_frame {
+            if frame_at > deadline { break }
+            page.bridge.perf_tick_ms = frame_at
+            let batch = std.mem.replace(mut page.bridge.raf_queue, [])
             for ri in 0u64..batch.len() {
-                let r = batch[ri]
-                if !r.canceled {
-                    did_work = true
-                    let arg_ts = vein_js_vm.JsValue.from_f64(ts)
-                    let y = page.vm.call_js_function(r.callback, vein_js_vm.JsValue.undefined(), [arg_ts])
-                    let _ = pump_page_yield(mut page, move y)
-                    drain_page_microtasks(mut page)
+                if page.scripts_halted { break }
+                if !batch[ri].canceled {
+                    run_page_callback(mut page, batch[ri].callback, [vein_js_vm.JsValue.from_f64(frame_at)])
                 }
+                page.vm.unpin_root(batch[ri].callback)
             }
-        }
-
-        if !did_work {
+        } else {
             break
         }
     }
+}
+
+priv fn run_page_callback(mut page: BrowserPage, callback: vein_js_vm.JsValue, args: [vein_js_vm.JsValue]) {
+    let y = page.vm.call_js_function(callback, vein_js_vm.JsValue.undefined(), args)
+    if pump_page_yield(mut page, move y) is .Err(e) {
+        page.script_failed(e)
+    }
+    if !page.scripts_halted { drain_page_microtasks(mut page) }
 }
 
 /// Temporarily detaches every DOM sibling that follows `script_node` (and its ancestors up to `doc`)
@@ -381,6 +406,7 @@ priv fn ensure_vm_bootstrapped(mut page: BrowserPage) {
         return
     }
     page.vm.init_core_builtins()
+    page.vm.step_limit = step_budget(page.config)
     page.bridge.register_host_fns(mut page.vm)
     let shim = browser_js_bootstrap_shim()
     match vein_js_vm.compile_script(mut page.vm, shim, false) {
@@ -400,6 +426,9 @@ priv fn ensure_vm_bootstrapped(mut page: BrowserPage) {
 
 priv fn run_script_src(mut page: BrowserPage, code: str, is_module: bool) -> Result<vein_js_vm.JsValue, str> {
     ensure_vm_bootstrapped(mut page)
+    if page.scripts_halted {
+        return .Err("script stopped: it ran for longer than --wait allows")
+    }
     let compiled = if is_module {
         vein_js_vm.compile_module(mut page.vm, code)
     } else {
@@ -513,7 +542,7 @@ priv fn run_page_scripts(mut page: BrowserPage, scripts: Vec<ScriptEntry>) {
             sync_named_id_globals(mut page)
             let src = if s.is_module { own_page_str(s.code) } else { bridge_top_level_lexicals(s.code) }
             if run_script_src(mut page, src, s.is_module) is .Err(e) {
-                page.last_js_error = .Some(e)
+                page.script_failed(e)
             }
             restore_after_script(mut page.dom, detached)
         }
@@ -525,19 +554,19 @@ priv fn run_page_scripts(mut page: BrowserPage, scripts: Vec<ScriptEntry>) {
         if s.is_defer {
             let src = if s.is_module { own_page_str(s.code) } else { bridge_top_level_lexicals(s.code) }
             if run_script_src(mut page, src, s.is_module) is .Err(e) {
-                page.last_js_error = .Some(e)
+                page.script_failed(e)
             }
         }
     }
     // 3. DOMContentLoaded (readyState = "interactive")
     page.bridge.ready_state = "interactive"
     if run_script_src(mut page, "document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));", false) is .Err(e) {
-        page.last_js_error = .Some(e)
+        page.script_failed(e)
     }
     // 4. load (readyState = "complete")
     page.bridge.ready_state = "complete"
     if run_script_src(mut page, "window.dispatchEvent(new Event('load', { bubbles: false }));", false) is .Err(e) {
-        page.last_js_error = .Some(e)
+        page.script_failed(e)
     }
     // 5. Drain microtasks, timers, MutationObservers, and requestAnimationFrame
     drain_page_event_loop(mut page)
@@ -566,6 +595,8 @@ pub fn BrowserPage.from_html(url: str, html: str, config: BrowserConfig) -> Brow
         dirty_layout: false
         vm_ready: false
         last_js_error: .None
+        problems: []
+        scripts_halted: false
     }
     if !page.config.no_js {
         let scripts = collect_inline_scripts(page.dom)
@@ -574,26 +605,29 @@ pub fn BrowserPage.from_html(url: str, html: str, config: BrowserConfig) -> Brow
     page
 }
 
-/// Loads a page from URL (`file://`, `data:`, `http://`, or bare local path), including external
-/// `<link rel="stylesheet">` stylesheets and `<script src="...">` scripts.
+/// Loads a page from URL (`https://`, `http://`, `file://`, `data:`, or a bare local path), with its
+/// external stylesheets and scripts.
 pub fn BrowserPage.load(
     url: str,
     config: BrowserConfig,
     mut cookies: CookieJar,
-) -> BrowserPage needs { std.sys.Fs, std.sys.Net, std.sys.Dns } fails { FetchError } {
-    let resp = fetch_resource(url, "GET", [], [], mut cookies)?
+    now_secs: i64 = 0i64,
+) -> BrowserPage needs { std.sys.Fs, http.Client } fails { FetchError } {
+    let timeout_ms = std.num.max(config.wait_ms, 1u64)
+    let resp = fetch_resource(url, "", now_secs, timeout_ms, mut cookies)?
     let final_url = own_page_str(resp.final_url)
     let html = resp.body_str()
     let dom = vein_html.parse_document(html, !config.no_js)
+    let problems: Vec<str> = []
 
     // Load external stylesheets
     let hrefs = collect_stylesheet_hrefs(dom)
     let extra_css: Vec<str> = []
     for i in 0u64..hrefs.len() {
         let sub_url = resolve_subresource_url(final_url, hrefs[i])
-        let css_resp: Option<FetchResponse> = try fetch_resource(sub_url, "GET", [], [], mut cookies)
-        if css_resp is .Some(cr) {
-            extra_css.push(cr.body_str())
+        match load_text_part(final_url, sub_url, now_secs, timeout_ms, mut cookies) {
+            .Ok(css) => extra_css.push(css)
+            .Err(why) => problems.push(why)
         }
     }
 
@@ -611,13 +645,17 @@ pub fn BrowserPage.load(
             {
                 continue
             }
-            let is_defer = dom.has_attr(sid, "defer") || is_mod
-            let src_attr = dom.get_attr(sid, "src")
-            if src_attr is .Some(src_href) {
-                let s_url = resolve_subresource_url(final_url, src_href)
-                let s_resp: Option<FetchResponse> = try fetch_resource(s_url, "GET", [], [], mut cookies)
-                if s_resp is .Some(sr) {
-                    scripts.push(ScriptEntry { node_id: sid, code: sr.body_str(), is_defer, is_module: is_mod })
+            // Module-aware browsers skip the fallback written for old ones.
+            if !is_mod && dom.has_attr(sid, "nomodule") {
+                continue
+            }
+            let has_src = dom.has_attr(sid, "src")
+            let is_defer = (has_src && dom.has_attr(sid, "defer")) || is_mod
+            if has_src {
+                let s_url = resolve_subresource_url(final_url, dom.get_attr(sid, "src") ?? "")
+                match load_text_part(final_url, s_url, now_secs, timeout_ms, mut cookies) {
+                    .Ok(code) => scripts.push(ScriptEntry { node_id: sid, code, is_defer, is_module: is_mod })
+                    .Err(why) => problems.push(why)
                 }
             } else {
                 let code = dom.text_content(sid)
@@ -633,6 +671,14 @@ pub fn BrowserPage.load(
     let vp = vein_core.Size.new(config.width.to_f32(), config.height.to_f32())
     let layout = vein_layout.build_layout_tree(dom, styles, vp, config.ahem)
     let bridge = BrowserDomBridge.new(final_url, config.width, config.height)
+    bridge.cookies = cookies.clone_jar()
+    bridge.now_secs = now_secs
+    if config.profile_dir is .Some(dir) {
+        let _ok: bool = try {
+            bridge.local_storage.load_from_profile(dir, "local_storage.tsv")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
     let page = BrowserPage {
         url: final_url
         config: config.clone()
@@ -646,11 +692,31 @@ pub fn BrowserPage.load(
         dirty_layout: false
         vm_ready: false
         last_js_error: .None
+        problems: move problems
+        scripts_halted: false
     }
     if !page.config.no_js {
         run_page_scripts(mut page, scripts)
+        cookies.cookies = page.bridge.cookies.clone_jar().cookies
     }
     page
+}
+
+/// Fetches a stylesheet or script for `page_url`, or says in one line why it could not.
+priv fn load_text_part(
+    page_url: str,
+    url: str,
+    now_secs: i64,
+    timeout_ms: u64,
+    mut cookies: CookieJar,
+) -> Result<str, str> needs { std.sys.Fs, http.Client } {
+    let resp = try { fetch_resource(url, page_url, now_secs, timeout_ms, mut cookies)? } catch {
+        e => return .Err("not loaded: $url ($e)")
+    }
+    if resp.status >= 400u16 {
+        return .Err("not loaded: $url (HTTP ${resp.status})")
+    }
+    .Ok(resp.body_str())
 }
 
 /// Evaluates arbitrary JavaScript inside the page's live DOM + Window environment.
@@ -738,10 +804,14 @@ pub fn BrowserPage.console_output(page: BrowserPage) -> str from {} {
 // Top-Level CLI Runners (called directly by `app/wire.blood`)
 // ============================================================================
 
+/// Everything the browser commands need from the computer.
+pub bundle LoadHost = { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+
 priv fn load_page_for_cli(
     url: str,
     cfg: BrowserConfig,
-) -> Result<BrowserPage, str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns } {
+) -> Result<BrowserPage, str> needs { LoadHost } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
     let cookies = CookieJar.new()
     if cfg.profile_dir is .Some(dir) {
         let _ok: bool = try {
@@ -749,18 +819,33 @@ priv fn load_page_for_cli(
             true
         } catch { std.sys.IoError { .. } => false }
     }
+    // A public site must not reach this computer's own servers or the home network;
+    // only a person typing such an address can.
+    let access = http.ClientFetchConfig { allow_http: true, allow_private_ips: is_private_target(url) }
     let page = try {
-        BrowserPage.load(url, cfg, mut cookies)?
+        provide { http.DnsLookup, http.ClientFetch(access) } {
+            BrowserPage.load(url, cfg, mut cookies, now_secs)?
+        }
     } catch {
         e => return .Err("failed to load '$url': $e")
     }
     if cfg.profile_dir is .Some(dir) {
-        let _ok: bool = try {
+        let saved: bool = try {
             cookies.save_to_profile(dir)?
+            page.bridge.local_storage.save_to_profile(dir, "local_storage.tsv")?
             true
         } catch { std.sys.IoError { .. } => false }
+        if !saved { page.report("could not save cookies to $dir") }
     }
     .Ok(move page)
+}
+
+/// Prints what went wrong on the page to stderr, unless `--quiet`.
+priv fn print_problems(page: BrowserPage, cfg: BrowserConfig) needs { std.sys.Stdio } {
+    if cfg.quiet { return }
+    for i in 0u64..page.problems.len() {
+        write_page_err("vein: ${page.problems[i]}\n")
+    }
 }
 
 /// `vein shot URL [OUT.png|OUT.ppm]`
@@ -768,7 +853,7 @@ pub fn run_shot(
     url: str,
     out_path: str,
     config: BrowserConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { LoadHost, std.sys.Stdio } {
     let page = match load_page_for_cli(url, config) {
         .Ok(p) => p
         .Err(msg) => {
@@ -776,6 +861,7 @@ pub fn run_shot(
             return 1u8
         }
     }
+    print_problems(page, config)
     let low_out = vein_core.ascii_lower(out_path)
     let bytes = if low_out.ends_with(".ppm") {
         page.render_ppm()
@@ -803,7 +889,7 @@ pub fn run_html(
     url: str,
     html5lib: bool,
     config: BrowserConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { LoadHost, std.sys.Stdio } {
     let page = match load_page_for_cli(url, config) {
         .Ok(p) => p
         .Err(msg) => {
@@ -811,6 +897,7 @@ pub fn run_html(
             return 1u8
         }
     }
+    print_problems(page, config)
     let out = page.dump_dom(html5lib)
     write_page_out(out)
     let ob: [u8] = out
@@ -824,7 +911,7 @@ pub fn run_html(
 pub fn run_dump_layout(
     url: str,
     config: BrowserConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { LoadHost, std.sys.Stdio } {
     let page = match load_page_for_cli(url, config) {
         .Ok(p) => p
         .Err(msg) => {
@@ -832,6 +919,7 @@ pub fn run_dump_layout(
             return 1u8
         }
     }
+    print_problems(page, config)
     let out = page.dump_layout()
     write_page_out(out)
     let ob: [u8] = out
@@ -845,7 +933,7 @@ pub fn run_dump_layout(
 pub fn run_dump_rects(
     url: str,
     config: BrowserConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { LoadHost, std.sys.Stdio } {
     let page = match load_page_for_cli(url, config) {
         .Ok(p) => p
         .Err(msg) => {
@@ -853,6 +941,7 @@ pub fn run_dump_rects(
             return 1u8
         }
     }
+    print_problems(page, config)
     let out = page.dump_rects_json()
     write_page_out(out)
     write_page_out("\n")
@@ -863,7 +952,7 @@ pub fn run_dump_rects(
 pub fn run_dump_display_list(
     url: str,
     config: BrowserConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { LoadHost, std.sys.Stdio } {
     let page = match load_page_for_cli(url, config) {
         .Ok(p) => p
         .Err(msg) => {
@@ -871,6 +960,7 @@ pub fn run_dump_display_list(
             return 1u8
         }
     }
+    print_problems(page, config)
     let out = page.dump_display_list()
     write_page_out(out)
     0u8
@@ -881,7 +971,7 @@ pub fn run_eval(
     url: str,
     code: str,
     config: BrowserConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { LoadHost, std.sys.Stdio } {
     let page = match load_page_for_cli(url, config) {
         .Ok(p) => p
         .Err(msg) => {
@@ -889,6 +979,7 @@ pub fn run_eval(
             return 1u8
         }
     }
+    print_problems(page, config)
     let trimmed = code.trim()
     let eval_out: Option<str> = .None
     if trimmed.len() > 0u64 && trimmed != "''" && trimmed != "\"\"" {
@@ -922,7 +1013,7 @@ priv fn interactive_help_text() -> str {
 pub fn run_open_interactive(
     url: str,
     config: BrowserConfig,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { LoadHost, std.sys.Stdio } {
     let page = match load_page_for_cli(url, config) {
         .Ok(p) => p
         .Err(msg) => {
@@ -930,6 +1021,7 @@ pub fn run_open_interactive(
             return 1u8
         }
     }
+    print_problems(page, config)
     let hist = SessionHistory.new(page.url)
     write_page_out("vein browser: loaded ${page.url} (${config.width}x${config.height}) — type :help or :quit\n")
     let logs = page.console_output()
@@ -976,7 +1068,7 @@ priv fn handle_interactive_cmd(
     mut hist: SessionHistory,
     cfg: BrowserConfig,
     raw_line: str,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) -> bool needs { LoadHost, std.sys.Stdio } {
     let line = raw_line.trim()
     if line.len() == 0u64 {
         return true

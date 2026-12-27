@@ -10,6 +10,10 @@ pub struct Cookie {
     pub max_age: Option<i64>
     pub http_only: bool
     pub secure: bool
+    /// `true` when the server sent no `Domain`, so only this exact host may receive the cookie.
+    pub host_only: bool
+    /// Unix seconds after which the cookie is dead; `.None` for a session cookie.
+    pub expires_at: Option<i64>
 }
 
 pub struct CookieJar {
@@ -54,6 +58,7 @@ pub enum FetchError {
     TooManyRedirects
     UnsupportedScheme(str)
     HttpParse(str)
+    Blocked(str)
 }
 
 priv fn own_net_str(s: str) -> str from {} {
@@ -98,7 +103,10 @@ priv fn parse_i64_simple(s: str) -> Option<i64> {
         if c < 48u8 || c > 57u8 {
             return .None
         }
-        acc = acc * 10i64 + (c - 48u8).to_i64()
+        // Clamp absurd values: a server picks these digits, so they must never trap.
+        if acc < 1_000_000_000_000i64 {
+            acc = acc * 10i64 + (c - 48u8).to_i64()
+        }
         i += 1u64
     }
     if neg { .Some(0i64 - acc) } else { .Some(acc) }
@@ -160,12 +168,37 @@ priv fn path_matches(req_path: str, cookie_path: str) -> bool {
     cb[cb.len() - 1u64] == 47u8 || pb[cb.len()] == 47u8
 }
 
+/// `Domain=` rule: the host must sit under the domain, which needs an inner dot and must not be an IP address.
+priv fn may_set_domain(req_host: str, cookie_domain: str) -> bool {
+    if vein_core.ascii_eq_ignore_case(req_host, cookie_domain) {
+        return true
+    }
+    if http.parse_ip(req_host) is .Some(_) || !domain_matches(req_host, cookie_domain) {
+        return false
+    }
+    let db: [u8] = cookie_domain
+    let dot = std.bytes.find_byte(db, 0u64, db.len(), 46u8)
+    dot > 0u64 && dot + 1u64 < db.len()
+}
+
+pub fn CookieJar.clone_jar(jar: CookieJar) -> CookieJar {
+    CookieJar { cookies: jar.cookies.clone() }
+}
+
 pub fn CookieJar.new() -> CookieJar {
     CookieJar { cookies: [] }
 }
 
 /// Parses a `Set-Cookie` header value (or `document.cookie` assignment) and updates the jar.
-pub fn CookieJar.set_from_header(mut jar: CookieJar, header_val: str, req_host: str, req_path: str) {
+pub fn CookieJar.set_from_header(
+    mut jar: CookieJar,
+    header_val: str,
+    req_host: str,
+    req_path: str,
+    now_secs: i64 = 0i64,
+    is_https: bool = true,
+    from_script: bool = false,
+) {
     let b: [u8] = header_val
     // Split on ';'
     let parts: Vec<str> = []
@@ -197,6 +230,8 @@ pub fn CookieJar.set_from_header(mut jar: CookieJar, header_val: str, req_host: 
     let max_age: Option<i64> = .None
     let http_only = false
     let secure = false
+    let host_only = true
+    let expires_attr: Option<i64> = .None
 
     for idx in 1u64..parts.len() {
         let pb: [u8] = parts[idx]
@@ -212,8 +247,10 @@ pub fn CookieJar.set_from_header(mut jar: CookieJar, header_val: str, req_host: 
                 let db: [u8] = d_low
                 if db.len() > 0u64 && db[0] == 46u8 {
                     domain = std.text.from_utf8_slice(db[1u64..db.len()]) ?? d_low
+                    host_only = false
                 } else if db.len() > 0u64 {
                     domain = d_low
+                    host_only = false
                 }
             } else if vein_core.ascii_eq_ignore_case(aname, "path") {
                 if aval != "" {
@@ -221,6 +258,10 @@ pub fn CookieJar.set_from_header(mut jar: CookieJar, header_val: str, req_host: 
                 }
             } else if vein_core.ascii_eq_ignore_case(aname, "max-age") {
                 max_age = parse_i64_simple(aval)
+            } else if vein_core.ascii_eq_ignore_case(aname, "expires") {
+                if http.parse_date(aval) is .Some(t) {
+                    expires_attr = .Some(t.ns / 1_000_000_000i64)
+                }
             }
         } else {
             let flag = trim_ascii_slice(pb, 0u64, pb.len())
@@ -232,11 +273,21 @@ pub fn CookieJar.set_from_header(mut jar: CookieJar, header_val: str, req_host: 
         }
     }
 
+    // A host may only set cookies for itself or a parent it belongs to, never for a bare suffix like `com`.
+    if !host_only && !may_set_domain(req_host, domain) {
+        return
+    }
+    if (secure && !is_https) || (http_only && from_script) {
+        return
+    }
+    let expires_at: Option<i64> = if max_age is .Some(ma) { .Some(now_secs + ma) } else { expires_attr }
+
     // Remove existing cookie with same (name, domain, path)
     let kept: Vec<Cookie> = Vec.with_capacity(jar.cookies.len() + 1u64)
     for ci in 0u64..jar.cookies.len() {
         let .Some(c) = jar.cookies.get_view(ci) else { continue }
         if c.name == name && c.domain == domain && c.path == path {
+            if from_script && c.http_only { return }
             continue
         }
         kept.push(Cookie {
@@ -247,17 +298,26 @@ pub fn CookieJar.set_from_header(mut jar: CookieJar, header_val: str, req_host: 
             max_age: c.max_age
             http_only: c.http_only
             secure: c.secure
+            host_only: c.host_only
+            expires_at: c.expires_at
         })
     }
-    let expired = if max_age is .Some(ma) { ma <= 0i64 } else { false }
+    let expired = if expires_at is .Some(at) { at <= now_secs } else { false }
     if !expired {
-        kept.push(Cookie { name, value, domain, path, max_age, http_only, secure })
+        kept.push(Cookie { name, value, domain, path, max_age, http_only, secure, host_only, expires_at })
     }
     jar.cookies = kept
 }
 
 /// Formats matching cookies into a `Cookie:` request header value (or `document.cookie` string).
-pub fn CookieJar.cookie_header(jar: CookieJar, host: str, path: str, include_http_only: bool) -> str {
+pub fn CookieJar.cookie_header(
+    jar: CookieJar,
+    host: str,
+    path: str,
+    include_http_only: bool,
+    now_secs: i64 = 0i64,
+    is_https: bool = true,
+) -> str {
     let out = std.bytes.Bytes.new()
     let first = true
     for i in 0u64..jar.cookies.len() {
@@ -265,7 +325,14 @@ pub fn CookieJar.cookie_header(jar: CookieJar, host: str, path: str, include_htt
         if !include_http_only && c.http_only {
             continue
         }
-        if !domain_matches(host, c.domain) || !path_matches(path, c.path) {
+        if c.secure && !is_https {
+            continue
+        }
+        if c.expires_at is .Some(at) && at <= now_secs {
+            continue
+        }
+        let host_ok = if c.host_only { vein_core.ascii_eq_ignore_case(host, c.domain) } else { domain_matches(host, c.domain) }
+        if !host_ok || !path_matches(path, c.path) {
             continue
         }
         if !first {
@@ -296,6 +363,10 @@ pub fn CookieJar.save_to_profile(jar: CookieJar, profile_dir: str) needs { std.s
         out.push_str(c.name)
         out.push_byte(9u8)
         out.push_str(c.value)
+        out.push_byte(9u8)
+        out.push_str(if c.host_only { "1" } else { "0" })
+        out.push_byte(9u8)
+        if c.expires_at is .Some(at) { out.push_i64(at) }
         out.push_byte(10u8)
     }
     let file_path = "$profile_dir/cookies.tsv"
@@ -340,6 +411,8 @@ priv fn parse_cookie_tsv_line(mut jar: CookieJar, line: [u8]) {
             name: own_net_str(cols[4])
             value: own_net_str(cols[5])
             max_age: .None
+            host_only: cols.len() >= 7u64 && cols[6] == "1"
+            expires_at: if cols.len() >= 8u64 { parse_i64_simple(cols[7]) } else { .None }
         })
     }
 }
@@ -495,7 +568,7 @@ pub fn FetchResponse.header(resp: FetchResponse, name: str) -> Option<str> from 
 }
 
 pub fn FetchResponse.body_str(resp: FetchResponse) -> str from {} {
-    std.text.from_utf8_slice(resp.body) ?? ""
+    decode_text_body(resp.body.view_of(), resp.header("content-type") ?? "")
 }
 
 /// Loads `data:` URLs, `file://` URLs, or bare local filesystem paths.
@@ -547,7 +620,7 @@ pub fn load_local_or_data(target: str) -> FetchResponse needs { std.sys.Fs } fai
         status_text: "OK"
         headers: [FetchHeader { name: "content-type", value: guess_mime_type(target) }]
         body: bytes
-        final_url: "file://$target"
+        final_url: "file://${absolute_path(target)}"
     }
 }
 
@@ -562,30 +635,6 @@ priv fn guess_mime_type(path: str) -> str {
     "application/octet-stream"
 }
 
-priv fn resolve_socket_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { FetchError } {
-    if host == "localhost" || host == "127.0.0.1" {
-        return std.sys.SocketAddr.localhost(port)
-    }
-    let ip_try: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, port)
-    if ip_try is .Some(addr) {
-        return addr
-    }
-    let resolved = try {
-        std.sys.Dns.resolve(host)?
-    } catch {
-        _e => fail .Network("DNS resolution failed for $host")
-    }
-    let addrs = try {
-        std.sys.SocketAddr.from_dns(resolved, port)?
-    } catch {
-        std.Malformed { .. } => fail .Network("invalid DNS address for $host")
-    }
-    if addrs.len() == 0u64 {
-        fail .Network("no IP addresses resolved for $host")
-    }
-    addrs[0]
-}
-
 priv fn is_redirect_status(code: u16) -> bool {
     code == 301u16 || code == 302u16 || code == 303u16 || code == 307u16 || code == 308u16
 }
@@ -598,137 +647,173 @@ priv fn resolve_redirect_url(base: vein_core.Url, loc: str) -> str from {} {
     }
 }
 
-/// Fetches a resource via `data:`, `file://`, local path, or HTTP/1.1 (`http://`) with
-/// cookie-jar integration and automatic redirect following (up to 10 hops).
+priv fn absolute_path(path: str) -> str needs { std.sys.Fs } {
+    let abs: Option<str> = try std.sys.Fs.resolve(path)
+    match abs {
+        .Some(p) => p
+        .None => own_net_str(path)
+    }
+}
+
+/// Windows-1252 code points for bytes `0x80..=0x9F`; every other byte maps to itself.
+priv const CP1252_HIGH: [u32; 32] = [
+    0x20ACu32, 0x81u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x8Du32, 0x017Du32, 0x8Fu32,
+    0x90u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x9Du32, 0x017Eu32, 0x0178u32,
+]
+
+priv fn push_code_point(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decodes a text body. Valid UTF-8 is kept. Anything else becomes U+FFFD where the server said UTF-8,
+/// or Windows-1252 as other browsers assume for undeclared legacy pages. It never drops the page.
+pub fn decode_text_body(body: [u8], content_type: str) -> str from {} {
+    let start: u64 = if body.len() >= 3u64 && body[0] == 0xEFu8 && body[1] == 0xBBu8 && body[2] == 0xBFu8 { 3u64 } else { 0u64 }
+    let valid: Option<str> = try std.text.from_utf8_slice(body[start..body.len()])
+    if valid is .Some(s) {
+        return s
+    }
+    let low = vein_core.ascii_lower(content_type)
+    if low.contains("utf-8") || low.contains("utf8") || start == 3u64 {
+        return std.text.from_utf8_lossy(body)
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + body.len() / 8u64)
+    for i in 0u64..body.len() {
+        let b = body[i]
+        push_code_point(mut out, if b >= 0x80u8 && b <= 0x9Fu8 { CP1252_HIGH[(b - 0x80u8).to_u64()] } else { b.to_u32() })
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn url_scheme(url: str) -> str from {} {
+    let parsed: Option<vein_core.Url> = try vein_core.Url.parse(url)
+    if parsed is .Some(u) { own_net_str(u.scheme) } else { "" }
+}
+
+/// The host a URL names, or `""`.
+pub fn url_host(url: str) -> str from {} {
+    let parsed: Option<vein_core.Url> = try vein_core.Url.parse(url)
+    if parsed is .Some(u) { own_net_str(u.host) } else { "" }
+}
+
+/// Whether the document at `page_url` may load `target`. A web page never reaches local files,
+/// and an `https:` page never loads plain `http:` parts.
+pub fn may_load(page_url: str, target: str) -> bool {
+    let from = url_scheme(page_url)
+    let to = url_scheme(target)
+    if to == "data" { return true }
+    if from == "https" { return to == "https" }
+    if from == "http" { return to == "http" || to == "https" }
+    if from == "data" { return to == "http" || to == "https" }
+    true
+}
+
+/// Whether `url` names this computer or a private network, which only a person may open directly.
+pub fn is_private_target(url: str) -> bool {
+    let host = url_host(url)
+    if host == "" { return false }
+    host == "localhost" || host.ends_with(".localhost") || http.is_private(host)
+}
+
+/// Cookies travel to another host only when one is a parent domain of the other.
+priv fn same_site(a: str, b: str) -> bool {
+    domain_matches(a, b) || domain_matches(b, a)
+}
+
+/// The largest single response a page may pull in.
+pub const MAX_RESPONSE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Fetches `data:`, `file:`, a local path, or HTTP(S), following up to 10 redirects.
+///
+/// `page_url` is `""` for an address a person opened, else the document asking. Redirects may only
+/// lead to HTTP(S), so no server can point the browser at a local file.
 pub fn fetch_resource(
     target: str,
-    method: str,
-    req_headers: Vec<FetchHeader>,
-    req_body: Vec<u8>,
+    page_url: str,
+    now_secs: i64,
+    timeout_ms: u64,
     mut cookies: CookieJar,
-) -> FetchResponse needs { std.sys.Fs, std.sys.Net, std.sys.Dns } fails { FetchError } {
+) -> FetchResponse needs { std.sys.Fs, http.Client } fails { FetchError } {
+    if page_url != "" && !may_load(page_url, target) {
+        fail .Blocked("$target is not allowed from $page_url")
+    }
     let cur_url = own_net_str(target)
-    let cur_method = own_net_str(method)
-    let cur_body = req_body.clone()
-    let hops: u32 = 0u32
+    let page_host = url_host(page_url)
 
-    while hops <= 10u32 {
-        let parsed_opt: Option<vein_core.Url> = try vein_core.Url.parse(cur_url)
-        let .Some(u) = parsed_opt else {
+    for hop in 0u32..11u32 {
+        let parsed: Option<vein_core.Url> = try vein_core.Url.parse(cur_url)
+        let is_web = if parsed is .Some(p) { p.is_http() } else { false }
+        if !is_web {
+            if hop > 0u32 {
+                fail .Blocked("redirect to $cur_url")
+            }
             return load_local_or_data(cur_url)?
         }
-        if u.is_data() || u.is_file() {
-            return load_local_or_data(cur_url)?
-        }
-        if !vein_core.ascii_eq_ignore_case(u.scheme, "http") {
-            fail .UnsupportedScheme("unsupported scheme '${u.scheme}' (HTTP/1.1, file://, data: supported)")
+        let .Some(u) = parsed else { fail .InvalidUrl(cur_url) }
+        if hop > 0u32 && page_url != "" && !may_load(page_url, cur_url) {
+            fail .Blocked("redirect to $cur_url")
         }
 
-        let port = u.port ?? 80u16
-        let addr = resolve_socket_addr(u.host, port)?
-        let fd = try {
-            std.sys.Net.connect(addr, .None)?
-        } catch {
-            std.sys.IoError { .. } => fail .Network("TCP connect failed to ${u.host}:$port")
-        }
-
+        let is_https = u.scheme == "https"
         let req_path = if u.path == "" { "/" } else { own_net_str(u.path) }
-        let target_line = if u.query is .Some(q) { "$req_path?$q" } else { own_net_str(req_path) }
-        let host_hdr = if port == 80u16 { own_net_str(u.host) } else { "${u.host}:$port" }
+        let use_cookies = page_host == "" || same_site(u.host, page_host)
+        // The fragment stays in the browser.
+        let wire_url = vein_core.Url { scheme: own_net_str(u.scheme), host: own_net_str(u.host), port: u.port, path: own_net_str(req_path), query: u.query.clone(), fragment: .None }.to_str()
+        let cookie_val = if use_cookies { cookies.cookie_header(u.host, req_path, true, now_secs, is_https) } else { "" }
 
-        let hdrs: Vec<vein_node_rt.HttpHeader> = [
-            vein_node_rt.HttpHeader { name: "Host", value: host_hdr }
-            vein_node_rt.HttpHeader { name: "User-Agent", value: "Vein/0.1 (Pure-Blood)" }
-            vein_node_rt.HttpHeader { name: "Connection", value: "close" }
-        ]
-        let cookie_val = cookies.cookie_header(u.host, req_path, true)
-        if cookie_val != "" {
-            hdrs.push(vein_node_rt.HttpHeader { name: "Cookie", value: cookie_val })
-        }
-        for hi in 0u64..req_headers.len() {
-            let .Some(h) = req_headers.get_view(hi) else { continue }
-            hdrs.push(vein_node_rt.HttpHeader { name: own_net_str(h.name), value: own_net_str(h.value) })
-        }
-
-        let wire_req = vein_node_rt.serialize_http_request(vein_node_rt.HttpRequest {
-            method: own_net_str(cur_method)
-            target: target_line
-            version: "HTTP/1.1"
-            headers: hdrs
-            body: cur_body.clone()
-        })
-        let send_res = try {
-            std.sys.Net.send(fd, wire_req)?
-            true
+        let resp = try {
+            let req = http.ClientRequest.get(wire_url)
+                .with_header("User-Agent", "Mozilla/5.0 (compatible; Vein/0.1)")?
+                .with_header("Accept", "text/html,application/xhtml+xml,image/png,image/jpeg,image/gif,image/webp,*/*;q=0.8")?
+                .with_header("Accept-Language", "en,zh-CN;q=0.8,zh;q=0.7")?
+                .with_header("Accept-Encoding", "gzip")?
+                .with_timeout(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+                .with_max_response_bytes(MAX_RESPONSE_BYTES)
+            let with_cookies = if cookie_val != "" { req.with_header("Cookie", cookie_val)? } else { req }
+            http.Client.execute(with_cookies)?
         } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !send_res {
-            std.sys.Net.close_quiet(move fd)
-            fail .Network("failed sending HTTP request")
+            http.ClientError.Request { method: _, url: _, kind } => fail .Network("$cur_url: $kind")
+            http.ClientError.Response { kind, .. } => fail .HttpParse("$cur_url: $kind")
+            e => fail .Network("$cur_url: $e")
         }
 
-        let raw_buf = std.bytes.Bytes.with_capacity(4096u64)
-        let chunk = std.bytes.Bytes.with_capacity(4096u64)
-        let read_failed = false
-        while true {
-            chunk.clear()
-            let got = try {
-                std.sys.Net.recv_upto(fd, mut chunk, 16384u64)?
-            } catch {
-                std.sys.IoError { .. } => {
-                    read_failed = true
-                    0u64
-                }
+        let set_cookies = resp.headers.get_all("set-cookie")
+        if use_cookies {
+            for ci in 0u64..set_cookies.len() {
+                cookies.set_from_header(set_cookies[ci], u.host, req_path, now_secs, is_https, false)
             }
-            if got == 0u64 {
-                break
-            }
-            raw_buf.push_bytes(chunk.view_of())
         }
-        std.sys.Net.close_quiet(move fd)
-        if read_failed && raw_buf.len() == 0u64 {
-            fail .Network("failed reading HTTP response")
-        }
-
-        let parsed_resp = try {
-            vein_node_rt.parse_http_response(raw_buf.view_of())?
-        } catch {
-            _e => fail .HttpParse("malformed HTTP response from $cur_url")
-        }
-
-        let resp_headers: Vec<FetchHeader> = Vec.with_capacity(parsed_resp.headers.len())
-        let location_hdr: Option<str> = .None
-        for ri in 0u64..parsed_resp.headers.len() {
-            let .Some(h) = parsed_resp.headers.get_view(ri) else { continue }
-            if vein_core.ascii_eq_ignore_case(h.name, "set-cookie") {
-                cookies.set_from_header(h.value, u.host, req_path)
-            }
-            if vein_core.ascii_eq_ignore_case(h.name, "location") {
-                location_hdr = .Some(own_net_str(h.value))
-            }
-            resp_headers.push(FetchHeader { name: own_net_str(h.name), value: own_net_str(h.value) })
-        }
-
-        if is_redirect_status(parsed_resp.status) {
-            if location_hdr is .Some(loc) {
+        if is_redirect_status(resp.status) {
+            if resp.header("location") is .Some(loc) {
                 cur_url = resolve_redirect_url(u, loc)
-                if parsed_resp.status == 303u16 {
-                    cur_method = "GET"
-                    cur_body = []
-                }
-                hops += 1u32
                 continue
             }
         }
 
-        return FetchResponse {
-            status: parsed_resp.status
-            status_text: parsed_resp.reason
-            headers: resp_headers
-            body: parsed_resp.body
-            final_url: cur_url
+        let headers: Vec<FetchHeader> = []
+        for h in resp.headers.entries() {
+            headers.push(FetchHeader { name: own_net_str(h.name), value: std.text.from_utf8_lossy(h.value.view_of()) })
         }
+        let encoding = vein_core.ascii_lower(resp.header("content-encoding") ?? "")
+        let body: Vec<u8> = if encoding == "" || encoding == "identity" {
+            resp.body.clone()
+        } else {
+            try { http.decode_content(encoding, resp.body.view_of(), MAX_RESPONSE_BYTES)? } catch {
+                e => fail .HttpParse("$cur_url: $e")
+            }
+        }
+        return FetchResponse { status: resp.status, status_text: "", headers, body, final_url: cur_url }
     }
     fail .TooManyRedirects
 }

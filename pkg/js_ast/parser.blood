@@ -1379,6 +1379,7 @@ priv fn parse_fn_params_and_body(
     let saved_loop = p.loop_depth
     let saved_switch = p.switch_depth
     let saved_static = p.in_class_static_block
+    let saved_in = p.allow_in
     let saved_labels_len = p.labels.len()
 
     p.in_function = true
@@ -1390,6 +1391,8 @@ priv fn parse_fn_params_and_body(
     p.loop_depth = 0
     p.switch_depth = 0
     p.in_class_static_block = false
+    // A `for (var f = function () { ... } ...)` head forbids `in` only outside the function.
+    p.allow_in = true
     // Function boundary isolates labels; stash active labels temporarily.
     let stashed_labels: Vec<LabelEntry> = Vec.new()
     while p.labels.len() > 0 {
@@ -1450,6 +1453,7 @@ priv fn parse_fn_params_and_body(
     p.loop_depth = saved_loop
     p.switch_depth = saved_switch
     p.in_class_static_block = saved_static
+    p.allow_in = saved_in
     p.labels.clear()
     while stashed_labels.len() > 0 {
         let lbl_opt: Option<LabelEntry> = try stashed_labels.pop()
