@@ -9,6 +9,7 @@ use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::range::Range;
 
+use crate::document::PendingStylesheet;
 use crate::layout::damage::ALL_DAMAGE;
 use crate::net::{ResourceHandler, StylesheetHandler};
 use crate::node::{CanvasData, NodeFlags, SpecialElementData};
@@ -389,7 +390,11 @@ impl DocumentMutator<'_> {
         let attr = &name.local;
 
         if name.expanded() == nsname!("media") && matches!(tag.as_ref(), "style" | "link") {
+            let is_link = *tag == local_name!("link");
             self.doc.update_stylesheet_media(node_id, value);
+            if is_link && node_is_in_document && !self.doc.node_has_stylesheet(node_id) {
+                self.load_linked_stylesheet(node_id);
+            }
             return;
         }
 
@@ -464,12 +469,18 @@ impl DocumentMutator<'_> {
                 && *attr == local_name!("href"))
         {
             self.load_image(node_id);
+        } else if (tag, attr) == tag_and_attr!("img", "loading") {
+            if !value.eq_ignore_ascii_case("lazy") && self.doc.lazy_images.contains(&node_id) {
+                self.load_image(node_id);
+            }
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
         } else if (tag, attr) == tag_and_attr!("link", "href")
             || (tag, attr) == tag_and_attr!("link", "rel")
         {
             self.load_linked_stylesheet(node_id);
+        } else if (tag, attr) == tag_and_attr!("link", "disabled") {
+            self.doc.deferred_stylesheets.remove(&node_id);
         } else if (tag, attr) == tag_and_attr!("iframe", "src")
             || (tag, attr) == tag_and_attr!("iframe", "srcdoc")
         {
@@ -577,13 +588,25 @@ impl DocumentMutator<'_> {
         let attr = &name.local;
 
         if name.expanded() == nsname!("media") && matches!(tag.as_ref(), "style" | "link") {
+            let is_link = *tag == local_name!("link");
             self.doc.update_stylesheet_media(node_id, "");
+            if is_link && node_is_in_document && !self.doc.node_has_stylesheet(node_id) {
+                self.load_linked_stylesheet(node_id);
+            }
             return;
         }
 
-        if *attr == local_name!("disabled") && element.can_be_disabled() {
-            node.enable();
-            return;
+        if *attr == local_name!("disabled") {
+            if element.can_be_disabled() {
+                node.enable();
+                return;
+            }
+            if *tag == local_name!("link") {
+                if node_is_in_document && !self.doc.node_has_stylesheet(node_id) {
+                    self.load_linked_stylesheet(node_id);
+                }
+                return;
+            }
         }
 
         if name.expanded() == nsname!("style") {
@@ -595,12 +618,19 @@ impl DocumentMutator<'_> {
             self.recompute_is_animating = true;
         } else if (tag, attr) == tag_and_attr!("link", "href") {
             self.unload_stylesheet(node_id);
+        } else if (tag, attr) == tag_and_attr!("link", "rel") {
+            self.doc.deferred_stylesheets.remove(&node_id);
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
         } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
             self.doc.remove_pending_image_waiter(node_id);
+            self.doc.lazy_images.remove(&node_id);
             self.doc.nodes[node_id].clear_image_data();
+        } else if (tag, attr) == tag_and_attr!("img", "loading") && node_is_in_document {
+            if self.doc.lazy_images.contains(&node_id) {
+                self.load_image(node_id);
+            }
         }
         if selection_changed {
             self.doc
@@ -1332,6 +1362,16 @@ impl<'doc> DocumentMutator<'doc> {
                 doc.remove_from_id_map(&id_attr, node_id);
             }
 
+            if !doc.lazy_images.is_empty() {
+                doc.lazy_images.remove(&node_id);
+            }
+            if !doc.pending_stylesheets.is_empty() {
+                doc.remove_pending_stylesheet_waiter(node_id);
+            }
+            if !doc.deferred_stylesheets.is_empty() {
+                doc.deferred_stylesheets.remove(&node_id);
+            }
+
             let node = &mut doc.nodes[node_id];
             let NodeData::Element(ref mut element) = node.data else {
                 return;
@@ -1388,8 +1428,13 @@ impl<'doc> DocumentMutator<'doc> {
         }
     }
 
-    fn load_linked_stylesheet(&mut self, target_id: NodeId) {
+    pub(crate) fn load_linked_stylesheet(&mut self, target_id: NodeId) {
+        self.doc.deferred_stylesheets.remove(&target_id);
         let node = &self.doc.nodes[target_id];
+
+        if node.attr(local_name!("disabled")).is_some() {
+            return;
+        }
 
         let mut is_in_head = false;
         let mut parent_id = node.parent;
@@ -1408,20 +1453,59 @@ impl<'doc> DocumentMutator<'doc> {
         let (Some(rels), Some(href)) = (rel_attr, href_attr) else {
             return;
         };
-        if !rels
-            .split_ascii_whitespace()
-            .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
-        {
+        let mut has_stylesheet = false;
+        for rel in rels.split_ascii_whitespace() {
+            if rel.eq_ignore_ascii_case("alternate") {
+                return;
+            }
+            if rel.eq_ignore_ascii_case("stylesheet") {
+                has_stylesheet = true;
+            }
+        }
+        if !has_stylesheet {
             return;
         }
 
         let Some(url) = self.doc.url.resolve_relative(href) else {
             return;
         };
+        if media_attr
+            .as_deref()
+            .is_some_and(|m| !self.doc.media_matches(m))
+        {
+            self.doc.deferred_stylesheets.insert(target_id);
+            return;
+        }
+        let url_str = url.as_str().to_string();
+
+        if let Some((cached_sheet, cached_media)) = self.doc.stylesheet_cache.get(&url_str).cloned()
+        {
+            let sheet = if cached_media == media_attr {
+                cached_sheet
+            } else {
+                self.doc.clone_stylesheet_wrapper(&cached_sheet)
+            };
+            self.doc.add_stylesheet_for_node(sheet, target_id);
+            return;
+        }
+
+        let is_critical = is_in_head && !self.doc.net_provider.is_noop();
+
+        if let Some(pending) = self.doc.pending_stylesheets.get_mut(&url_str) {
+            if !pending.waiters.contains(&target_id) {
+                pending.waiters.push(target_id);
+            }
+            let req_id = pending.request_id;
+            if is_critical {
+                self.doc.pending_critical_resources.insert(req_id);
+            }
+            return;
+        }
+
         let handler = ResourceHandler::new(
             self.doc.tx.clone(),
             self.doc.id(),
-            Some(node.id),
+            Some(target_id),
             url.clone(),
             self.doc.shell_provider.clone(),
             StylesheetHandler {
@@ -1430,19 +1514,21 @@ impl<'doc> DocumentMutator<'doc> {
                 abort_signal: self.doc.abort_signal.clone(),
             },
         );
+        let request_id = handler.request_id();
 
         // Like browsers, fetch a stylesheet whose media doesn't match, but don't block
         // rendering on it
-        if is_in_head
-            && !self.doc.net_provider.is_noop()
-            && media_attr
-                .as_deref()
-                .is_none_or(|media| self.doc.media_matches(media))
-        {
-            self.doc
-                .pending_critical_resources
-                .insert(handler.request_id());
+        if is_critical {
+            self.doc.pending_critical_resources.insert(request_id);
         }
+
+        self.doc.pending_stylesheets.insert(
+            url_str,
+            PendingStylesheet {
+                request_id,
+                waiters: vec![target_id],
+            },
+        );
 
         self.doc.net_provider.fetch(
             self.doc.id(),
@@ -1452,6 +1538,9 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn unload_stylesheet(&mut self, node_id: NodeId) {
+        self.doc.remove_pending_stylesheet_waiter(node_id);
+        self.doc.deferred_stylesheets.remove(&node_id);
+
         let node = &mut self.doc.nodes[node_id];
         let Some(element) = node.element_data_mut() else {
             unreachable!();
@@ -1466,25 +1555,37 @@ impl<'doc> DocumentMutator<'doc> {
             }
         };
 
-        let guard = self.doc.guard.read();
-        self.doc.stylist.remove_stylesheet(stylesheet, &guard);
-        self.doc
-            .stylist
-            .force_stylesheet_origins_dirty(Origin::Author.into());
-
         self.doc.nodes_to_stylesheet.remove(&node_id);
         self.doc.stylesheet_generation += 1;
+
+        if !self
+            .doc
+            .nodes_to_stylesheet
+            .values()
+            .any(|sheet| *sheet == stylesheet)
+        {
+            let guard = self.doc.guard.read();
+            self.doc.stylist.remove_stylesheet(stylesheet, &guard);
+            self.doc
+                .stylist
+                .force_stylesheet_origins_dirty(Origin::Author.into());
+        }
     }
 
     /// Load the image of an `<img>`, or the href of an SVG `<image>` or `<feImage>`,
     /// which usvg reads from the image cache when parsing the `<svg>`.
     fn load_image(&mut self, target_id: NodeId) {
         self.doc.remove_pending_image_waiter(target_id);
+        self.doc.lazy_images.remove(&target_id);
 
         let Some(element) = self.doc.nodes[target_id].element_data() else {
             return;
         };
         let is_html_img = element.is_html_img();
+        let is_lazy = is_html_img
+            && element
+                .attr(local_name!("loading"))
+                .is_some_and(|v| v.eq_ignore_ascii_case("lazy"));
         let raw_src = element.image_source_attr();
         let has_src = raw_src.is_some();
         let Some(src) = raw_src
@@ -1522,6 +1623,11 @@ impl<'doc> DocumentMutator<'doc> {
                     timestamp,
                 );
             }
+            return;
+        }
+
+        if is_lazy {
+            self.doc.lazy_images.insert(target_id);
             return;
         }
 

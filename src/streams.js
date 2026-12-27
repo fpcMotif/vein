@@ -1,5 +1,5 @@
 // Streams. This file only runs when a page first asks for one of these classes.
-(function (G) {
+(function (G, N) {
 "use strict";
 const later = () => { let ok, no; const p = new Promise((a, b) => { ok = a; no = b; }); p.catch(() => {}); return { p, ok, no }; };
 const sizeOf = (s, c) => s && s.size ? s.size(c) : 1;
@@ -134,5 +134,10 @@ class CountQueuingStrategy { constructor(o) { this.highWaterMark = o.highWaterMa
 class ByteLengthQueuingStrategy { constructor(o) { this.highWaterMark = o.highWaterMark; } size(c) { return c.byteLength; } }
 class TextEncoderStream extends TransformStream { constructor() { const e = new TextEncoder(); let high = ""; super({ transform(s, c) { s = high + s; high = ""; if (/[\ud800-\udbff]$/.test(s)) { high = s.slice(-1); s = s.slice(0, -1); } if (s) c.enqueue(e.encode(s)); }, flush(c) { if (high) c.enqueue(e.encode(high)); } }); this.encoding = "utf-8"; } }
 class TextDecoderStream extends TransformStream { constructor(l, o) { const d = new TextDecoder(l, o); super({ transform(b, c) { const s = d.decode(b, { stream: true }); if (s) c.enqueue(s); }, flush(c) { const s = d.decode(); if (s) c.enqueue(s); } }); this.encoding = d.encoding; } }
-return { ReadableStream, ReadableStreamDefaultReader, WritableStream, WritableStreamDefaultWriter, TransformStream, CountQueuingStrategy, ByteLengthQueuingStrategy, TextEncoderStream, TextDecoderStream };
+const zipKind = (f) => { const k = ["gzip", "deflate", "deflate-raw"].indexOf(String(f)); if (k < 0) throw new TypeError("Unsupported compression format: " + f); return k; };
+const zipChunk = (x) => { if (x instanceof ArrayBuffer) return new Uint8Array(x); if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength); throw new TypeError("Chunk must be a BufferSource"); };
+const makeZip = (f, dec) => { const k = zipKind(f), bufs = []; let len = 0; return new TransformStream({ transform(x) { const b = zipChunk(x); if (b.length) { bufs.push(b.slice()); len += b.length; } }, flush(c) { const all = new Uint8Array(len); let at = 0; for (const b of bufs) { all.set(b, at); at += b.length; } bufs.length = 0; const out = N.zip(all, k, dec); if (!out) throw new TypeError("Corrupt compressed stream"); if (out.length) c.enqueue(out); } }, undefined, { highWaterMark: 1 }); };
+class CompressionStream { constructor(f) { if (!arguments.length) throw new TypeError("CompressionStream: 1 argument required"); const s = makeZip(f, false); this.readable = s.readable; this.writable = s.writable; } }
+class DecompressionStream { constructor(f) { if (!arguments.length) throw new TypeError("DecompressionStream: 1 argument required"); const s = makeZip(f, true); this.readable = s.readable; this.writable = s.writable; } }
+return { ReadableStream, ReadableStreamDefaultReader, WritableStream, WritableStreamDefaultWriter, TransformStream, CountQueuingStrategy, ByteLengthQueuingStrategy, TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream };
 })

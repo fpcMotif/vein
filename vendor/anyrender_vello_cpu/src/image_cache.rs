@@ -26,9 +26,9 @@ pub struct ImageCacheConfig {
 impl Default for ImageCacheConfig {
     fn default() -> Self {
         Self {
-            max_age: 64,
-            max_bytes: 64 * 1024 * 1024,
-            prune_interval: 8,
+            max_age: 16,
+            max_bytes: 16 * 1024 * 1024,
+            prune_interval: 4,
         }
     }
 }

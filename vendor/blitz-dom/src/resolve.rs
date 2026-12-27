@@ -19,6 +19,18 @@ thread_local! {
     static INLINE_SCRATCH: RefCell<Option<Box<parley_web::InlineBuilderScratch>>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn shrink_thread_locals() {
+    LAYOUT_CTX.take();
+    #[cfg(feature = "parallel-construct")]
+    {
+        INLINE_SCRATCH.take();
+        rayon::broadcast(|_| {
+            LAYOUT_CTX.take();
+            INLINE_SCRATCH.take();
+        });
+    }
+}
+
 use taffy::AvailableSpace;
 
 use crate::{
@@ -184,6 +196,7 @@ impl BaseDocument {
         // restyle is picked up on the next resolve pass; a redraw is requested
         // if the hovered node actually changes.
         self.refresh_hover();
+        self.promote_lazy_images();
 
         let mut subdoc_is_animating = false;
         for &node_id in &self.sub_document_nodes {

@@ -182,10 +182,20 @@ impl VelloCpuScenePainter {
 
     /// A painter that draws on this thread only, which is what filters need (added by Vein).
     pub fn single(width: u16, height: u16) -> Self {
-        let mut p = Self::new(0, 0);
-        let settings = vello_cpu::RenderSettings { num_threads: 0, ..Default::default() };
-        p.render_ctx = vello_cpu::RenderContext::new_with(width, height, settings);
-        p
+        let settings = vello_cpu::RenderSettings {
+            num_threads: 0,
+            ..Default::default()
+        };
+        Self {
+            render_ctx: vello_cpu::RenderContext::new_with(width, height, settings),
+            resources: vello_cpu::Resources::new(),
+            image_cache: ImageCache::new(ImageCacheConfig::default()),
+            pattern_cache: HashMap::new(),
+            frame: 0,
+            layer_stack: Vec::new(),
+            glyph_caching: false,
+            filters_missed: false,
+        }
     }
 
     /// Enable or disable caching of rasterized glyphs in Vello's glyph atlas.
@@ -299,7 +309,7 @@ impl VelloCpuScenePainter {
             *used = self.frame;
             return Some((pixmap.clone(), pixel_transform));
         }
-        let mut painter = VelloCpuScenePainter::new(width, height);
+        let mut painter = VelloCpuScenePainter::single(width, height);
         pattern.scene().replay(
             &mut painter,
             scale * Affine::translate(-tile.origin().to_vec2()),

@@ -1,7 +1,7 @@
 //! The browser window: a small page of Vein's own for the tabs and the toolbar, with the picture of the current page below it.
 use crate::broker::{Broker, Child, Loaded, Said, Session};
 use crate::wire::{HALF, How, Input, Pointer, ToBrowser, ToPage, View};
-use crate::screen::{Below, Screen};
+use crate::screen::{BandFrame, Below, Screen};
 use blitz_dom::{BaseDocument, DocGuard, DocGuardMut, Document, DocumentConfig, EventDriver, EventHandler, FontContext, LocalName, NodeId, QualName, local_name, ns};
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_shell::{BlitzApplication, BlitzShellProxy, WindowConfig, create_default_event_loop};
@@ -10,7 +10,7 @@ use blitz_traits::shell::ColorScheme;
 use blitz_traits::time::Timestamp;
 use keyboard_types::{Code, Key, Modifiers, NamedKey};
 use reqwest::Url;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
@@ -41,9 +41,7 @@ struct Tab {
     at: usize,
     title: String,
     session: Session,
-    picture: Option<(u8, u32, u32)>,
-    /// The picture is not on the screen yet
-    fresh: bool,
+    has_picture: bool,
     /// When it was last in front
     seen: Instant,
     /// Somebody typed here or sent a form, so loading it again could lose something
@@ -55,6 +53,10 @@ struct Tab {
     /// The last lines of its console, and how many there were
     log: VecDeque<(u8, String)>,
     lines: usize,
+    id: u64,
+    opener: Option<u64>,
+    name: String,
+    pending: Vec<(String, ToPage)>,
 }
 
 struct Browser {
@@ -65,8 +67,8 @@ struct Browser {
     tabs: Vec<Tab>,
     current: usize,
     next: u64,
-    /// A process that is ready for the next page, so that it opens at once
-    spare: Option<(Child, Session)>,
+    next_win: u64,
+    bridges: HashMap<u64, (u64, u64)>,
     broker: Arc<Broker>,
     waker: Wake,
     size: View,
@@ -76,8 +78,7 @@ struct Browser {
     held: bool,
     hover: bool,
     args: Vec<String>,
-    /// When somebody last did something
-    last: Instant,
+    reclaim: Instant,
     /// The console: whether it is open, and whether it has new lines to show
     tools: bool,
     news: bool,
@@ -148,17 +149,12 @@ impl Browser {
         &mut self.tabs[self.current]
     }
     fn start(&self, session: Session) -> Option<Child> {
-        Child::start(&self.broker, &self.args, None, session, self.waker.clone()).map_err(|e| eprintln!("vein: a page's process did not start: {e}")).ok()
+        Child::start(&self.broker, &self.args, None, session, self.waker.clone(), true).map_err(|e| eprintln!("vein: a page's process did not start: {e}")).ok()
     }
     /// Loads a page into a tab, in the background.
     fn go(&mut self, i: usize, to: Url, form: Option<String>, from: Option<Url>) {
         let session = self.tabs[i].session.clone();
-        let ready = match self.spare.take() {
-            // A process belongs to the tab whose storage it was given
-            Some((mut c, s)) => if Arc::ptr_eq(&s, &session) && c.alive() { Some(c) } else { self.start(session) },
-            None => self.start(session),
-        };
-        let Some(child) = ready else { return };
+        let Some(child) = self.start(session) else { return };
         let sent = form.is_some();
         let (tx, page) = channel();
         let waker = self.waker.clone();
@@ -179,11 +175,20 @@ impl Browser {
         t.at = t.past.len() - 1;
         self.go(i, to, form, from);
     }
+    fn alloc_win(&mut self) -> u64 {
+        let id = self.next_win;
+        self.next_win += 1;
+        id
+    }
     fn open_tab(&mut self, to: Option<Url>, from: Option<Url>) {
-        self.tabs.push(Tab { child: None, page: 0, coming: None, past: vec![], at: 0, title: String::new(), session: Default::default(), picture: None, fresh: false, seen: Instant::now(), used: false, asleep: false, place: 0.0, log: VecDeque::new(), lines: 0 });
+        let id = self.alloc_win();
+        self.open_tab_with(to, None, from, id, None, String::new());
+    }
+    fn open_tab_with(&mut self, to: Option<Url>, form: Option<String>, from: Option<Url>, id: u64, opener: Option<u64>, name: String) {
+        self.tabs.push(Tab { child: None, page: 0, coming: None, past: vec![], at: 0, title: String::new(), session: Default::default(), has_picture: false, seen: Instant::now(), used: false, asleep: false, place: 0.0, log: VecDeque::new(), lines: 0, id, opener, name, pending: vec![] });
         self.pick(self.tabs.len() - 1);
         match to {
-            Some(u) => self.visit(self.current, u, None, from),
+            Some(u) => self.visit(self.current, u, form, from),
             None => self.write_address(),
         }
     }
@@ -194,11 +199,19 @@ impl Browser {
         self.bar.shell_provider.request_redraw();
     }
     fn pick(&mut self, i: usize) {
-        if let Some(t) = self.tabs.get_mut(self.current) {
+        let switching = self.current != i;
+        if switching && let Some(t) = self.tabs.get_mut(self.current) {
             t.seen = Instant::now();
-            if let Some(c) = &t.child { c.tell(ToPage::Front(false)); }
+            t.has_picture = false;
+            if let Some(c) = &t.child {
+                c.tell(ToPage::Front(false));
+                if let Some(shared) = &c.shared { shared.discard_all(); }
+            }
         }
         self.current = i;
+        if switching || !self.tabs[i].has_picture {
+            self.clear_below(true);
+        }
         let t = &self.tabs[i];
         if t.asleep && let Some(u) = t.past.get(t.at).map(|e| e.url.clone()) { self.go(i, u, None, None); }
         let size = self.size;
@@ -208,21 +221,31 @@ impl Browser {
         }
         self.inside = self.tab().child.is_some() || self.tab().coming.is_some();
         if self.inside { self.bar.clear_focus(); }
-        self.put_picture();
         self.news = true;
         self.show_log();
         self.show();
     }
     fn close(&mut self, i: usize) {
         if i >= self.tabs.len() { return }
-        self.tabs.remove(i);
+        let was_current = i == self.current;
+        let closed = self.tabs.remove(i);
+        let closed_id = closed.id;
+        drop(closed);
+        self.bridges.retain(|_, (a, b)| *a != closed_id && *b != closed_id);
+        for t in &self.tabs {
+            if let Some(c) = &t.child { c.tell(ToPage::WinClosed(closed_id)); }
+        }
         if self.tabs.is_empty() {
             self.broker.save();
             return self.bar.shell_provider.request_window_close();
         }
         let to = if i < self.current { self.current - 1 } else { self.current.min(self.tabs.len() - 1) };
         self.current = to;
+        if was_current {
+            self.clear_below(true);
+        }
         self.pick(to);
+        crate::release_memory();
     }
     /// Goes back or forward. Steps a page made by itself are its own business.
     fn travel(&mut self, i: usize, d: i32) {
@@ -342,10 +365,18 @@ impl Browser {
         drop(m);
         self.bar.shell_provider.request_redraw();
     }
-    /// Puts the current tab's picture below the toolbar.
-    fn put_picture(&mut self) {
-        let t = &self.tabs[self.current];
-        self.below.lock().unwrap().picture = t.child.as_ref().zip(t.picture).map(|(c, (half, w, h))| (c.shared.clone(), half, w, h));
+    fn clear_below(&mut self, clear_page: bool) {
+        let replaced = {
+            let mut below = self.below.lock().unwrap();
+            below.band = None;
+            if clear_page {
+                below.clear_page = true;
+            }
+            below.on_shown.take()
+        };
+        if let Some(f) = replaced {
+            f();
+        }
         self.bar.shell_provider.request_redraw();
     }
 
@@ -379,41 +410,39 @@ impl Browser {
             *e = Entry { url, page };
         }
         child.view(size);
-        child.open(loaded);
+        child.open(loaded, t.id, t.opener.unwrap_or(0), t.name.clone());
+        let at_origin = child.url().origin().ascii_serialization();
+        for (want, msg) in std::mem::take(&mut t.pending) {
+            if want == "*" || want == at_origin { child.tell(msg); }
+        }
         if t.place > 0.0 { child.tell(ToPage::Place(t.place)); }
-        (t.child, t.page, t.title) = (Some(child), page, String::new());
+        (t.child, t.page, t.title, t.has_picture) = (Some(child), page, String::new(), false);
         t.log.clear();
         t.lines = 0;
         self.news = true;
-        let t = &mut self.tabs[i];
-        let session = t.session.clone();
         if i == self.current {
+            self.clear_below(false);
             if self.bar.get_focussed_node_id() != Some(self.address) { self.inside = true; }
-        } else if let Some(c) = &t.child {
+        } else if let Some(c) = &self.tabs[i].child {
             c.tell(ToPage::Front(false));
         }
         self.show();
-        self.last = Instant::now();
-        self.warm(session);
-    }
-    /// Links mostly stay in the same tab, so the next page's process can already warm up.
-    fn warm(&mut self, session: Session) {
-        self.spare = self.start(session.clone()).map(|c| (c, session));
-    }
-    /// Somebody did something, so a new page may follow.
-    fn stir(&mut self) {
-        let idle = self.last.elapsed() > IDLE;
-        self.last = Instant::now();
-        if idle && self.spare.is_none() { self.warm(self.tabs[self.current].session.clone()); }
     }
     /// Gives back the memory of what nobody uses.
     fn save_memory(&mut self) {
-        if self.last.elapsed() > IDLE { self.spare = None; }
+        let openers: Vec<u64> = self.tabs.iter().filter_map(|t| t.opener).collect();
+        let mut freed = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            if i == self.current || t.used || t.coming.is_some() || t.seen.elapsed() < NAP { continue }
+            if i == self.current || t.used || t.coming.is_some() || t.opener.is_some() || openers.contains(&t.id) || t.seen.elapsed() < NAP { continue }
             if t.child.as_ref().is_some_and(|c| !c.busy(&self.broker)) {
-                (t.child, t.picture, t.fresh, t.asleep) = (None, None, false, true);
+                (t.child, t.has_picture, t.asleep) = (None, false, true);
+                freed = true;
             }
+        }
+        if freed || self.reclaim.elapsed() >= Duration::from_secs(5) {
+            self.reclaim = Instant::now();
+            self.bar.prune_caches();
+            crate::release_memory();
         }
     }
     fn said(&mut self, i: usize, s: Said) {
@@ -424,17 +453,36 @@ impl Browser {
             Said::Gone => {
                 let url = t.past.get(t.at).map_or("about:blank".into(), |e| e.url.to_string());
                 // Only the page is gone, the browser goes on
-                (t.child, t.picture, t.title) = (None, None, "This page stopped".into());
+                (t.child, t.has_picture, t.title) = (None, false, "This page stopped".into());
                 eprintln!("vein: the process of {url} ended");
                 self.log(i, 2, "The page's process ended".into());
-                if front { self.put_picture(); }
+                if front { self.clear_below(true); }
                 return self.show();
             }
         };
         match m {
-            ToBrowser::Drawn { half, width, height } => {
-                (t.picture, t.fresh) = (Some((half, width, height)), true);
-                if front { self.put_picture(); }
+            ToBrowser::Drawn { half: _, y, width, height, total_h, done } => {
+                if !front {
+                    if let Some(c) = &t.child {
+                        c.tell(ToPage::Shown);
+                    }
+                    return;
+                }
+                if done {
+                    t.has_picture = true;
+                }
+                let Some(c) = &t.child else { return };
+                let Some(shared) = c.shared.clone() else { return };
+                let next_shown = Some(c.shown_notifier());
+                let replaced = {
+                    let mut below = self.below.lock().unwrap();
+                    below.band = Some(BandFrame { shared, y, width, height, total_h, done });
+                    std::mem::replace(&mut below.on_shown, next_shown)
+                };
+                if let Some(f) = replaced {
+                    f();
+                }
+                self.bar.shell_provider.request_redraw();
             }
             ToBrowser::Log(l, s) => self.log(i, l, s),
             ToBrowser::Place(y) => t.place = y,
@@ -447,6 +495,16 @@ impl Browser {
                 let Ok(to) = Url::parse(&to) else { return };
                 match to.scheme() {
                     "http" | "https" | "file" | "data" | "about" if how == How::NewTab => if self.tabs.len() < 100 { self.open_tab(Some(to), from) },
+                    "http" | "https" | "file" | "data" | "about" if matches!(how, How::Popup(..)) => {
+                        let How::Popup(pid, name) = how else { unreachable!() };
+                        let opener = self.tabs[i].id;
+                        if let Some(idx) = self.tabs.iter().position(|x| x.id == pid) {
+                            self.pick(idx);
+                            self.visit(idx, to, form, from);
+                        } else if self.tabs.len() < 100 {
+                            self.open_tab_with(Some(to), form, from, pid, Some(opener), name);
+                        }
+                    }
                     "http" | "https" | "file" | "data" | "about" => {
                         // A page that sends you on is not a place to go back to
                         if how == How::Replace && t.at > 0 { t.past.truncate(t.at); t.at -= 1; } else if how == How::Replace { t.past.clear(); }
@@ -469,6 +527,35 @@ impl Browser {
             }
             ToBrowser::Travel(d) => self.travel(i, d),
             ToBrowser::Close => self.close(i),
+            ToBrowser::WinClose(id) => {
+                let sender = self.tabs[i].id;
+                if let Some(idx) = self.tabs.iter().position(|x| x.id == id && (x.id == sender || x.opener == Some(sender))) {
+                    self.close(idx);
+                }
+            }
+            ToBrowser::WinPost { to, target, ports, text, parts } => {
+                let sender = self.tabs[i].id;
+                let origin = self.tabs[i].child.as_ref().map_or_else(|| "null".into(), |c| c.url().origin().ascii_serialization());
+                for &pid in &ports { self.bridges.insert(pid, (sender, to)); }
+                if let Some(dest) = self.tabs.iter_mut().find(|x| x.id == to) {
+                    let msg = ToPage::WinPost { from: sender, origin, ports, text, parts };
+                    if let Some(c) = &dest.child {
+                        if target == "*" || c.url().origin().ascii_serialization() == target { c.tell(msg); }
+                    } else if dest.coming.is_some() {
+                        dest.pending.push((target, msg));
+                    }
+                }
+            }
+            ToBrowser::PortBridge { id, ports, text, parts } => {
+                let sender = self.tabs[i].id;
+                let Some(&(a, b)) = self.bridges.get(&id) else { return };
+                let peer = if sender == a { b } else if sender == b { a } else { return };
+                for &pid in &ports { self.bridges.insert(pid, (sender, peer)); }
+                if let Some(dest) = self.tabs.iter_mut().find(|x| x.id == peer) {
+                    let msg = ToPage::PortBridge { id, ports, text, parts };
+                    if let Some(c) = &dest.child { c.tell(msg); } else if dest.coming.is_some() { dest.pending.push(("*".into(), msg)); }
+                }
+            }
             // Only the page you look at may touch the pointer, the keyboard and the clipboard
             _ if !front => {}
             ToBrowser::Cursor(c) => if self.hover { shell.set_cursor(c.and_then(|c| c.parse().ok())) },
@@ -574,7 +661,6 @@ impl Document for Browser {
     }
     fn handle_ui_event(&mut self, e: UiEvent) {
         if self.tabs.is_empty() { return }
-        self.stir();
         if self.shortcut(&e.data) || self.to_page(&e.data) {
             return;
         }
@@ -618,9 +704,7 @@ impl Document for Browser {
             self.size = new;
             if let Some(c) = &self.tab().child { c.view(new); }
         }
-        let t = self.tab();
         // This picture is about to be painted, so the page can draw into the other half
-        if std::mem::take(&mut t.fresh) && let Some(c) = &t.child { c.tell(ToPage::Shown); }
     }
 }
 impl Drop for Browser {
@@ -629,16 +713,53 @@ impl Drop for Browser {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn bar_fonts() -> FontContext {
+    use parley::fontique::{Collection, CollectionOptions, GenericFamily, SourceCache};
+    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let ui_path = [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).exists());
+    let mono_path = [
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).exists());
+    collection.load_fonts_from_paths(ui_path.into_iter().chain(mono_path));
+    let ui: Vec<_> = ["System Font", ".SF NS", "Helvetica"].into_iter().filter_map(|n| collection.family_id(n)).collect();
+    let mono: Vec<_> = [".SF NS Mono", "Menlo"].into_iter().filter_map(|n| collection.family_id(n)).collect();
+    if ui.is_empty() && mono.is_empty() {
+        return FontContext::default();
+    }
+    for g in [GenericFamily::SystemUi, GenericFamily::SansSerif, GenericFamily::UiSansSerif] {
+        collection.append_generic_families(g, ui.iter().copied());
+    }
+    for g in [GenericFamily::UiMonospace, GenericFamily::Monospace] {
+        collection.append_generic_families(g, mono.iter().copied());
+    }
+    FontContext { collection, source_cache: SourceCache::default() }
+}
+#[cfg(not(target_os = "macos"))]
+fn bar_fonts() -> FontContext {
+    FontContext::default()
+}
+
 pub fn open(first: Option<Url>, size: View, broker: Arc<Broker>) {
     let events = create_default_event_loop();
     let (proxy, queue) = BlitzShellProxy::new(events.create_proxy());
     let mut app = BlitzApplication::new(proxy, queue);
-    let bar: BaseDocument = HtmlDocument::from_html(BAR, DocumentConfig { font_ctx: Some(FontContext::default()), html_parser_provider: Some(Arc::new(HtmlProvider)), ..Default::default() }).into();
+    let mut bar: BaseDocument = HtmlDocument::from_html(BAR, DocumentConfig { font_ctx: Some(bar_fonts()), html_parser_provider: Some(Arc::new(HtmlProvider)), ..Default::default() }).into();
+    bar.prune_caches();
+    crate::release_memory();
     let find = |id: &str| bar.query_selector(id).ok().flatten().expect("the toolbar has it");
     let (view, address, code) = (find("#view"), find("#address"), find("#code"));
-    let args = std::env::args().skip(1).filter(|a| a == "--quiet").collect();
+    let args = std::env::args().skip(1).filter(|a| matches!(a.as_str(), "--quiet" | "--no-js" | "--dark")).collect();
     let below = Arc::new(Mutex::new(Below::default()));
-    let mut b = Browser { bar, view, address, below: below.clone(), tabs: vec![], current: 0, next: 0, spare: None, broker, waker: Default::default(), size, inside: false, held: false, hover: false, args, last: Instant::now(), tools: false, news: false, code };
+    let mut b = Browser { bar, view, address, below: below.clone(), tabs: vec![], current: 0, next: 0, next_win: 1, bridges: Default::default(), broker, waker: Default::default(), size, inside: false, held: false, hover: false, args, reclaim: Instant::now(), tools: false, news: false, code };
     let waker = b.waker.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(IDLE / 3 + Duration::from_millis(100));

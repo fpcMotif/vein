@@ -1,6 +1,6 @@
 //! One page: the native tree with its styles and layout, and the JavaScript heap that owns the DOM.
 use crate::crypt;
-use crate::jsc::{Ctx, Js, Obj, Val};
+use crate::js::{Ctx, Js, Obj, Val};
 use crate::broker::AGENT;
 use crate::canvas::{self, Canvases};
 use crate::media::{self, Player};
@@ -29,6 +29,14 @@ use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BandWait {
+    Shown,
+    Cancel,
+    Timeout,
+    Closed,
+}
+
 pub struct Page {
     pub doc: BaseDocument,
     pub js: Option<Script>,
@@ -53,10 +61,13 @@ pub struct Page {
     /// Native node of each id the DOM uses
     ids: Vec<Option<NodeId>>,
     names: Vec<LocalName>,
-    dirty: bool,
+    pub dirty: bool,
     seen: usize,
     quiet: bool,
     loaded: bool,
+    win_id: u64,
+    opener: u64,
+    win_name: String,
     /// Where a script or a click wants to go, with the form data to send
     pub leave: Option<(String, Option<String>, How)>,
 }
@@ -67,16 +78,32 @@ pub struct Script {
 }
 
 /// JavaScript with the DOM loaded, made before the page is there
-struct Ready(Script);
+struct Ready(Option<Script>);
 // JavaScriptCore locks its heap, so it may move between threads that do not use it at the same time
 unsafe impl Send for Ready {}
+impl Ready {
+    fn take(mut self) -> Script {
+        self.0.take().unwrap()
+    }
+}
+impl Drop for Ready {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            unsafe { s.js.release() }
+        }
+    }
+}
 
 pub struct Early(JoinHandle<Ready>);
 impl Early {
     pub fn start() -> Self {
-        Early(std::thread::Builder::new().stack_size(8 << 20).spawn(|| Ready(prepare(None))).expect("a thread"))
+        Early(std::thread::Builder::new().stack_size(4 << 20).spawn(|| Ready(Some(prepare(None)))).expect("a thread"))
     }
 }
+
+static NOJS_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
+    UserAgentStylesheet::parse(&DEFAULT_CSS.replace("noscript { display: none !important; }", ""))
+});
 
 /// Nobody looks at this page, so nobody is bothered when it plays something
 pub static ALONE: AtomicBool = AtomicBool::new(false);
@@ -95,7 +122,7 @@ fn prepare(worker: Option<Arc<AtomicBool>>) -> Script {
     js.set(n, "agent", js.str(AGENT));
     js.set(n, "alone", js.bool(ALONE.load(Ordering::Acquire)));
     js.set(n, "work", js.bool(worker.is_some()));
-    match worker { Some(stop) => js.stop_when(stop), None => js.limit(5.0) }
+    match worker { Some(stop) => js.stop_when(stop), None => js.limit(25.0) }
     js.set(js.global(), "__vein", n);
     js.eval(include_str!("dom.js"), "vein:dom").unwrap_or_else(|e| panic!("{} {}", js.to_string(e), js.to_string(js.get(e as Obj, "stack"))));
     let hooks = js.get(n, "hooks") as Obj;
@@ -197,14 +224,16 @@ impl Writer<'_> {
 
 impl Page {
     #[allow(clippy::too_many_arguments)]
-    pub fn build(url: &str, kind: &str, bytes: &[u8], net: Arc<Link>, inbox: Receiver<Heard>, early: Option<Early>, fonts: FontContext, view: View, quiet: bool) -> Result<Box<Page>, String> {
+    pub fn build(url: &str, kind: &str, bytes: Bytes, win_id: u64, opener: u64, win_name: &str, net: Arc<Link>, inbox: Receiver<Heard>, early: Option<Early>, fonts: FontContext, view: View, quiet: bool) -> Result<Box<Page>, String> {
         LazyLock::force(&START);
         let url = Url::parse(url).map_err(|e| e.to_string())?;
-        let html = decode(bytes, kind);
+        let body_len = bytes.len();
+        let html = decode(&bytes, kind);
+        drop(bytes);
         let html = if kind.starts_with("text/plain") || kind.contains("json") { format!("<pre>{}", html.replace('&', "&amp;").replace('<', "&lt;")) } else { html };
         // Without scripts, `<noscript>` is part of the page
         SCRIPTS.store(early.is_some(), Relaxed);
-        let sheet = if early.is_some() { UserAgentStylesheet::default_sheet() } else { UserAgentStylesheet::parse(&DEFAULT_CSS.replace("noscript { display: none !important; }", "")) };
+        let sheet = if early.is_some() { UserAgentStylesheet::default_sheet() } else { NOJS_SHEET.clone() };
         let config = DocumentConfig {
             ua_stylesheets: vec![sheet],
             viewport: Some(viewport(view)),
@@ -216,11 +245,22 @@ impl Page {
             ..Default::default()
         };
         let doc: BaseDocument = HtmlDocument::from_html(&html, config).into();
-        let mut p = Box::new(Page { doc, js: None, net, canvases: Canvases::default(), players: HashMap::new(), url, view: (0, 0), inbox, stop: None, later: vec![], held: VecDeque::new(), painter: None, filters: false, early, ids: vec![None], names: vec![], dirty: true, seen: 0, quiet, loaded: false, leave: None });
+        let needs_js = early.is_some() && has_script(&html);
+        let large = body_len > 65_536 || html.len() > 65_536;
+        drop(html);
+        if large {
+            crate::collect_memory(true);
+        }
+        let mut p = Box::new(Page { doc, js: None, net, canvases: Canvases::default(), players: HashMap::new(), url, view: (0, 0), inbox, stop: None, later: vec![], held: VecDeque::new(), painter: None, filters: true, early, ids: vec![None], names: vec![], dirty: true, seen: 0, quiet, loaded: false, win_id, opener, win_name: win_name.into(), leave: None });
         PAGE.set(&mut *p);
         // A page without scripts never starts JavaScript
-        if p.early.is_some() && has_script(&html) {
-            p.start_scripts();
+        if p.early.is_some() {
+            if needs_js {
+                p.start_scripts();
+            } else if let Some(e) = p.early.take() {
+                let _ = e.0.join();
+                crate::release_memory();
+            }
         }
         Ok(p)
     }
@@ -228,7 +268,7 @@ impl Page {
     /// The page of a worker has nothing to show. It is there for the fonts and colors that a canvas needs.
     pub fn worker(job: &worker::Job, net: Arc<Link>, inbox: Receiver<Heard>, stop: Arc<AtomicBool>, fonts: FontContext, quiet: bool) -> Result<Box<Page>, String> {
         let view = View { width: 0, height: 0, scale: 1.0, dark: false };
-        let mut p = Page::build(&job.url, "text/html", b"", net, inbox, None, fonts, view, quiet)?;
+        let mut p = Page::build(&job.url, "text/html", Bytes::new(), 0, 0, "", net, inbox, None, fonts, view, quiet)?;
         p.stop = Some(stop.clone());
         let s = prepare(Some(stop));
         (p.js, p.loaded) = (Some(s), true);
@@ -247,7 +287,11 @@ impl Page {
         self.notice_size();
         let (end, mut frame) = (Instant::now() + budget, frame);
         loop {
-            match self.step(frame) {
+            let (step, ran_frame) = self.step_tick(frame);
+            if ran_frame {
+                frame = false;
+            }
+            match step {
                 Some(d) if d.is_zero() => {}
                 d => {
                     if !self.loaded && self.ready() { self.fire_load(); continue; }
@@ -255,7 +299,6 @@ impl Page {
                 }
             }
             if Instant::now() > end { return Some(Duration::ZERO); }
-            frame = false;
         }
     }
     fn notice_size(&mut self) {
@@ -263,6 +306,25 @@ impl Page {
         if self.view != size {
             if self.view != (0, 0) && let Some(s) = self.js { s.hook("changed", &[s.js.str("resize")]); }
             self.view = size;
+        }
+    }
+    pub fn wait_band(&mut self, wait: Duration) -> BandWait {
+        let deadline = Instant::now() + wait;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return BandWait::Timeout;
+            }
+            match self.inbox.recv_timeout(rem) {
+                Ok(Heard::Said(ToPage::Shown, _)) => return BandWait::Shown,
+                Ok(h @ Heard::Said(ToPage::View(_) | ToPage::Front(false), _)) => {
+                    self.later.push(h);
+                    return BandWait::Cancel;
+                }
+                Ok(h) => self.later.push(h),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return BandWait::Timeout,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return BandWait::Closed,
+            }
         }
     }
     /// Whether the page would look different if it were drawn now.
@@ -320,7 +382,11 @@ impl Page {
         match (m, self.js) {
             (ToPage::Reply { id, status, url, headers }, Some(s)) => {
                 if !(1..400).contains(&status) { self.net.log(2, &format!("Request failed: {url} ({})", if status > 0 { format!("status {status}") } else { headers.clone() })); }
-                let js = s.js; s.hook("reply", &[js.num(id as f64), js.num(status as f64), js.str(&url), js.str(&headers), js.bytes(&body)]); }
+                let js = s.js;
+                let args = [js.num(id as f64), js.num(status as f64), js.str(&url), js.str(&headers), js.bytes(&body)];
+                drop(body);
+                s.hook("reply", &args);
+            }
             (ToPage::Stored { key, new, url }, Some(s)) => { s.hook("stored", &[some(s.js, &key), some(s.js, &new), s.js.str(&url)]); }
             (ToPage::Socket(id, what), Some(s)) => {
                 let js = s.js;
@@ -334,27 +400,36 @@ impl Page {
             }
             (ToPage::Travel(d), Some(s)) => { s.hook("travel", &[s.js.num(d as f64)]); }
             (ToPage::Front(on), Some(s)) => { s.hook("front", &[s.js.bool(on)]); self.held.push_back(ToPage::Front(on)); }
-            (ToPage::View(v), _) => { self.doc.set_viewport(viewport(v)); self.dirty = true; }
+            (ToPage::WinPost { from, origin, ports, text, parts }, Some(s)) => {
+                let js = s.js;
+                let p_arr = js.array(&ports.into_iter().map(|x| js.num(x as f64)).collect::<Vec<_>>());
+                let b_arr = js.array(&parts.iter().map(|b| js.bytes(b)).collect::<Vec<_>>());
+                s.hook("winPost", &[js.num(from as f64), js.str(&origin), p_arr, js.str16(&text), b_arr]);
+            }
+            (ToPage::WinClosed(id), Some(s)) => { s.hook("winClosed", &[s.js.num(id as f64)]); }
+            (ToPage::PortBridge { id, ports, text, parts }, Some(s)) => {
+                let js = s.js;
+                let p_arr = js.array(&ports.into_iter().map(|x| js.num(x as f64)).collect::<Vec<_>>());
+                let b_arr = js.array(&parts.iter().map(|b| js.bytes(b)).collect::<Vec<_>>());
+                s.hook("portBridge", &[js.num(id as f64), p_arr, js.str16(&text), b_arr]);
+            }
+            (ToPage::View(v), _) => { self.doc.set_viewport(viewport(v)); self.dirty = true; self.held.push_back(ToPage::View(v)); }
             (m, _) => self.held.push_back(m),
         }
     }
 
     /// Gives back memory that a page which nobody looks at, or that has come to rest, does not need.
-    pub fn rest(&mut self, hidden: bool) {
-        unsafe extern "C" {
-            fn mi_collect(force: bool);
-        }
-        if hidden {
-            self.painter = None;
-        }
+    pub fn rest(&mut self, _hidden: bool) {
+        self.painter = None;
+        self.canvases.rest();
+        self.doc.prune_caches();
         if let Some(s) = self.js {
             s.js.tidy();
         }
-        unsafe { mi_collect(true) };
+        crate::release_memory();
     }
 
-    /// Draws the page as it is now into `px`, which has the size of the window.
-    pub fn frame(&mut self, px: &mut [u8]) {
+    pub fn frame_prepare(&mut self) -> (u32, u32) {
         PAGE.set(self);
         self.run(true, Duration::from_millis(8));
         self.net.redraw.store(false, Ordering::Release);
@@ -365,40 +440,62 @@ impl Page {
         self.dirty = false;
         self.doc.resolve_frame(Timestamp::from_duration(START.elapsed()));
         self.doc.clear_changes();
-        let (w, h) = self.doc.viewport().window_size;
-        self.paint(px, w, h);
+        self.doc.viewport().window_size
     }
-    fn paint(&mut self, px: &mut [u8], w: u32, h: u32) {
-        if !matches!(self.painter, Some((_, x, y)) if (x, y) == (w, h)) {
-            self.painter = Some((if self.filters { VelloCpuImageRenderer::single(w, h) } else { VelloCpuImageRenderer::new(w, h) }, w, h));
+    pub fn paint_band(&mut self, px: &mut [u8], w: u32, y: u32, bh: u32) {
+        let row_bytes = w as usize * 4;
+        if w == 0 || bh == 0 || row_bytes == 0 || px.len() % row_bytes != 0 {
+            self.dirty = true;
+            return;
+        }
+        let rh = (px.len() / row_bytes) as u32;
+        if rh < bh {
+            self.dirty = true;
+            return;
+        }
+        if self.doc.has_changes() {
+            self.doc.resolve_frame(Timestamp::from_duration(START.elapsed()));
+            self.doc.clear_changes();
+        }
+        match &mut self.painter {
+            Some((p, x, py)) if (*x, *py) == (w, rh) => p.reset(),
+            Some((p, x, py)) => {
+                p.resize(w, rh);
+                (*x, *py) = (w, rh);
+            }
+            None => {
+                self.painter = Some((if self.filters { VelloCpuImageRenderer::single(w, rh) } else { VelloCpuImageRenderer::new(w, rh) }, w, rh));
+            }
         }
         let (doc, (p, ..)) = (&mut self.doc, self.painter.as_mut().unwrap());
-        p.reset();
         p.render(
             |scene| {
-                scene.fill(Fill::NonZero, Default::default(), WHITE, Default::default(), &Rect::new(0.0, 0.0, w as f64, h as f64), Default::default());
-                blitz_paint::paint_scene(scene, doc, 1.0, w, h, 0, 0);
+                scene.fill(Fill::NonZero, Default::default(), WHITE, Default::default(), &Rect::new(0.0, 0.0, w as f64, bh as f64), Default::default());
+                blitz_paint::paint_scene_band(scene, doc, 1.0, w, bh, y);
             },
             px,
         );
         if p.filters_missed() {
             (self.filters, self.painter) = (true, None);
-            self.paint(px, w, h);
+            self.paint_band(px, w, y, bh);
         }
+    }
+    fn paint(&mut self, px: &mut [u8], w: u32, h: u32) {
+        self.paint_band(px, w, 0, h);
     }
 
     pub fn start_scripts(&mut self) -> Script {
         if let Some(s) = self.js {
             return s;
         }
-        let s = self.early.take().and_then(|t| t.0.join().ok()).map_or_else(|| prepare(None), |r| r.0);
+        let s = self.early.take().and_then(|t| t.0.join().ok()).map_or_else(|| prepare(None), Ready::take);
         let js = s.js;
         self.js = Some(s);
         let root = self.doc.root_node().id;
         self.ids = vec![None, Some(root)];
         let tree = Writer::write(&self.doc, root, Some(&mut self.ids), js);
         let url = js.str(self.url.as_str());
-        s.hook("open", &[url, tree]);
+        s.hook("open", &[url, tree, js.num(self.win_id as f64), js.num(self.opener as f64), js.str(&self.win_name)]);
         if SCRIPTS.load(Relaxed) {
             s.hook("scripts", &[]);
         }
@@ -453,37 +550,68 @@ impl Page {
         }
     }
 
-    /// Runs one step of the page. Returns how long it can sleep, or `None` when it has nothing left to do.
-    pub fn step(&mut self, frame: bool) -> Option<Duration> {
-        let Some(s) = self.js else { return self.net.busy().then_some(Duration::from_millis(100)) };
-        let wait = s.js.to_num(s.hook("tick", &[s.js.num(self.now()), s.js.bool(frame)]));
+    fn step_tick(&mut self, frame: bool) -> (Option<Duration>, bool) {
+        let Some(s) = self.js else { return (self.net.busy().then_some(Duration::from_millis(100)), false) };
+        let mut wait = s.js.to_num(s.hook("tick", &[s.js.num(self.now()), s.js.bool(frame)]));
+        let ran_frame = frame && s.js.to_bool(s.hook("ranFrame", &[]));
+        if ran_frame && wait != 0.0 {
+            wait = s.js.to_num(s.hook("tick", &[s.js.num(self.now()), s.js.bool(false)]));
+        }
         if wait == 0.0 {
-            return Some(Duration::ZERO);
+            return (Some(Duration::ZERO), ran_frame);
         }
         let busy = s.js.to_num(s.hook("busy", &[])) > 0.0 || self.net.busy();
-        match (wait, busy) {
+        let sleep = match (wait, busy) {
             // Whatever arrives ends the sleep
             (w, true) if w < 0.0 => Some(Duration::from_millis(100)),
             (w, false) if w < 0.0 => None,
             (w, _) => Some(Duration::from_secs_f64(w / 1000.0)),
-        }
+        };
+        (sleep, ran_frame)
     }
 
     /// Waits for scripts, style sheets, images and short timers. A page that never rests is left after `limit`.
     /// With `draw`, styles and layout are done too, along with the images they ask for.
     pub fn settle(&mut self, limit: Duration, draw: bool) {
+        const PACE: Duration = Duration::from_millis(16);
         let end = Instant::now() + limit;
+        let mut last_frame: Option<Instant> = None;
+        let mut post_load_frames = 0u32;
         loop {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() || self.leave.is_some() {
                 break;
             }
             self.hear(None);
-            match self.step(true) {
+            let frame = last_frame.is_none_or(|t| t.elapsed() >= PACE);
+            let (step, ran_frame) = self.step_tick(frame);
+            if ran_frame {
+                last_frame = Some(Instant::now());
+                if self.loaded {
+                    post_load_frames += 1;
+                }
+            }
+            match step {
                 Some(d) if d.is_zero() => continue,
                 Some(d) if d <= Duration::from_millis(500) || !self.loaded => {
                     if !self.loaded && self.ready() { self.fire_load(); continue; }
-                    self.hear(Some(d.min(left).max(Duration::from_micros(100))));
+                    if self.loaded {
+                        let busy = self.net.busy() || self.net.hub().working() || self.js.is_some_and(|s| s.js.to_num(s.hook("busy", &[])) > 0.0);
+                        let now = self.now();
+                        if busy || self.js.is_some_and(|s| s.js.to_bool(s.hook("active", &[s.js.num(now)]))) {
+                            post_load_frames = 0;
+                        } else if post_load_frames >= 2 && d >= Duration::from_millis(15) {
+                            break;
+                        }
+                    }
+                    let mut wait = d;
+                    if !frame && let Some(t) = last_frame {
+                        let rem = PACE.saturating_sub(t.elapsed());
+                        if rem < wait && self.js.is_some_and(|s| s.js.to_bool(s.hook("wants", &[]))) {
+                            wait = rem;
+                        }
+                    }
+                    self.hear(Some(wait.min(left).max(Duration::from_micros(100))));
                 }
                 _ if !self.loaded => self.fire_load(),
                 // A worker may still answer
@@ -506,7 +634,7 @@ impl Page {
         self.layout();
     }
     fn ready(&mut self) -> bool {
-        !self.net.busy() && self.js.is_none_or(|s| s.js.to_num(s.hook("busy", &[])) == 0.0 && s.js.to_bool(s.js.eval("document.readyState !== 'loading'", "vein").unwrap_or(s.js.undefined())))
+        !self.net.busy() && self.js.is_none_or(|s| s.js.to_num(s.hook("busy", &[])) == 0.0 && s.js.to_bool(s.hook("ready", &[])))
     }
     fn fire_load(&mut self) {
         self.loaded = true;
@@ -517,6 +645,7 @@ impl Page {
 
     /// Runs some code and waits for the promise it returns, if it does.
     pub fn eval(&mut self, code: &str, limit: Duration) -> Result<String, String> {
+        const PACE: Duration = Duration::from_millis(16);
         let s = self.start_scripts();
         let v = match s.js.eval(code, "eval") {
             Ok(v) => s.hook("waitFor", &[v]),
@@ -524,16 +653,36 @@ impl Page {
         };
         let (o, end) = (v as Obj, Instant::now() + limit);
         s.js.protect(v);
+        let mut last_frame: Option<Instant> = None;
         while !s.js.to_bool(s.js.get(o, "done")) {
-            if Instant::now() > end { return Err("the promise did not settle in time".into()); }
+            if Instant::now() > end {
+                s.js.unprotect(v);
+                return Err("the promise did not settle in time".into());
+            }
             self.hear(None);
-            let d = self.step(true).unwrap_or(Duration::from_millis(100)).min(Duration::from_millis(100));
+            let frame = last_frame.is_none_or(|t| t.elapsed() >= PACE);
+            let (step, ran_frame) = self.step_tick(frame);
+            if ran_frame {
+                last_frame = Some(Instant::now());
+            }
+            let mut d = step.unwrap_or(Duration::from_millis(100)).min(Duration::from_millis(100));
+            if !frame && let Some(t) = last_frame {
+                let rem = PACE.saturating_sub(t.elapsed());
+                if rem < d && s.js.to_bool(s.hook("wants", &[])) {
+                    d = rem;
+                }
+            }
             if !d.is_zero() { self.hear(Some(d)); }
         }
         let text = s.js.to_string(s.hook("show", &[s.js.get(o, "value")]));
-        if s.js.to_bool(s.js.get(o, "ok")) { Ok(text) } else { Err(text) }
+        let ok = s.js.to_bool(s.js.get(o, "ok"));
+        s.js.unprotect(v);
+        if ok { Ok(text) } else { Err(text) }
     }
     pub fn html(&mut self) -> String {
+        if self.js.is_none() && self.early.is_none() {
+            return serialize_doc(&self.doc);
+        }
         let s = self.start_scripts();
         s.js.to_string(s.hook("html", &[]))
     }
@@ -563,7 +712,7 @@ impl Page {
         self.layout();
         let v = self.doc.viewport();
         let (scale, (w, h)) = (v.scale() as f64, v.window_size);
-        let tall = (self.doc.root_element().final_layout().size.height as f64 * scale) as u32;
+        let tall = (self.doc.try_root_element().map_or(0.0, |n| n.final_layout().size.height) as f64 * scale) as u32;
         // Vello counts pixels with 16 bits
         let h = if full { tall.max(h).min(32_000) } else { h };
         let mut px = vec![0; w as usize * h as usize * 4];
@@ -722,6 +871,91 @@ fn viewport(v: View) -> Viewport {
     Viewport::new(v.width, v.height, v.scale, if v.dark { ColorScheme::Dark } else { ColorScheme::Light })
 }
 
+fn esc_text(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn esc_attr(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn serialize_children(doc: &BaseDocument, parent: NodeId, raw: bool, out: &mut String) {
+    let Some(node) = doc.get_node(parent) else { return };
+    for &id in &node.children {
+        let Some(child) = doc.get_node(id) else { continue };
+        match &child.data {
+            NodeData::Element(e) | NodeData::AnonymousBlock(e) => {
+                out.push('<');
+                out.push_str(&e.name.local);
+                for a in e.attrs.iter() {
+                    out.push(' ');
+                    if let Some(p) = a.name.prefix.as_deref() {
+                        out.push_str(p);
+                        out.push(':');
+                    }
+                    out.push_str(&a.name.local);
+                    out.push_str("=\"");
+                    esc_attr(&a.value, out);
+                    out.push('"');
+                }
+                out.push('>');
+                if matches!(
+                    e.name.local.as_ref(),
+                    "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
+                ) {
+                    continue;
+                }
+                if let Some(t) = e.template_contents {
+                    serialize_children(doc, t, false, out);
+                } else {
+                    let child_raw = matches!(
+                        e.name.local.as_ref(),
+                        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
+                    ) || (&*e.name.local == "noscript" && SCRIPTS.load(Relaxed));
+                    serialize_children(doc, id, child_raw, out);
+                }
+                out.push_str("</");
+                out.push_str(&e.name.local);
+                out.push('>');
+            }
+            NodeData::Text(t) => {
+                if raw {
+                    out.push_str(&t.content);
+                } else {
+                    esc_text(&t.content, out);
+                }
+            }
+            NodeData::Comment { contents } => {
+                out.push_str("<!--");
+                out.push_str(contents);
+                out.push_str("-->");
+            }
+            NodeData::Document(_) => serialize_children(doc, id, false, out),
+        }
+    }
+}
+
+fn serialize_doc(doc: &BaseDocument) -> String {
+    let mut out = String::from("<!DOCTYPE html>");
+    serialize_children(doc, doc.root_node().id, false, &mut out);
+    out
+}
+
 fn has_script(html: &str) -> bool {
     let b = html.as_bytes();
     b.windows(6).any(|w| w[0] == b'<' && (w.eq_ignore_ascii_case(b"<scrip") || w.eq_ignore_ascii_case(b"<video") || w.eq_ignore_ascii_case(b"<audio"))) || b.windows(4).any(|w| w[0] == b' ' && w[1..3].eq_ignore_ascii_case(b"on") && w[3].is_ascii_alphabetic())
@@ -752,11 +986,11 @@ impl Script {
 type Args<'a> = &'a [Val];
 macro_rules! native {
     ($($name:literal => |$js:ident, $a:ident, $exc:ident| $body:expr;)*) => {
-        const NATIVE: &[(&str, crate::jsc::Native)] = &[$(($name, {
+        const NATIVE: &[(&str, crate::js::Native)] = &[$(($name, {
             unsafe extern "C" fn f(c: Ctx, _: Obj, _: Obj, n: usize, a: *const Val, exc: *mut Val) -> Val {
                 let $js = Js(c);
                 // Arguments that were left out are undefined
-                let mut all = [std::ptr::null(); 12];
+                let mut all = [$js.undefined(); 12];
                 let $a: Args = if n >= all.len() { unsafe { std::slice::from_raw_parts(a, n) } } else {
                     for (i, v) in all.iter_mut().enumerate() { *v = if i < n { unsafe { *a.add(i) } } else { $js.undefined() }; }
                     &all
@@ -787,6 +1021,33 @@ fn mail(js: Js, text: Val, parts: Val) -> Mail {
         if js.is_num(v) { page().canvases.picture(js.to_num(v) as u32).map(Part::Picture) } else { Some(Part::Bytes(Arc::new(unsafe { js.view::<u8>(v) }.to_vec()))) }
     }).collect();
     Mail { text: js.with_utf16(text, |t| t.to_vec()), parts }
+}
+fn cross_pack(js: Js, ports_val: Val, text_val: Val, parts_val: Val) -> (Vec<u64>, Vec<u16>, Vec<Vec<u8>>) {
+    let pn = js.to_num(js.get(ports_val as Obj, "length")) as usize;
+    let ports = (0..pn).map(|i| js.to_num(js.get(ports_val as Obj, &i.to_string())) as u64).collect();
+    let text = js.with_utf16(text_val, |t| t.to_vec());
+    let bn = js.to_num(js.get(parts_val as Obj, "length")) as usize;
+    let parts = (0..bn).map(|i| unsafe { js.view::<u8>(js.get(parts_val as Obj, &i.to_string())) }.to_vec()).collect();
+    (ports, text, parts)
+}
+fn zip_bytes(data: &[u8], kind: u8, decompress: bool) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    let mut out = Vec::new();
+    if decompress {
+        let ok = match kind {
+            0 => flate2::read::GzDecoder::new(data).read_to_end(&mut out).is_ok(),
+            1 => flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).is_ok(),
+            _ => flate2::read::DeflateDecoder::new(data).read_to_end(&mut out).is_ok(),
+        };
+        ok.then_some(out)
+    } else {
+        match kind {
+            0 => { let mut e = flate2::write::GzEncoder::new(&mut out, flate2::Compression::default()); e.write_all(data).ok()?; e.finish().ok()?; }
+            1 => { let mut e = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::default()); e.write_all(data).ok()?; e.finish().ok()?; }
+            _ => { let mut e = flate2::write::DeflateEncoder::new(&mut out, flate2::Compression::default()); e.write_all(data).ok()?; e.finish().ok()?; }
+        }
+        Some(out)
+    }
 }
 native! {
     "log" => |js, a, _e| {
@@ -860,10 +1121,11 @@ native! {
         let (id, x, y) = (js.to_num(a[0]), js.to_num(a[1]), js.to_num(a[2]));
         let pick = |v: f64, old: f64| if v.is_nan() { old } else { v };
         if id == 0.0 {
-            let (o, r) = (p.doc.viewport_scroll(), p.doc.root_element().final_layout().size);
+            let o = p.doc.viewport_scroll();
+            let (rw, rh) = p.doc.try_root_element().map_or((0.0, 0.0), |n| { let s = n.final_layout().size; (s.width, s.height) });
             let v = p.doc.viewport();
             let max = |all: f32, win: u32| (all as f64 - win as f64 / v.scale() as f64).max(0.0);
-            let to = blitz_dom::Point { x: pick(x, o.x).clamp(0.0, max(r.width, v.window_size.0)), y: pick(y, o.y).clamp(0.0, max(r.height, v.window_size.1)) };
+            let to = blitz_dom::Point { x: pick(x, o.x).clamp(0.0, max(rw, v.window_size.0)), y: pick(y, o.y).clamp(0.0, max(rh, v.window_size.1)) };
             p.doc.set_viewport_scroll(to);
         } else if let Some(n) = p.native(id) {
             let o = *p.doc.get_node(n).unwrap().scroll_offset();
@@ -944,7 +1206,8 @@ native! {
     "fetch" => |js, a, _e| {
         let p = page();
         let body = (!js.is_nullish(a[4])).then(|| &*unsafe { js.view::<u8>(a[4]) });
-        p.net.send(ToBrowser::Fetch { id: p.net.id(js.to_num(a[0]) as u32), url: js.to_string(a[1]), method: js.to_string(a[2]), headers: js.to_string(a[3]), body: body.is_some(), cors: js.to_bool(a[5]) }, body.unwrap_or(&[]));
+        let cred = if js.is_nullish(a[6]) { 1 } else { js.to_num(a[6]) as u8 };
+        p.net.send(ToBrowser::Fetch { id: p.net.id(js.to_num(a[0]) as u32), url: js.to_string(a[1]), method: js.to_string(a[2]), headers: js.to_string(a[3]), body: body.is_some(), cors: js.to_bool(a[5]), cred }, body.unwrap_or(&[]));
         js.undefined()
     };
     // Asks and waits, and gives the same as an answer to `fetch`
@@ -952,7 +1215,8 @@ native! {
         const WAITS: u32 = (1 << worker::LANE) - 1;
         let p = page();
         let body = (!js.is_nullish(a[3])).then(|| &*unsafe { js.view::<u8>(a[3]) });
-        p.net.send(ToBrowser::Fetch { id: p.net.id(WAITS), url: js.to_string(a[0]), method: js.to_string(a[1]), headers: js.to_string(a[2]), body: body.is_some(), cors: js.to_bool(a[4]) }, body.unwrap_or(&[]));
+        let cred = if js.is_nullish(a[5]) { 1 } else { js.to_num(a[5]) as u8 };
+        p.net.send(ToBrowser::Fetch { id: p.net.id(WAITS), url: js.to_string(a[0]), method: js.to_string(a[1]), headers: js.to_string(a[2]), body: body.is_some(), cors: js.to_bool(a[4]), cred }, body.unwrap_or(&[]));
         loop {
             match p.inbox.recv_timeout(Duration::from_secs(60)) {
                 Ok(Heard::Said(ToPage::Reply { id: WAITS, status, url, headers }, body)) => return js.array(&[js.num(status as f64), js.str(&url), js.str(&headers), js.bytes(&body)]),
@@ -1004,11 +1268,36 @@ native! {
         let (to, form) = (js.to_string(a[0]), (!js.is_nullish(a[1])).then(|| js.to_string(a[1])));
         match js.to_num(a[2]) {
             // Another tab does not end this page
-            1.0 => page().net.tell(ToBrowser::Go(to, form, How::NewTab)),
+            1.0 => {
+                let pid = js.to_num(a[3]);
+                let how = if pid > 0.0 {
+                    let name = if js.is_nullish(a[4]) { String::new() } else { js.to_string(a[4]) };
+                    How::Popup(pid as u64, name)
+                } else {
+                    How::NewTab
+                };
+                page().net.tell(ToBrowser::Go(to, form, how));
+            }
             2.0 => page().leave = Some((to, form, How::Replace)),
             _ => page().leave = Some((to, form, How::Step)),
         }
         js.undefined()
+    };
+    "close" => |js, _a, _e| { page().net.tell(ToBrowser::Close); js.undefined() };
+    "winClose" => |js, a, _e| { page().net.tell(ToBrowser::WinClose(js.to_num(a[0]) as u64)); js.undefined() };
+    "winPost" => |js, a, _e| {
+        let (ports, text, parts) = cross_pack(js, a[2], a[3], a[4]);
+        page().net.tell(ToBrowser::WinPost { to: js.to_num(a[0]) as u64, target: js.to_string(a[1]), ports, text, parts });
+        js.undefined()
+    };
+    "portBridge" => |js, a, _e| {
+        let (ports, text, parts) = cross_pack(js, a[1], a[2], a[3]);
+        page().net.tell(ToBrowser::PortBridge { id: js.to_num(a[0]) as u64, ports, text, parts });
+        js.undefined()
+    };
+    "zip" => |js, a, _e| match zip_bytes(unsafe { js.view::<u8>(a[0]) }, js.to_num(a[1]) as u8, js.to_bool(a[2])) {
+        Some(b) => js.bytes(&b),
+        None => js.null(),
     };
     "items" => |js, a, _e| {
         let all = page().net.items(area(js, a[0]));
@@ -1046,21 +1335,43 @@ native! {
         js.undefined()
     };
     "run" => |js, a, exc| {
-        let (code, url) = (js.to_string(a[0]), js.to_string(a[1]));
-        let new = crate::module::script(&code);
-        match js.eval(new.as_deref().unwrap_or(&code), &url) {
+        let mut code = js.take_bytes_utf8(a[0]).unwrap_or_else(|| js.to_string(a[0]));
+        let (url, is_module) = (js.to_string(a[1]), js.to_bool(a[2]));
+        if code.len() > 131_072 {
+            let p = page();
+            p.painter = None;
+            p.canvases.rest();
+            p.doc.prune_caches();
+            js.pre_compile_gc();
+        }
+        if !is_module && let Some(rewritten) = crate::module::script(&code) {
+            code = rewritten;
+        }
+        match js.eval_owned_allow_gc(code, &url) {
             Ok(v) => v,
             // JavaScriptCore gives up if the end of a worker is thrown again
             Err(_) if page().ended() => js.undefined(),
             Err(e) => { unsafe { *exc = e }; js.undefined() }
         }
     };
-    "module" => |js, a, exc| match crate::module::module(&js.to_string(a[0])) {
-        Ok(m) => js.array(&[js.str(&m.body), js.str(&m.deps.join("\n"))]),
-        Err(e) => {
-            let code = format!("new SyntaxError({:?})", e);
-            unsafe { *exc = js.eval(&code, "vein").unwrap_or(js.undefined()) };
-            js.undefined()
+    "module" => |js, a, exc| {
+        let mut src = js.take_bytes_utf8(a[0]).unwrap_or_else(|| js.to_string(a[0]));
+        if js.to_bool(a[1]) {
+            src.insert_str(0, "export default ");
+        }
+        let res = crate::module::module(&src);
+        drop(src);
+        match res {
+            Ok(m) => {
+                let body = js.str(&m.body);
+                drop(m.body);
+                let deps = js.str(&m.deps.join("\n"));
+                js.array(&[body, deps])
+            }
+            Err(e) => {
+                unsafe { *exc = js.make_syntax_error(&e) };
+                js.undefined()
+            }
         }
     };
     "digest" => |js, a, _e| js.bytes(&crypt::hash(js.to_num(a[0]) as u32, unsafe { js.view(a[1]) }));
@@ -1100,7 +1411,7 @@ native! {
     "mediaNew" => |js, a, _e| {
         let (p, id) = (page(), js.to_num(a[0]) as u32);
         let from = match js.to_num(a[1]) { 0.0 => media::From::Web(js.to_string(a[2]), js.to_bool(a[3])), 1.0 => media::From::Here(unsafe { js.view::<u8>(a[2]) }.to_vec()), _ => media::From::Script };
-        p.players.insert(id, (Player::new(&p.net, id, from), 0));
+        p.players.insert(id, (Player::new(&p.net, id, from, js.to_bool(a[4])), 0));
         js.undefined()
     };
     "mediaDo" => |js, a, _e| {
@@ -1122,9 +1433,18 @@ native! {
     // Gives a video its size before there is a picture
     "mediaSize" => |js, a, _e| {
         let (p, w, h) = (page(), js.to_num(a[1]) as u16, js.to_num(a[2]) as u16);
-        if w > 0 && h > 0 && let Some(n) = p.native(js.to_num(a[0])).and_then(|n| p.doc.get_node_mut(n)) && n.element_data().and_then(|e| e.raster_image_data()).is_none_or(|i| (i.width, i.height) != (w as u32, h as u32)) {
-            n.set_picture(raster(Arc::new(vello_cpu::Pixmap::new(w, h))));
-            p.dirty = true;
+        if w > 0 && h > 0 && let Some(n) = p.native(js.to_num(a[0])).and_then(|n| p.doc.get_node_mut(n)) {
+            let same = match n.element_data().and_then(|e| e.image_data()) {
+                Some(ImageData::Raster(i)) => (i.width, i.height) == (w as u32, h as u32),
+                Some(ImageData::Svg(s)) => (s.tree.size().width() as u32, s.tree.size().height() as u32) == (w as u32, h as u32),
+                _ => false,
+            };
+            if !same && let Ok(svg) = blitz_dom::node::SvgImageData::from_data(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\"/>").as_bytes(), &Default::default(), &Default::default()) {
+                n.clear_image_data();
+                n.set_picture(raster(Arc::new(vello_cpu::Pixmap::new(1, 1))));
+                if let Some(e) = n.element_data_mut() { e.special_data = SpecialElementData::Image(Box::new(ImageData::Svg(svg))); }
+                p.dirty = true;
+            }
         }
         js.undefined()
     };
@@ -1237,17 +1557,22 @@ native! {
         let (ids, out) = (unsafe { js.view::<i32>(a[0]) }, unsafe { js.view::<f64>(a[1]) });
         let none = if p.net.busy() { 0.0 } else { -1.0 };
         for (i, id) in ids.iter().enumerate() {
-            let data = p.native(*id as f64).and_then(|n| p.doc.get_node(n)).and_then(|n| n.element_data()).and_then(|e| e.image_data());
-            let v = match data {
-                Some(ImageData::Raster(r)) => [r.width as f64, r.height as f64],
-                Some(ImageData::Svg(s)) => { let z = s.tree.size(); [z.width() as f64, z.height() as f64] }
-                _ => [none, none],
+            let elem = p.native(*id as f64).and_then(|n| p.doc.get_node(n)).and_then(|n| n.element_data());
+            let v = match elem {
+                Some(e) if matches!(e.special_data, SpecialElementData::Stylesheet(_)) => [1.0, 1.0],
+                Some(e) => match e.image_data() {
+                    Some(ImageData::Raster(r)) => [r.width as f64, r.height as f64],
+                    Some(ImageData::Svg(s)) => { let z = s.tree.size(); [z.width() as f64, z.height() as f64] }
+                    _ => [none, none],
+                },
+                None => [none, none],
             };
             out[i * 2..i * 2 + 2].copy_from_slice(&v);
         }
         js.undefined()
     };
     "random" => |js, a, _e| { let _ = getrandom::fill(unsafe { js.view::<u8>(a[0]) }); js.undefined() };
+    "htmldda" => |js, a, _e| { js.mark_htmldda(a[0]); a[0] };
 }
 
 impl Page {

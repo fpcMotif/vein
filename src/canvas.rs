@@ -137,7 +137,12 @@ impl Canvas {
     }
     fn todo(&mut self) -> &mut Todo {
         let (w, h) = (self.px.width(), self.px.height());
-        self.todo.get_or_insert_with(|| Box::new(Todo { ctx: context(w, h), s: State::default(), saved: vec![], path: BezPath::new(), kept: vec![], extra: vec![], clips: vec![], drawn: false, over: false }))
+        let t = self.todo.get_or_insert_with(|| Box::new(Todo { ctx: context(w, h), s: State::default(), saved: vec![], path: BezPath::new(), kept: vec![], extra: vec![], clips: vec![], drawn: false, over: false }));
+        if (t.ctx.width(), t.ctx.height()) != (w, h) {
+            t.ctx = context(w, h);
+            t.clip_again();
+        }
+        t
     }
     /// Draws what is waiting.
     fn settle(&mut self, glyphs: &mut Resources) {
@@ -366,6 +371,21 @@ fn round_rect(x: f64, y: f64, w: f64, h: f64, [a, b, c, d]: [Vec2; 4]) -> BezPat
 impl Canvases {
     pub fn new_fonts(&mut self) {
         self.text.cache.clear();
+    }
+    pub fn rest(&mut self) {
+        for c in self.all.values_mut() {
+            if c.todo.as_ref().is_some_and(|t| t.drawn) {
+                c.settle(self.glyphs.get_or_insert_with(Resources::new));
+            }
+            if let Some(t) = &mut c.todo
+                && (t.ctx.width() != 0 || t.ctx.height() != 0)
+            {
+                t.ctx = context(0, 0);
+            }
+        }
+        self.glyphs = None;
+        self.text.cache.clear();
+        self.text.cache.shrink_to_fit();
     }
     pub fn news(&mut self, n: usize) {
         if self.text.news != n {
@@ -883,7 +903,7 @@ impl Text {
         let mut l = b.build(&text);
         l.break_all_lines(None);
         let l = Arc::new(l);
-        if self.cache.len() > 2000 {
+        if self.cache.len() >= 256 {
             self.cache.clear();
         }
         self.cache.insert(key, l.clone());
@@ -1049,7 +1069,13 @@ pub fn svg(s: &blitz_dom::node::SvgImageData) -> Option<Pixmap> {
 /// Reads a picture file.
 pub fn decode(bytes: &[u8]) -> Option<Pixmap> {
     match image::load_from_memory(bytes) {
-        Ok(i) => { let i = i.into_rgba8(); pixmap(i.width(), i.height(), i.into_raw()) }
+        Ok(i) => {
+            let i = i.into_rgba8();
+            let (w, h) = (i.width(), i.height());
+            let mut raw = i.into_raw();
+            vello_common::pixmap::premultiply_rgba8(&mut raw);
+            pixmap(w, h, raw)
+        }
         Err(_) => svg(&blitz_dom::node::SvgImageData::from_data(bytes, &Default::default(), &Default::default()).ok()?),
     }
 }
@@ -1057,7 +1083,6 @@ pub fn pixmap(w: u32, h: u32, rgba: Vec<u8>) -> Option<Pixmap> {
     let mut p = Pixmap::new(w.try_into().ok()?, h.try_into().ok()?);
     let n = p.data_as_u8_slice().len();
     p.data_as_u8_slice_mut().copy_from_slice(rgba.get(..n)?);
-    vello_common::pixmap::premultiply_rgba8(p.data_as_u8_slice_mut());
     p.set_may_have_transparency(true);
     Some(p)
 }

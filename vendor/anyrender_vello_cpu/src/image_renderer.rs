@@ -54,9 +54,13 @@ impl ImageRenderer for VelloCpuImageRenderer {
     }
 
     fn resize(&mut self, width: u32, height: u32) {
+        let new_w = width as u16;
+        let new_h = height as u16;
+        let shrink =
+            new_w < self.scene.render_ctx.width() || new_h < self.scene.render_ctx.height();
         self.scene.render_ctx.reset_with(ResetOptions {
-            size: Some((width as u16, height as u16)),
-            ..Default::default()
+            size: Some((new_w, new_h)),
+            shrink,
         });
     }
 

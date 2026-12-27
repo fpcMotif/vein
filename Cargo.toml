@@ -5,7 +5,7 @@ edition = "2024"
 description = "A small, fast browser engine: JavaScriptCore, a DOM that lives inside the JavaScript heap, and Servo's CSS"
 
 [dependencies]
-blitz-dom = { git = "https://github.com/DioxusLabs/blitz", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", default-features = false, features = ["svg", "woff", "system-fonts", "floats", "parallel-construct", "custom-widget"] }
+blitz-dom = { git = "https://github.com/DioxusLabs/blitz", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", default-features = false, features = ["svg", "woff", "system-fonts", "floats", "custom-widget"] }
 blitz-html = { git = "https://github.com/DioxusLabs/blitz", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512" }
 blitz-traits = { git = "https://github.com/DioxusLabs/blitz", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512" }
 blitz-paint = { git = "https://github.com/DioxusLabs/blitz", rev = "5a130bcb418d6d51215196f982bf7b26a73d4512", features = ["custom-widget"] }
@@ -23,9 +23,15 @@ oxc_allocator = "0.164"
 oxc_ast = "0.164"
 oxc_ast_visit = "0.164"
 oxc_parser = "0.164"
+oxc_regular_expression = "0.164"
 oxc_semantic = "0.164"
 oxc_span = "0.164"
+oxc_str = "0.164"
+oxc_syntax = "0.164"
+num-bigint = "0.5"
+num-traits = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "cookies", "gzip", "brotli"] }
+flate2 = "1"
 bytes = "1"
 bytemuck = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
@@ -40,8 +46,6 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 libc = "0.2"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 psl = "2"
-rayon = "1"
-softbuffer = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
@@ -58,6 +62,9 @@ rav1d = "1.1.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cpal = "0.17"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+softbuffer = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"

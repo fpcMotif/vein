@@ -204,7 +204,24 @@ fn encode_png(image: &crate::node::RasterImageData) -> Option<Vec<u8>> {
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fastest);
     let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(image.data.data()).ok()?;
+    if image.premultiplied {
+        let raw = image.data.data();
+        let mut straight = Vec::with_capacity(raw.len());
+        for px in raw.chunks_exact(4) {
+            let a = px[3];
+            if a == 255 {
+                straight.extend_from_slice(px);
+            } else if a == 0 {
+                straight.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let u = |v: u8| ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+                straight.extend_from_slice(&[u(px[0]), u(px[1]), u(px[2]), a]);
+            }
+        }
+        writer.write_image_data(&straight).ok()?;
+    } else {
+        writer.write_image_data(image.data.data()).ok()?;
+    }
     writer.finish().ok()?;
     Some(png)
 }

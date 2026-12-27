@@ -41,7 +41,11 @@ pub enum Trouble {
 
 const BLOCK: u64 = 512 << 10;
 /// How many blocks of a file stay in memory
-const KEEP: usize = 128;
+const KEEP: usize = 16;
+
+fn collect_heap() {
+    crate::collect_memory(false);
+}
 
 /// A file on the web, read block by block, or one that is already here.
 struct File {
@@ -59,7 +63,7 @@ impl File {
         let fail = |s: &str| std::io::Error::other(s.to_string());
         let Some((link, inbox, url)) = &self.web else { return Err(fail("past the end")) };
         let from = block * BLOCK;
-        link.tell(ToBrowser::Fetch { id: link.id(1), url: url.clone(), method: "GET".into(), headers: format!("Range: bytes={from}-{}", from + BLOCK - 1), body: false, cors: self.cors });
+        link.tell(ToBrowser::Fetch { id: link.id(1), url: url.clone(), method: "GET".into(), headers: format!("Range: bytes={from}-{}", from + BLOCK - 1), body: false, cors: self.cors, cred: if self.cors { 1 } else { 2 } });
         let start = Instant::now();
         loop {
             if self.closed.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(60) { return Err(fail("closed")); }
@@ -610,7 +614,7 @@ mod av1 {
                 let mut s = MaybeUninit::<Dav1dSettings>::zeroed();
                 dav1d_default_settings(NonNull::new_unchecked(s.as_mut_ptr()));
                 let mut s = s.assume_init();
-                s.n_threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8)) as i32;
+                s.n_threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(2)) as i32;
                 s.max_frame_delay = 2;
                 // It would write about broken files
                 std::ptr::write_bytes(&mut s.logger, 0, 1);
@@ -680,10 +684,9 @@ pub fn paint(p: &Planes, turn: u8) -> Option<Pixmap> {
     };
     // How colours are written differs between small and large pictures
     let [rv, gu, gv, bu] = if h >= 720 || w >= 1280 { [1836, 218, 546, 2163] } else { [1634, 401, 832, 2066] };
-    use rayon::prelude::*;
-    out.par_chunks_mut(w * 4 * 16).enumerate().for_each(|(i, block)| {
-        let half = (w + p.sub.0) >> p.sub.0;
-        let (mut y, mut c, mut u, mut v) = (vec![0u8; w], vec![128u8; half], vec![128u8; w + 1], vec![128u8; w + 1]);
+    let half = (w + p.sub.0) >> p.sub.0;
+    let (mut y, mut c, mut u, mut v) = (vec![0u8; w], vec![128u8; half], vec![128u8; w + 1], vec![128u8; w + 1]);
+    for (i, block) in out.chunks_mut(w * 4 * 16).enumerate() {
         for (j, line) in block.chunks_exact_mut(w * 4).enumerate() {
             let at = i * 16 + j;
             row(0, at, w, &mut y);
@@ -699,7 +702,7 @@ pub fn paint(p: &Planes, turn: u8) -> Option<Pixmap> {
                 px[2] = ((y + bu * u) >> 10).clamp(0, 255) as u8;
             }
         }
-    });
+    }
     if turn == 0 { return canvas::pixmap(w as u32, h as u32, out); }
     let (tw, th) = if turn & 1 == 1 { (h, w) } else { (w, h) };
     let mut t = vec![255u8; out.len()];
@@ -755,6 +758,7 @@ struct State {
     here: Vec<(f64, f64)>,
     /// The page wants it to play
     play: bool,
+    meta_only: bool,
     rate: f64,
     /// The time, and since when it runs
     base: f64,
@@ -798,29 +802,30 @@ pub enum From {
 }
 
 impl Player {
-    pub fn new(page: &Arc<Link>, id: u32, from: From) -> Self {
-        let state = Arc::new(Mutex::new(State { rate: 1.0, duration: f64::NAN, ..Default::default() }));
+    pub fn new(page: &Arc<Link>, id: u32, from: From, meta_only: bool) -> Self {
+        let state = Arc::new(Mutex::new(State { rate: 1.0, duration: f64::NAN, meta_only, ..Default::default() }));
         let (wake, hear) = channel();
         let closed = Arc::new(AtomicBool::new(false));
         let store = matches!(from, From::Script).then(|| Arc::new(Mutex::new(Store::default())));
         let w = Work { state: state.clone(), hear, closed: closed.clone(), page: page.clone(), id };
         let s = store.clone();
-        let _ = std::thread::Builder::new().name("player".into()).stack_size(4 << 20).spawn(move || w.run(from, s));
+        let _ = std::thread::Builder::new().name("player".into()).stack_size(2 << 20).spawn(move || w.run(from, s));
         Player { state, wake, closed, link: page.clone(), id, store, drawn: 0 }
     }
     pub fn play(&self, on: bool) {
         {
             let mut s = self.state.lock().unwrap();
             s.play = on;
-            if !on { s.stop(); }
+            if on { s.meta_only = false; } else { s.stop(); }
         }
         self.link.tell(ToBrowser::SoundPause(self.id, !on));
         self.look();
+        if !on { collect_heap(); }
     }
     pub fn seek(&self, t: f64) {
         {
             let mut s = self.state.lock().unwrap();
-            (s.base, s.since, s.seeking, s.to, s.ended) = (t, None, true, Some(t), false);
+            (s.base, s.since, s.seeking, s.to, s.ended, s.meta_only) = (t, None, true, Some(t), false, false);
         }
         self.link.tell(ToBrowser::SoundClear(self.id));
         self.look();
@@ -876,6 +881,7 @@ impl Drop for Player {
         self.closed.store(true, Ordering::Release);
         self.link.tell(ToBrowser::SoundClose(self.id));
         self.look();
+        collect_heap();
     }
 }
 /// Puts the picture for this moment in front.
@@ -953,6 +959,9 @@ impl Work {
         let (mut heard, mut seen) = (0.0f64, 0.0f64);
         let mut from = 0.0;
         let mut looked = Instant::now();
+        let (mut was_playing, mut collected) = (false, false);
+        let mut need_reseek = false;
+        let mut paused_since: Option<Instant> = None;
         loop {
             if self.closed.load(Ordering::Acquire) { break; }
             // Only the last place to go to counts
@@ -962,18 +971,33 @@ impl Work {
                 self.page.tell(ToBrowser::SoundClear(self.id));
                 if feed.seek(t).is_err() { return self.fail(Trouble::Network); }
                 (eye, ear, done, from, heard, seen) = (None, None, has.map(|h| !h), t, t, t);
+                need_reseek = false;
+                paused_since = None;
                 sound.clear();
                 let mut s = self.state.lock().unwrap();
                 s.frames.clear();
                 s.shown = s.shown.max(1);
             }
-            let (now, playing, n, room) = {
+            let (now, want_play, playing, n, room, meta_only) = {
                 let mut s = self.state.lock().unwrap();
                 due(&mut s);
-                // About 100 MB of pictures at most
-                let room = (100_000_000 / (s.size.0 as usize * s.size.1 as usize * 4).max(1)).clamp(3, 12);
-                (s.now(), s.since.is_some(), s.frames.len(), room)
+                let meta_only = s.meta_only && !s.play && s.since.is_none() && s.to.is_none();
+                let room = if meta_only {
+                    0
+                } else if s.play || s.since.is_some() {
+                    (16_000_000 / (s.size.0 as usize * s.size.1 as usize * 4).max(1)).clamp(2, 6)
+                } else {
+                    1
+                };
+                (s.now(), s.play, s.since.is_some(), s.frames.len(), room, meta_only)
             };
+            if need_reseek && (want_play || playing || (!meta_only && !done[1] && n < room)) {
+                need_reseek = false;
+                self.page.tell(ToBrowser::SoundClear(self.id));
+                if feed.seek(now).is_err() { return self.fail(Trouble::Network); }
+                (eye, ear, done, from, heard, seen) = (None, None, has.map(|h| !h), now, now, now);
+                sound.clear();
+            }
             let mut busy = false;
             if !done[1] && n < room {
                 match feed.next(true) {
@@ -991,7 +1015,7 @@ impl Work {
                     Err(_) => return if self.closed.load(Ordering::Acquire) { } else { self.fail(Trouble::Network) },
                 }
             }
-            if !done[0] && heard < now + 2.0 * AHEAD {
+            if !done[0] && !meta_only && heard < now + 2.0 * AHEAD {
                 match feed.next(false) {
                     Ok(Next::Packet(p)) => {
                         busy = true;
@@ -1015,19 +1039,67 @@ impl Work {
                     self.page.send(ToBrowser::Sound(self.id, rate), bytemuck::cast_slice(&b));
                 }
             }
-            if self.judge(&*feed, done, heard, seen, busy, &mut looked) { self.news(); }
+            if self.judge(&*feed, done, heard, seen, busy, room, &mut looked) { self.news(); }
+            let seekable = !feed.duration().is_infinite();
             // While nothing plays there is nothing to do until someone asks
-            let playing = self.state.lock().unwrap().since.is_some();
-            if !busy { let _ = self.hear.recv_timeout(Duration::from_millis(if playing { 12 } else { 10_000 })); }
+            let (playing, drop_eye, want_play) = {
+                let mut s = self.state.lock().unwrap();
+                let playing = s.since.is_some();
+                let idle_paused = !busy && !playing && !s.play && s.to.is_none() && (done[1] || !s.frames.is_empty()) && seekable;
+                let mut drop_eye = false;
+                if idle_paused && eye.is_some() {
+                    let since = *paused_since.get_or_insert_with(Instant::now);
+                    if s.size.0 as usize * s.size.1 as usize > 1_000_000 || since.elapsed() >= Duration::from_secs(2) {
+                        drop_eye = true;
+                        if s.frames.len() > 1 {
+                            s.frames.truncate(1);
+                            need_reseek = true;
+                        } else if !done[1] {
+                            need_reseek = true;
+                        }
+                    }
+                } else if !idle_paused {
+                    paused_since = None;
+                }
+                (playing, drop_eye, s.play || s.to.is_some())
+            };
+            if drop_eye {
+                eye = None;
+                paused_since = None;
+                collect_heap();
+                collected = true;
+            }
+            if !busy {
+                if !playing && (was_playing || !collected) {
+                    collect_heap();
+                    collected = true;
+                }
+                let wait = if playing {
+                    12
+                } else if eye.is_some() && !want_play && paused_since.is_some() {
+                    paused_since.map_or(2_000, |t| 2_000u64.saturating_sub(t.elapsed().as_millis() as u64).max(1))
+                } else {
+                    10_000
+                };
+                let _ = self.hear.recv_timeout(Duration::from_millis(wait));
+            } else {
+                collected = false;
+            }
+            was_playing = playing;
         }
+        drop((feed, eye, ear, sound));
+        collect_heap();
     }
     fn see(&self, e: &mut Eye, p: Option<&Packet>, turn: u8, from: f64, seen: &mut f64) {
         let dur = p.map_or(0.04, |p| if p.dur > 0.0 { p.dur } else { 0.04 });
         e.decode(p, |pts, y| {
-            let late = { let s = self.state.lock().unwrap(); s.since.is_some() && s.now() > pts + dur + 0.1 };
+            let skip = {
+                let s = self.state.lock().unwrap();
+                (s.since.is_some() && s.now() > pts + dur + 0.1) || s.frames.iter().any(|f| (f.pts - pts).abs() < 1e-4)
+            };
             *seen = seen.max(pts + dur);
             // Pictures before the place to start at, and ones nobody will see any more, are not worth painting
-            if pts + dur <= from + 1e-6 || late { return; }
+            if pts + dur <= from + 1e-6 || skip { return; }
             if let Some(px) = paint(y, turn) {
                 let mut s = self.state.lock().unwrap();
                 s.size = (px.width() as u32, px.height() as u32);
@@ -1037,16 +1109,20 @@ impl Work {
         });
     }
     /// Starts and stops the clock, and says whether the page should hear about it.
-    fn judge(&self, feed: &dyn Feed, done: [bool; 2], heard: f64, seen: f64, busy: bool, looked: &mut Instant) -> bool {
+    fn judge(&self, feed: &dyn Feed, done: [bool; 2], heard: f64, seen: f64, busy: bool, room: usize, looked: &mut Instant) -> bool {
         let mut s = self.state.lock().unwrap();
         let was = (s.ready, s.since.is_some(), s.ended, s.seeking, s.duration.to_bits());
         let now = s.now();
+        let meta_only = s.meta_only && !s.play && s.since.is_none() && s.to.is_none();
         let end = [heard, seen].into_iter().zip(s.has).filter(|x| x.1).map(|x| x.0).fold(0.0, f64::max);
         // How far every track that goes on is ready
         let ready = [(heard, done[0]), (seen, done[1])].iter().filter(|x| !x.1).map(|x| x.0).fold(f64::INFINITY, f64::min);
         let (all, picture) = (done[0] && done[1], !s.has[1] || !s.frames.is_empty() || done[1]);
-        let enough = picture && (all || ready > now + 0.15 || ready.is_infinite());
-        s.ready = if enough { 4 } else if picture && ready >= now { 2 } else { 1 };
+        let audio_ok = !s.has[0] || done[0] || heard > now + 0.15;
+        let video_ok = !s.has[1] || done[1] || seen > now + 0.15 || (!s.frames.is_empty() && s.frames.len() >= room);
+        let play_ok = picture && (all || (audio_ok && video_ok) || ready.is_infinite());
+        let enough = play_ok || (was.0 == 4 && !s.seeking && picture && audio_ok && busy);
+        s.ready = if meta_only { 1 } else if enough { 4 } else if picture && ready >= now { 2 } else { 1 };
         if s.seeking && s.to.is_none() && s.ready >= 2 { s.seeking = false; if s.has[1] { s.shown += 1; } }
         let look = looked.elapsed() > Duration::from_millis(250) || was.0 != s.ready || !busy && s.since.is_none();
         if look {
@@ -1066,7 +1142,7 @@ impl Work {
                 s.base = ready.min(now);
                 self.page.tell(ToBrowser::SoundPause(self.id, true));
             }
-        } else if s.play && !s.ended && !s.seeking && enough {
+        } else if s.play && !s.ended && !s.seeking && play_ok {
             if all && now >= end - 1e-3 { s.ended = true } else {
                 s.since = Some(Instant::now());
                 self.page.tell(ToBrowser::SoundPause(self.id, false));

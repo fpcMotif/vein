@@ -25,5 +25,6 @@
   const f = new FormData(); f.append("a", "1"); f.append("a", "2"); log(f.getAll("a"), f.has("b"));
   log(await new Blob(["ab", Uint8Array.of(99)], { type: "text/plain" }).slice(1).text());
   const et = new EventTarget(); let e1 = 0; et.addEventListener("x", (e) => { e1 += e.detail; }, { once: true }); et.dispatchEvent(new CustomEvent("x", { detail: 3 })); et.dispatchEvent(new CustomEvent("x", { detail: 3 })); log(e1);
+  for (const fmt of ["gzip", "deflate", "deflate-raw"]) { const gz = await new Response(ReadableStream.from([new TextEncoder().encode("zip:" + fmt)]).pipeThrough(new CompressionStream(fmt))).arrayBuffer(); log(fmt, await new Response(ReadableStream.from([new Uint8Array(gz)]).pipeThrough(new DecompressionStream(fmt))).text()); }
   console.log(out.join("\n"));
 })().catch((e) => console.log("FAILED", e.stack));

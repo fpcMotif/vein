@@ -1,7 +1,7 @@
 //! The trusted side: loads what pages ask for, keeps cookies and saved storage, and starts a locked-down process for each page.
 //! Whatever a page's process says is checked here, because a page that broke out of JavaScript could say anything.
 use crate::speaker::Speaker;
-use crate::wire::{Area, HALF, Pipe, Shared, Socket, ToBrowser, ToPage, View, receive};
+use crate::wire::{Area, BAND_BYTES, HALF, Pipe, Shared, Socket, ToBrowser, ToPage, View, receive};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ORIGIN};
@@ -95,7 +95,7 @@ pub fn home() -> Option<PathBuf> {
 fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let new = path.with_extension("new");
+    let new = path.with_extension(format!("new.{}", std::process::id()));
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
     f.write_all(bytes)?;
     f.sync_all()?;
@@ -163,7 +163,11 @@ impl Broker {
         let client = |cookies: bool, old: bool| -> Lazy<Client> {
             let jar = cookies.then(|| jar.clone());
             LazyLock::new(Box::new(move || {
-                let mut b = Client::builder().user_agent(AGENT).connect_timeout(Duration::from_secs(10));
+                let mut b = Client::builder()
+                    .user_agent(AGENT)
+                    .connect_timeout(Duration::from_secs(10))
+                    .pool_max_idle_per_host(2)
+                    .pool_idle_timeout(Duration::from_secs(15));
                 b = if old { b.http1_only() } else { b.timeout(Duration::from_secs(60)) };
                 if let Some(j) = jar {
                     b = b.cookie_provider(j);
@@ -172,7 +176,7 @@ impl Broker {
             }))
         };
         let (own, other, socket, socket_other) = (client(true, false), client(false, false), client(true, true), client(false, true));
-        let rt: Lazy<_> = LazyLock::new(Box::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("network threads")));
+        let rt: Lazy<_> = LazyLock::new(Box::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(4).enable_all().build().expect("network threads")));
         Broker { rt, own, other, socket, socket_other, jar, saved: Default::default(), home, unsaved: Default::default(), pages: Default::default(), speaker: Speaker::default(), loud: Default::default() }
         })
     }
@@ -290,7 +294,7 @@ impl Broker {
                     }
                 }
             }
-            ToBrowser::Fetch { id, url, method, headers, body: has, cors } => self.fetch(p, id, url, method, headers, has.then_some(body), cors),
+            ToBrowser::Fetch { id, url, method, headers, body: has, cors, cred } => self.fetch(p, id, url, method, headers, has.then_some(body), cors, cred),
             ToBrowser::Asset { id, url } => {
                 let (me, p) = (self.clone(), p.clone());
                 self.rt.spawn(async move {
@@ -305,6 +309,11 @@ impl Broker {
                         Err(e) => (url, false, e.into()),
                     };
                     let _ = p.pipe.send(&ToPage::Asset { id, url, ok }, &body);
+                    let large = body.len() > 131_072;
+                    drop(body);
+                    if large {
+                        crate::collect_memory(true);
+                    }
                 });
             }
             ToBrowser::Items(area) => {
@@ -357,20 +366,30 @@ impl Broker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fetch(self: &Arc<Self>, p: &Arc<Page>, id: u32, url: String, method: String, headers: String, body: Option<Bytes>, cors: bool) {
+    fn fetch(self: &Arc<Self>, p: &Arc<Page>, id: u32, url: String, method: String, headers: String, body: Option<Bytes>, cors: bool, cred: u8) {
         let (me, p) = (self.clone(), p.clone());
         self.rt.spawn(async move {
             let page = p.url.lock().unwrap().clone();
-            match me.answer(&page, &url, &method, &headers, body, cors).await {
+            let large = match me.answer(&page, &url, &method, &headers, body, cors, cred).await {
                 Ok((st, url, h, body)) => {
                     let headers = h.iter().filter(|(k, _)| !k.as_str().starts_with("set-cookie")).map(|(k, v)| format!("{k}: {}\n", String::from_utf8_lossy(v.as_bytes()))).collect();
                     let _ = p.pipe.send(&ToPage::Reply { id, status: st as i32, url, headers }, &body);
+                    let large = body.len() > 131_072;
+                    drop(body);
+                    large
                 }
-                Err(e) => { let _ = p.pipe.send(&ToPage::Reply { id, status: -1, url, headers: String::new() }, e.as_bytes()); }
+                Err(e) => {
+                    let _ = p.pipe.send(&ToPage::Reply { id, status: -1, url, headers: String::new() }, e.as_bytes());
+                    false
+                }
+            };
+            if large {
+                crate::collect_memory(true);
             }
         });
     }
-    async fn answer(&self, page: &Url, url: &str, method: &str, headers: &str, body: Option<Bytes>, cors: bool) -> Result<Loaded, String> {
+    #[allow(clippy::too_many_arguments)]
+    async fn answer(&self, page: &Url, url: &str, method: &str, headers: &str, body: Option<Bytes>, cors: bool, cred: u8) -> Result<Loaded, String> {
         let (to, method) = (Url::parse(url).map_err(|e| e.to_string())?, Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?);
         if !allowed(page, &to) {
             return Err("not allowed".into());
@@ -392,7 +411,11 @@ impl Broker {
         let web = matches!(to.scheme(), "http" | "https");
         let foreign = page.origin() != to.origin() && web;
         let origin = page.origin().ascii_serialization();
-        let c = if foreign && cors { &*self.other } else { self.client(page, &to) };
+        let c = match cred {
+            0 => &*self.other,
+            1 if foreign => &*self.other,
+            _ => self.client(page, &to),
+        };
         let reads = |h: &HeaderMap| h.get("access-control-allow-origin").and_then(|v| v.to_str().ok()).is_some_and(|v| v == "*" || v == origin);
         if web && (foreign && cors || !matches!(method, Method::GET | Method::HEAD)) {
             h.insert(ORIGIN, HeaderValue::from_str(&origin).map_err(|e| e.to_string())?);
@@ -493,17 +516,17 @@ pub enum Said {
 /// The locked-down process of one page
 pub struct Child {
     pub said: Receiver<Said>,
-    pub shared: Arc<Shared>,
+    pub shared: Option<Arc<Shared>>,
     page: Arc<Page>,
     process: std::process::Child,
 }
 impl Child {
     /// Starts a process. It can warm up before it is given a page.
-    pub fn start(broker: &Arc<Broker>, args: &[String], file: Option<std::fs::File>, session: Session, waker: Arc<Mutex<Option<Waker>>>) -> std::io::Result<Child> {
+    pub fn start(broker: &Arc<Broker>, args: &[String], file: Option<std::fs::File>, session: Session, waker: Arc<Mutex<Option<Waker>>>, with_shared: bool) -> std::io::Result<Child> {
         use std::os::unix::process::CommandExt;
         let (ours, theirs) = UnixStream::pair()?;
-        let shared = Arc::new(Shared::new()?);
-        let fds = [theirs.as_raw_fd(), shared.fd.as_raw_fd(), file.as_ref().map_or(-1, |f| f.as_raw_fd())];
+        let shared = with_shared.then(Shared::new).transpose()?.map(Arc::new);
+        let fds = [theirs.as_raw_fd(), shared.as_ref().map_or(-1, |s| s.fd.as_raw_fd()), file.as_ref().map_or(-1, |f| f.as_raw_fd())];
         let exe = if cfg!(target_os = "linux") { "/proc/self/exe".into() } else { std::env::current_exe()? };
         let mut c = std::process::Command::new(exe);
         c.arg("--page").args(args).stdin(std::process::Stdio::null());
@@ -520,7 +543,11 @@ impl Child {
                     }
                 }
                 for (i, u) in up.iter().enumerate() {
-                    if *u >= 0 && libc::dup2(*u, 3 + i as i32) < 0 { return Err(std::io::Error::last_os_error()); }
+                    if *u >= 0 {
+                        if libc::dup2(*u, 3 + i as i32) < 0 { return Err(std::io::Error::last_os_error()); }
+                    } else {
+                        libc::close(3 + i as i32);
+                    }
                 }
                 Ok(())
             });
@@ -541,7 +568,14 @@ impl Child {
             while let Ok((m, body)) = receive::<ToBrowser>(&mut from) {
                 if let Some(m) = b.hear(&p, m, body) {
                     // A picture that would not fit the shared memory is a lie
-                    if matches!(m, ToBrowser::Drawn { half, width, height } if half > 1 || width as usize * height as usize * 4 > HALF) { break; }
+                    if matches!(
+                        m,
+                        ToBrowser::Drawn { half, y, width, height, total_h, .. }
+                        if half > 0
+                            || (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).is_none_or(|n| n > BAND_BYTES)
+                            || y.checked_add(height).is_none_or(|end| end > total_h)
+                            || (width as usize).checked_mul(total_h as usize).and_then(|n| n.checked_mul(4)).is_none_or(|n| n > HALF)
+                    ) { break; }
                     tell(Said::Page(m));
                 }
             }
@@ -555,15 +589,19 @@ impl Child {
         // It fails when the process has ended, and the reading side tells that
         let _ = self.page.pipe.send(&m, &[]);
     }
+    pub fn shown_notifier(&self) -> Box<dyn FnOnce() + Send> {
+        let page = Arc::clone(&self.page);
+        Box::new(move || { let _ = page.pipe.send(&ToPage::Shown, &[]); })
+    }
     pub fn view(&self, v: View) {
         self.tell(ToPage::View(v));
     }
-    pub fn open(&self, l: Loaded) {
+    pub fn open(&self, l: Loaded, id: u64, opener: u64, name: String) {
         let kind = l.2.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
         if let Ok(u) = Url::parse(&l.1) {
             *self.page.url.lock().unwrap() = u;
         }
-        let _ = self.page.pipe.send(&ToPage::Open(l.1, kind), &l.3);
+        let _ = self.page.pipe.send(&ToPage::Open { url: l.1, kind, id, opener, name }, &l.3);
     }
     pub fn url(&self) -> Url {
         self.page.url.lock().unwrap().clone()
@@ -571,9 +609,6 @@ impl Child {
     /// Whether the page does something in the background that would be missed: it plays sound or has a WebSocket open
     pub fn busy(&self, b: &Broker) -> bool {
         !self.page.sockets.lock().unwrap().is_empty() || b.speaker.has(Arc::as_ptr(&self.page) as usize)
-    }
-    pub fn alive(&mut self) -> bool {
-        matches!(self.process.try_wait(), Ok(None))
     }
     pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.process.wait()
@@ -586,10 +621,11 @@ impl Drop for Child {
     }
 }
 /// The socket and the shared memory that a page's process was started with
-pub fn inherited() -> (UnixStream, Shared, Option<std::fs::File>) {
+pub fn inherited() -> (UnixStream, Option<Shared>, Option<std::fs::File>) {
     unsafe {
         let own = |fd: i32| { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC); OwnedFd::from_raw_fd(fd) };
+        let shared = (libc::fcntl(4, libc::F_GETFD) >= 0).then(|| Shared::open(own(4)).expect("shared memory"));
         let file = (libc::fcntl(5, libc::F_GETFD) >= 0).then(|| own(5).into());
-        (own(3).into(), Shared::open(own(4)).expect("shared memory"), file)
+        (own(3).into(), shared, file)
     }
 }

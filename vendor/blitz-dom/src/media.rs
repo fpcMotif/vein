@@ -70,8 +70,17 @@ impl BaseDocument {
     }
 
     pub(crate) fn update_stylesheet_media(&mut self, node_id: NodeId, media: &str) {
-        if let Some(sheet) = self.nodes_to_stylesheet.get(&node_id) {
-            self.set_stylesheet_media(sheet, media);
+        if let Some(sheet) = self.nodes_to_stylesheet.get(&node_id).cloned() {
+            let shared = self
+                .nodes_to_stylesheet
+                .iter()
+                .any(|(&id, s)| id != node_id && *s == sheet);
+            if shared {
+                let wrapper = self.clone_stylesheet_wrapper(&sheet);
+                self.add_stylesheet_for_node(wrapper, node_id);
+            } else {
+                self.set_stylesheet_media(&sheet, media);
+            }
             self.stylist
                 .force_stylesheet_origins_dirty(Origin::Author.into());
         }

@@ -86,6 +86,35 @@ pub fn paint_scene(
     // );
 }
 
+pub fn paint_scene_band(
+    scene: &mut impl PaintScene,
+    doc: &mut BaseDocument,
+    visual_zoom: f64,
+    width: u32,
+    height: u32,
+    band_y: u32,
+) {
+    if visual_zoom <= 0.0 || !visual_zoom.is_finite() {
+        return;
+    }
+
+    #[allow(unused_mut)]
+    let mut custom_widget_scenes: CustomWidgetSceneMap = HashMap::new();
+    #[cfg(feature = "custom-widget")]
+    build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene);
+
+    let generator = BlitzDomPainter::new(
+        doc,
+        visual_zoom,
+        width,
+        height,
+        0.0,
+        -(band_y as f64),
+        &custom_widget_scenes,
+    );
+    generator.paint_scene(scene);
+}
+
 #[cfg(feature = "custom-widget")]
 fn build_custom_widget_scenes(
     custom_widget_scenes: &mut CustomWidgetSceneMap,

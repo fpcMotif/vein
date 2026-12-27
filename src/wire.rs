@@ -12,7 +12,7 @@ use std::sync::Mutex;
 pub enum ToPage {
     View(View),
     /// The page itself, with its address and content type. The bytes are the HTML
-    Open(String, String),
+    Open { url: String, kind: String, id: u64, opener: u64, name: String },
     /// An answer to `Fetch`
     Reply { id: u32, status: i32, url: String, headers: String },
     /// An answer to `Asset`. When it failed, the bytes are the reason
@@ -36,12 +36,15 @@ pub enum ToPage {
     Place(f64),
     /// A message on a `BroadcastChannel` of another page of this site, with its text as the bytes
     Shout(String),
+    WinPost { from: u64, origin: String, ports: Vec<u64>, text: Vec<u16>, parts: Vec<Vec<u8>> },
+    WinClosed(u64),
+    PortBridge { id: u64, ports: Vec<u64>, text: Vec<u16>, parts: Vec<Vec<u8>> },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum ToBrowser {
     /// A request from a script. With `cors`, other sites have to allow the page to read the answer
-    Fetch { id: u32, url: String, method: String, headers: String, body: bool, cors: bool },
+    Fetch { id: u32, url: String, method: String, headers: String, body: bool, cors: bool, cred: u8 },
     /// A style sheet, image or font
     Asset { id: u32, url: String },
     Items(Area),
@@ -63,7 +66,7 @@ pub enum ToBrowser {
     Place(f64),
     Title(String),
     /// A picture is ready in this half of the shared memory
-    Drawn { half: u8, width: u32, height: u32 },
+    Drawn { half: u8, y: u32, width: u32, height: u32, total_h: u32, done: bool },
     Cursor(Option<String>),
     Ime(bool),
     ImeAt(f32, f32, f32, f32),
@@ -81,13 +84,17 @@ pub enum ToBrowser {
     SoundRate(u32, f32),
     SoundVolume(u32, f32),
     SoundClose(u32),
+    WinPost { to: u64, target: String, ports: Vec<u64>, text: Vec<u16>, parts: Vec<Vec<u8>> },
+    WinClose(u64),
+    PortBridge { id: u64, ports: Vec<u64>, text: Vec<u16>, parts: Vec<Vec<u8>> },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum How {
     /// A new step in the history
     Step,
     NewTab,
+    Popup(u64, String),
     /// In place of this page
     Replace,
 }
@@ -180,6 +187,8 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 /// Room for one picture of 6144 by 3456 pixels. Memory that is never written takes no space
 pub const HALF: usize = 6144 * 3456 * 4;
+pub const BAND_H: u32 = 384;
+pub const BAND_BYTES: usize = 6144 * BAND_H as usize * 4;
 impl Shared {
     pub fn new() -> Result<Self> {
         use std::os::fd::FromRawFd;
@@ -195,7 +204,7 @@ impl Shared {
                 libc::shm_unlink(name.as_ptr());
                 fd
             };
-            if fd < 0 || libc::ftruncate(fd, 2 * HALF as libc::off_t) < 0 {
+            if fd < 0 || libc::ftruncate(fd, BAND_BYTES as libc::off_t) < 0 {
                 return Err(Error::last_os_error());
             }
             // A page must not make this smaller while the browser reads it
@@ -206,18 +215,31 @@ impl Shared {
     }
     pub fn open(fd: std::os::fd::OwnedFd) -> Result<Self> {
         use std::os::fd::AsRawFd;
-        let at = unsafe { libc::mmap(std::ptr::null_mut(), 2 * HALF, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), BAND_BYTES, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
         if at == libc::MAP_FAILED { Err(Error::last_os_error()) } else { Ok(Shared { at: at as *mut u8, fd }) }
     }
     /// The first `n` bytes of a half.
     #[allow(clippy::mut_from_ref)]
     pub fn half(&self, half: u8, n: usize) -> &mut [u8] {
-        assert!(half < 2 && n <= HALF);
-        unsafe { std::slice::from_raw_parts_mut(self.at.add(half as usize * HALF), n) }
+        assert!(half == 0 && n <= BAND_BYTES);
+        unsafe { std::slice::from_raw_parts_mut(self.at, n) }
+    }
+    pub fn discard(&self, half: u8) {
+        assert!(half == 0);
+        #[cfg(target_os = "macos")]
+        let advice = libc::MADV_FREE;
+        #[cfg(not(target_os = "macos"))]
+        let advice = libc::MADV_DONTNEED;
+        unsafe {
+            libc::madvise(self.at as *mut libc::c_void, BAND_BYTES, advice);
+        }
+    }
+    pub fn discard_all(&self) {
+        self.discard(0);
     }
 }
 impl Drop for Shared {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.at as *mut _, 2 * HALF) };
+        unsafe { libc::munmap(self.at as *mut _, BAND_BYTES) };
     }
 }

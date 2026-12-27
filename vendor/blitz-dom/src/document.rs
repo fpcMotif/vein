@@ -401,6 +401,9 @@ pub struct BaseDocument {
     pub(crate) nodes_to_id: HashMap<String, SmallVec<[NodeId; 1]>>,
     /// Map of `<style>` and `<link>` node IDs to their associated stylesheet
     pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, DocumentStyleSheet>,
+    pub(crate) stylesheet_cache: HashMap<String, (DocumentStyleSheet, Option<String>)>,
+    pub(crate) pending_stylesheets: HashMap<String, PendingStylesheet>,
+    pub(crate) deferred_stylesheets: HashSet<NodeId>,
     /// Incremented whenever `nodes_to_stylesheet` changes (a stylesheet is
     /// added, replaced or removed), so that CSSOM wrappers can detect that
     /// their cached rule data is stale.
@@ -431,6 +434,7 @@ pub struct BaseDocument {
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
     pub(crate) pending_images: HashMap<String, PendingImage>,
+    pub(crate) lazy_images: HashSet<NodeId>,
 
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
@@ -473,6 +477,11 @@ pub(crate) struct PendingImage {
     pub(crate) waiters: Vec<(NodeId, ImageType)>,
 }
 
+pub(crate) struct PendingStylesheet {
+    pub(crate) request_id: usize,
+    pub(crate) waiters: Vec<NodeId>,
+}
+
 /// Buffers reused across runs of document-wide passes to avoid reallocating
 /// them. Recursive passes use them as stacks: each level pushes above the
 /// length it found and truncates back to it before returning.
@@ -507,7 +516,7 @@ impl BaseDocument {
             .font_ctx
             .map(|mut font_ctx| {
                 font_ctx.source_cache.make_shared();
-                // font_ctx.collection.make_shared();
+                font_ctx.collection.make_shared();
                 font_ctx
             })
             .unwrap_or_else(|| {
@@ -583,6 +592,9 @@ impl BaseDocument {
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
+            stylesheet_cache: HashMap::new(),
+            pending_stylesheets: HashMap::new(),
+            deferred_stylesheets: HashSet::new(),
             stylesheet_generation: 0,
             font_ctx,
             #[cfg(feature = "parallel-construct")]
@@ -618,6 +630,7 @@ impl BaseDocument {
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
+            lazy_images: HashSet::new(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
@@ -843,6 +856,360 @@ impl BaseDocument {
             .filter(|src| !src.is_empty())
             .and_then(|src| self.resolve_url(src))
             .is_some_and(|resolved| resolved.as_str() == request_url)
+    }
+
+    pub(crate) fn remove_pending_stylesheet_waiter(&mut self, node_id: NodeId) {
+        for pending in self.pending_stylesheets.values_mut() {
+            pending.waiters.retain(|&id| id != node_id);
+        }
+    }
+
+    fn take_pending_stylesheet(&mut self, request_url: &str, request_id: usize) -> Vec<NodeId> {
+        match self.pending_stylesheets.get(request_url) {
+            Some(pending) if pending.request_id == request_id => {
+                self.pending_stylesheets.remove(request_url).unwrap().waiters
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn node_matches_stylesheet_url(&self, node_id: NodeId, request_url: &str) -> bool {
+        self.get_node(node_id)
+            .filter(|node| node.flags.is_in_document())
+            .and_then(|node| node.element_data())
+            .filter(|el| el.attr(local_name!("disabled")).is_none())
+            .and_then(|el| el.attr(local_name!("href")))
+            .and_then(|href| self.resolve_url(href))
+            .is_some_and(|resolved| resolved.as_str() == request_url)
+    }
+
+    pub(crate) fn clone_stylesheet_wrapper(
+        &self,
+        sheet: &DocumentStyleSheet,
+    ) -> DocumentStyleSheet {
+        let contents = {
+            let guard = self.guard.read();
+            sheet.0.contents.read_with(&guard).clone()
+        };
+        DocumentStyleSheet(ServoArc::new(Stylesheet {
+            contents: self.guard.wrap(contents),
+            shared_lock: self.guard.clone(),
+            media: ServoArc::new(self.guard.wrap(MediaList::empty())),
+            disabled: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    pub(crate) fn promote_lazy_images(&mut self) {
+        if self.lazy_images.is_empty() {
+            return;
+        }
+        let scale = self.viewport.scale_f64();
+        if scale <= 0.0 || self.viewport.window_size.1 == 0 {
+            return;
+        }
+        let viewport_h = self.viewport.window_size.1 as f64 / scale;
+        let min_y = -300.0;
+        let max_y = viewport_h + 600.0;
+
+        let mut to_load = Vec::new();
+        let mut to_drop = Vec::new();
+
+        for &node_id in &self.lazy_images {
+            let Some(node) = self.nodes.get(node_id) else {
+                to_drop.push(node_id);
+                continue;
+            };
+            if !node.flags.is_in_document() {
+                to_drop.push(node_id);
+                continue;
+            }
+            if node.try_layout_data().is_none() {
+                continue;
+            }
+            let mut hidden = false;
+            let mut cur = Some(node_id);
+            while let Some(id) = cur {
+                let Some(n) = self.nodes.get(id) else {
+                    break;
+                };
+                if n.is_element()
+                    && !n
+                        .primary_styles()
+                        .is_some_and(|s| !s.get_box().get_display().is_none())
+                {
+                    hidden = true;
+                    break;
+                }
+                cur = n.parent;
+            }
+            if hidden {
+                continue;
+            }
+            let Some(rect) = self.get_client_bounding_rect(node_id) else {
+                continue;
+            };
+            if rect.y + rect.height >= min_y && rect.y <= max_y {
+                to_load.push(node_id);
+            }
+        }
+
+        for id in to_drop {
+            self.lazy_images.remove(&id);
+        }
+        for id in to_load {
+            self.lazy_images.remove(&id);
+            let Some(src) = self
+                .nodes
+                .get(id)
+                .and_then(|n| n.element_data())
+                .and_then(|el| el.image_source_attr())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| self.resolve_url(s))
+            else {
+                continue;
+            };
+            if let Some(cached_image) = self.image_cache.get(src.as_str()).cloned() {
+                let is_html_img = self.nodes[id]
+                    .element_data()
+                    .is_some_and(|el| el.is_html_img());
+                let node = &mut self.nodes[id];
+                node.element_data_mut().unwrap().special_data =
+                    SpecialElementData::Image(Box::new(cached_image));
+                node.clear_layout_cache();
+                node.insert_damage(ALL_DAMAGE);
+                if is_html_img {
+                    let timestamp = self.frame_time();
+                    self.queue_ua_event(id, DomEventData::Load, timestamp);
+                }
+                self.shell_provider.request_redraw();
+            } else {
+                self.fetch_image(src, id, ImageType::Image);
+            }
+        }
+    }
+
+    pub(crate) fn promote_deferred_stylesheets(&mut self) {
+        if self.deferred_stylesheets.is_empty() {
+            return;
+        }
+        self.flush_pending_device_changes();
+        let candidates: Vec<NodeId> = self.deferred_stylesheets.iter().copied().collect();
+        let mut to_load = Vec::new();
+        let mut to_drop = Vec::new();
+        for node_id in candidates {
+            let Some(node) = self.nodes.get(node_id) else {
+                to_drop.push(node_id);
+                continue;
+            };
+            if !node.flags.is_in_document() || node.attr(local_name!("disabled")).is_some() {
+                to_drop.push(node_id);
+                continue;
+            }
+            let media_attr = node.attr(local_name!("media")).map(str::to_owned);
+            if media_attr.as_deref().is_none_or(|m| self.media_matches(m)) {
+                to_load.push(node_id);
+            }
+        }
+        for node_id in to_drop {
+            self.deferred_stylesheets.remove(&node_id);
+        }
+        if !to_load.is_empty() {
+            let mut mutator = self.mutate();
+            for node_id in to_load {
+                mutator.load_linked_stylesheet(node_id);
+            }
+        }
+    }
+
+    pub fn prune_caches(&mut self) {
+        let mut live_urls: HashSet<String> = HashSet::new();
+        let mut live_blobs: HashSet<u64> = HashSet::new();
+        let mut visible_urls: HashSet<String> = HashSet::new();
+        let mut visible_blobs: HashSet<u64> = HashSet::new();
+
+        let scale = self.viewport.scale_f64();
+        let viewport_dims = (scale > 0.0
+            && self.viewport.window_size.0 > 0
+            && self.viewport.window_size.1 > 0)
+            .then(|| {
+                (
+                    self.viewport.window_size.0 as f64 / scale,
+                    self.viewport.window_size.1 as f64 / scale,
+                )
+            });
+
+        for (node_id, node) in self.nodes.iter() {
+            if !node.flags.is_in_document() {
+                continue;
+            }
+            let Some(el) = node.element_data() else {
+                continue;
+            };
+            let img_src = el
+                .image_source_attr()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| self.resolve_url(s))
+                .map(|u| u.to_string());
+            let img_blob = match el.image_data() {
+                Some(ImageData::Raster(r)) => Some(r.data.id()),
+                _ => None,
+            };
+            let has_style_images = el.background_images.iter().any(Option::is_some)
+                || el.mask_images.iter().any(Option::is_some);
+            if img_src.is_none() && img_blob.is_none() && !has_style_images {
+                continue;
+            }
+
+            let is_visible = viewport_dims.is_some_and(|(vw, vh)| {
+                let mut cur = Some(node_id);
+                while let Some(id) = cur {
+                    let Some(n) = self.nodes.get(id) else {
+                        return false;
+                    };
+                    if n.is_element()
+                        && !n
+                            .primary_styles()
+                            .is_some_and(|s| !s.get_box().get_display().is_none())
+                    {
+                        return false;
+                    }
+                    cur = n.parent;
+                }
+                let mut cb = Some(node_id);
+                while let Some(id) = cb {
+                    let Some(n) = self.nodes.get(id) else {
+                        return false;
+                    };
+                    if n.try_layout_data().is_none() {
+                        return false;
+                    }
+                    cb = n.containing_block();
+                }
+                self.get_client_bounding_rect(node_id).is_some_and(|rect| {
+                    rect.width > 0.0
+                        && rect.height > 0.0
+                        && rect.x + rect.width >= 0.0
+                        && rect.x <= vw
+                        && rect.y + rect.height >= 0.0
+                        && rect.y <= vh
+                })
+            });
+
+            if let Some(src) = img_src {
+                if is_visible {
+                    visible_urls.insert(src.clone());
+                }
+                live_urls.insert(src);
+            }
+            if let Some(blob_id) = img_blob {
+                if is_visible {
+                    visible_blobs.insert(blob_id);
+                }
+                live_blobs.insert(blob_id);
+            }
+            for layer in el
+                .background_images
+                .iter()
+                .chain(el.mask_images.iter())
+                .flatten()
+            {
+                let url = layer.url.as_str().to_string();
+                if is_visible {
+                    visible_urls.insert(url.clone());
+                }
+                live_urls.insert(url);
+                if let ImageData::Raster(r) = &layer.image {
+                    let blob_id = r.data.id();
+                    if is_visible {
+                        visible_blobs.insert(blob_id);
+                    }
+                    live_blobs.insert(blob_id);
+                }
+            }
+        }
+
+        self.image_cache.retain(|url, img| {
+            live_urls.contains(url)
+                || matches!(img, ImageData::Raster(r) if live_blobs.contains(&r.data.id()))
+        });
+
+        const MAX_IMAGE_CACHE_BYTES: usize = 6 * 1024 * 1024;
+        let mut total_bytes: usize = self
+            .image_cache
+            .values()
+            .map(|img| match img {
+                ImageData::Raster(r) => r.data.len(),
+                _ => 0,
+            })
+            .sum();
+        if total_bytes > MAX_IMAGE_CACHE_BYTES {
+            let mut entries: Vec<(String, bool, usize)> = self
+                .image_cache
+                .iter()
+                .filter_map(|(k, img)| match img {
+                    ImageData::Raster(r) => {
+                        let visible =
+                            visible_urls.contains(k) || visible_blobs.contains(&r.data.id());
+                        Some((k.clone(), visible, r.data.len()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            entries.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+            for (k, _, bytes) in entries {
+                if total_bytes <= MAX_IMAGE_CACHE_BYTES {
+                    break;
+                }
+                if self.image_cache.remove(&k).is_some() {
+                    total_bytes = total_bytes.saturating_sub(bytes);
+                }
+            }
+        }
+        self.image_cache.shrink_to_fit();
+
+        let live_sheets: HashSet<*const Stylesheet> = self
+            .nodes_to_stylesheet
+            .values()
+            .map(|s| (&*s.0) as *const Stylesheet)
+            .collect();
+        self.stylesheet_cache
+            .retain(|_, (s, _)| live_sheets.contains(&((&*s.0) as *const Stylesheet)));
+        self.stylesheet_cache.shrink_to_fit();
+
+        self.pending_images.shrink_to_fit();
+        self.pending_stylesheets.shrink_to_fit();
+        self.deferred_stylesheets.shrink_to_fit();
+        self.lazy_images.shrink_to_fit();
+        self.deferred_construction_nodes.shrink_to_fit();
+        self.pending_style_image_nodes.shrink_to_fit();
+        self.pending_critical_resources.shrink_to_fit();
+        self.snapshots.shrink_to_fit();
+        self.pending_events.shrink_to_fit();
+        self.pending_selectionchange.shrink_to_fit();
+        self.active_scroll_nodes.shrink_to_fit();
+        self.scrollbar_activity.shrink_to_fit();
+        self.counter_text.shrink_to_fit();
+        self.nodes_to_id.shrink_to_fit();
+        self.controls_to_form.shrink_to_fit();
+        self.sub_document_nodes.shrink_to_fit();
+        self.iframe_loads.shrink_to_fit();
+        self.resize_observers.shrink_to_fit();
+        self.scratch.keyed_children.shrink_to_fit();
+        #[cfg(feature = "custom-widget")]
+        {
+            self.custom_widget_nodes.shrink_to_fit();
+            self.pending_resource_deallocations.shrink_to_fit();
+        }
+
+        self.layout_ctx = parley::LayoutContext::new();
+        self.inline_scratch = InlineBuilderScratch::default();
+        #[cfg(feature = "parallel-construct")]
+        self.thread_font_contexts.clear();
+        crate::resolve::shrink_thread_locals();
+
+        if let Ok(mut font_ctx) = self.font_ctx.lock() {
+            font_ctx.source_cache.prune(0, true);
+        }
     }
 
     pub fn favicon_url(&self) -> Option<String> {
@@ -1684,42 +2051,63 @@ impl BaseDocument {
     }
 
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
-        if let Some(media) = self.nodes[node_id].element_data().and_then(|element| {
-            element
-                .attrs
-                .iter()
-                .find(|attr| attr.name.expanded() == nsname!("media"))
-        }) {
-            self.set_stylesheet_media(&stylesheet, &media.value);
+        self.deferred_stylesheets.remove(&node_id);
+        let already_in_stylist = self
+            .nodes_to_stylesheet
+            .values()
+            .any(|sheet| *sheet == stylesheet);
+
+        if !already_in_stylist {
+            if let Some(media) = self.nodes[node_id].element_data().and_then(|element| {
+                element
+                    .attrs
+                    .iter()
+                    .find(|attr| attr.name.expanded() == nsname!("media"))
+            }) {
+                self.set_stylesheet_media(&stylesheet, &media.value);
+            }
         }
         let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
         self.stylesheet_generation += 1;
 
         if let Some(old) = old {
-            self.stylist.remove_stylesheet(old, &self.guard.read())
+            if !self.nodes_to_stylesheet.values().any(|sheet| *sheet == old) {
+                self.stylist.remove_stylesheet(old, &self.guard.read())
+            }
         }
 
         // Fetch @font-face fonts
-        crate::net::fetch_font_face(
-            self.tx.clone(),
-            self.id,
-            Some(node_id),
-            &stylesheet.0,
-            &self.net_provider,
-            &self.shell_provider,
-            &self.guard.read(),
-            self.abort_signal.as_ref(),
-        );
+        if !already_in_stylist {
+            crate::net::fetch_font_face(
+                self.tx.clone(),
+                self.id,
+                Some(node_id),
+                &stylesheet.0,
+                &self.net_provider,
+                &self.shell_provider,
+                &self.guard.read(),
+                self.abort_signal.as_ref(),
+            );
+        }
 
         // Store data on element
         let element = &mut self.nodes[node_id].element_data_mut().unwrap();
         element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
 
+        if already_in_stylist {
+            return;
+        }
+
         // TODO: Nodes could potentially get reused so ordering by node_id might be wrong.
         let insertion_point = self
             .nodes_to_stylesheet
             .range((Bound::Excluded(node_id), Bound::Unbounded))
-            .next()
+            .find(|(_, sheet)| {
+                !self
+                    .nodes_to_stylesheet
+                    .range((Bound::Unbounded, Bound::Excluded(node_id)))
+                    .any(|(_, earlier)| earlier == *sheet)
+            })
             .map(|(_, sheet)| sheet);
 
         if let Some(insertion_point) = insertion_point {
@@ -1765,6 +2153,7 @@ impl BaseDocument {
         let resource = match res.result {
             Ok(resource) => resource,
             Err(err) => {
+                let _ = self.take_pending_stylesheet(&res.request_url, res.request_id);
                 let waiting_nodes = self.take_pending_image(&res.request_url, res.request_id);
                 #[cfg(feature = "tracing")]
                 tracing::warn!(
@@ -1782,8 +2171,44 @@ impl BaseDocument {
 
         match resource {
             Resource::Css(css) => {
-                let node_id = res.node_id.unwrap();
-                self.add_stylesheet_for_node(css, node_id);
+                let mut waiters = self.take_pending_stylesheet(&res.request_url, res.request_id);
+                let from_pending = !waiters.is_empty();
+                if !from_pending {
+                    if let Some(node_id) = res.node_id {
+                        waiters.push(node_id);
+                    }
+                }
+                let mut cached_media: Option<Option<String>> = None;
+                for node_id in waiters {
+                    if from_pending && !self.node_matches_stylesheet_url(node_id, &res.request_url)
+                    {
+                        continue;
+                    }
+                    if !self.nodes.contains_key(node_id) {
+                        continue;
+                    }
+                    let node_media = self.nodes[node_id]
+                        .element_data()
+                        .and_then(|el| el.attr(local_name!("media")))
+                        .map(str::to_owned);
+                    let sheet = if let Some(first_media) = &cached_media {
+                        if *first_media == node_media {
+                            css.clone()
+                        } else {
+                            self.clone_stylesheet_wrapper(&css)
+                        }
+                    } else {
+                        self.stylesheet_cache
+                            .insert(res.request_url.clone(), (css.clone(), node_media.clone()));
+                        cached_media = Some(node_media);
+                        css.clone()
+                    };
+                    self.add_stylesheet_for_node(sheet, node_id);
+                }
+                if cached_media.is_none() {
+                    self.stylesheet_cache
+                        .insert(res.request_url.clone(), (css, None));
+                }
             }
             Resource::ImportedCss(import_rule, sheet) => {
                 let mut guard = self.guard.write();
@@ -1795,7 +2220,12 @@ impl BaseDocument {
             }
             Resource::Image(_kind, width, height, image_data) => {
                 // Create the ImageData and cache it
-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
+                let image = ImageData::Raster(RasterImageData {
+                    width,
+                    height,
+                    data: Blob::new(image_data),
+                    premultiplied: true,
+                });
                 self.apply_loaded_image(&res.request_url, res.request_id, image);
             }
             #[cfg(feature = "svg")]
@@ -2948,6 +3378,9 @@ impl BaseDocument {
         }
         self.pending_device_changes |= changes;
         self.shell_provider.request_redraw();
+        if !self.deferred_stylesheets.is_empty() {
+            self.promote_deferred_stylesheets();
+        }
     }
 
     /// Apply any pending device changes to the stylist's device, coalescing all
@@ -3026,6 +3459,9 @@ impl BaseDocument {
         let styles_used_viewport_units = self.stylist.device().used_viewport_size();
         *self.stylist.device_mut() = device;
         self.restyle_for_device_change(viewport_size_changed && styles_used_viewport_units);
+        if !self.deferred_stylesheets.is_empty() {
+            self.promote_deferred_stylesheets();
+        }
     }
 
     /// Invalidate the styles that a change to the stylist's device affects.

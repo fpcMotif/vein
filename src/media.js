@@ -9,7 +9,7 @@ class TimeRanges { constructor(l = []) { def(this, "_l", l); } get length() { re
 class MediaError { constructor(code, message) { this.code = code; this.message = message; } }
 for (const [i, k] of ["MEDIA_ERR_ABORTED", "MEDIA_ERR_NETWORK", "MEDIA_ERR_DECODE", "MEDIA_ERR_SRC_NOT_SUPPORTED"].entries()) MediaError[k] = MediaError.prototype[k] = i + 1;
 
-const state = (el) => { let m = el._m; if (!m) { m = el._m = { id: 0, turn: 0, net: 0, ready: 0, paused: true, auto: true, waits: [], volume: 1, muted: el.hasAttribute("muted"), rate: 1, usual: 1, duration: NaN, w: 0, h: 0, from: null, seeking: false, ended: false, running: false, sound: true, here: [], played: [], error: null, src: "", tries: null, hold: null, object: null, told: 0, poster: null, over: "", moved: 0, touched: false }; live.push(new WeakRef(el)); } return m; };
+const state = (el) => { let m = el._m; if (!m) { m = el._m = { id: 0, turn: 0, net: 0, ready: 0, paused: true, auto: true, waits: [], volume: 1, muted: el.hasAttribute("muted"), rate: 1, usual: 1, duration: NaN, w: 0, h: 0, from: null, seeking: false, ended: false, running: false, sound: true, here: [], played: [], error: null, src: "", tries: null, hold: null, object: null, meta: false, told: 0, poster: null, over: "", moved: 0, touched: false }; live.push(new WeakRef(el)); } return m; };
 const now = (m) => m.id ? m.from !== null ? m.from : N.mediaRead(m.id)[2] : m.from || 0;
 const later = (el, ...types) => { const m = el._m, turn = m.turn; timer(() => { for (const t of types) if (m.turn === turn) fire(el, new G.Event(t)); }, 0, [], false); };
 const refuse = (m, e) => { for (const w of m.waits.splice(0)) w[1](e); };
@@ -20,7 +20,7 @@ const mark = (m) => { if (m.mark !== undefined) { const a = m.mark, b = now(m); 
 function close(el) {
   const m = el._m; m.turn++; waiting.delete(el); strong.delete(el);
   if (m.id) { players.delete(m.id); N.mediaDo(m.id, 0); m.id = 0; }
-  if (m.object && m.object._shut) m.object._shut(); m.object = m.hold = m.tries = null;
+  if (m.object && m.object._shut) m.object._shut(); m.object = m.hold = m.tries = null; m.meta = false;
 }
 function load(el) {
   const m = state(el), was = m.net;
@@ -53,15 +53,16 @@ function next(el) {
   m.net = 3; waiting.delete(el);
 }
 function prepare(el) {
-  const m = el._m, src = m.src;
-  if (el.getAttribute("preload") === "none" && m.paused && !el.hasAttribute("autoplay")) { m.hold = () => begin(el, null, src); m.net = 1; later(el, "suspend"); } else begin(el, null, src);
+  const m = el._m, src = m.src, preload = (el.getAttribute("preload") || "").toLowerCase();
+  if (preload === "none" && m.paused && !el.hasAttribute("autoplay")) { m.hold = () => begin(el, null, src, false); m.net = 1; later(el, "suspend"); } else begin(el, null, src, preload === "metadata" && m.paused && !el.hasAttribute("autoplay"));
 }
-function begin(el, object, src) {
+function begin(el, object, src, meta) {
   const m = el._m; m.hold = null; m.net = 2;
   if (!object && src.startsWith("blob:")) { object = D.blobAt(src); if (!object) return broken(el, 4, "The blob is gone"); }
+  m.meta = !object && !!meta;
   const id = m.id = nextId++, away = /^https?:/.test(src) && D.originOf(src) !== D.origin(), cors = away && el.hasAttribute("crossorigin");
   m.tainted = away && !cors; const part = /#(?:.*&)?t=(?:npt:)?(\d+(?:\.\d+)?)/.exec(src); if (part && m.from === null) m.from = +part[1]; players.set(id, new WeakRef(el)); strong.add(el); lost.register(el, id);
-  if (object && object._mse) { N.mediaNew(id, 2); m.object = object; } else { if (object) N.mediaNew(id, 1, object._b); else N.mediaNew(id, 0, src, cors); waiting.add(el); }
+  if (object && object._mse) { N.mediaNew(id, 2); m.object = object; } else { if (object) N.mediaNew(id, 1, object._b); else N.mediaNew(id, 0, src, cors, m.meta); waiting.add(el); }
   N.mediaDo(id, 4, m.muted ? 0 : m.volume); if (m.rate !== 1) N.mediaDo(id, 3, m.rate); if (!m.paused) N.mediaDo(id, 1, 1);
   if (m.object) m.object._open(el, id);
 }
@@ -80,7 +81,7 @@ function news(id) {
   if (long !== m.duration && !(long !== long && m.duration !== m.duration) && ready) { m.duration = long; say.push("durationchange"); }
   if ((w !== m.w || h !== m.h) && ready) { m.w = w; m.h = h; if (el._t === "video") { say.push("resize"); if (el._c && (m.touched || !el.hasAttribute("poster"))) { D.flush(); if (el._n) N.mediaSize(el._n, w, h); } } }
   m.ready = ready; m.sound = !!(bits & 16);
-  if (!old && ready) { say.push("loadedmetadata"); if (m.from) { const t = m.from; m.from = null; seek(el, t); } else m.from = null; }
+  if (!old && ready) { say.push("loadedmetadata"); if (m.from) { const t = m.from; m.from = null; seek(el, t); } else { m.from = null; if (m.meta) { waiting.delete(el); m.net = 1; say.push("suspend"); } } }
   if (old < 2 && ready >= 2 && !m.data) { m.data = true; waiting.delete(el); say.push("loadeddata"); }
   if (more && ready) say.push("progress");
   if (old < 3 && ready >= 3) { say.push("canplay", "canplaythrough"); if (el.hasAttribute("autoplay") && m.auto && m.paused && may(m)) { m.paused = false; m.touched = true; N.mediaDo(id, 1, 1); say.push("play"); } }
@@ -88,7 +89,7 @@ function news(id) {
   if (running !== m.running) { m.running = running; if (running) { m.mark = at; m.told = N.now(); say.push("playing"); accept(m); } else { mark(m); if (!m.paused && !ended && !m.seeking) say.push("waiting"); } }
   if (running && N.now() - m.told >= 240) { m.told = N.now(); say.push("timeupdate"); }
   if (ended && !m.ended) { if (el.hasAttribute("loop") && !m.paused) seek(el, 0); else { m.ended = true; say.push("timeupdate"); if (!m.paused) { m.paused = true; N.mediaDo(id, 1, 0); say.push("pause"); accept(m); } say.push("ended"); } }
-  cues(el); if (!m.paused || m.ready < 2) strong.add(el); else strong.delete(el);
+  cues(el); if (!m.paused || m.ready < (m.meta ? 1 : 2)) strong.add(el); else strong.delete(el);
   if (say.length) { D.frameWanted(); later(el, ...say); }
 }
 
@@ -103,6 +104,7 @@ function play(el) {
     if (m.running && !m.paused) return ok();
     m.waits.push([ok, no]); if (m.ended) seek(el, 0);
     if (m.paused) { m.paused = false; strong.add(el); later(el, "play"); if (m.ready > 0 && m.ready < 3) later(el, "waiting"); }
+    if (m.meta) { m.meta = false; if (m.net === 1) m.net = 2; }
     if (m.hold) m.hold(); else if (m.id) N.mediaDo(m.id, 1, 1);
   });
 }
@@ -112,6 +114,7 @@ function pause(el) {
 }
 function seek(el, t) {
   const m = state(el); if (!m.ready || !m.id) { m.from = Math.max(0, t); return; }
+  if (m.meta) { m.meta = false; if (m.net === 1) m.net = 2; }
   mark(m); m.running = false; t = Math.min(Math.max(0, t), m.duration === m.duration ? m.duration : t); m.touched = true; m.seeking = true; m.ended = false; N.mediaDo(m.id, 2, t); later(el, "seeking"); cues(el); D.frameWanted();
 }
 const loud = (el) => { const m = el._m; if (m.id) N.mediaDo(m.id, 4, m.muted ? 0 : m.volume); later(el, "volumechange"); D.frameWanted(); };
@@ -270,7 +273,7 @@ class SourceBuffer extends G.EventTarget {
   appendBuffer(b) {
     if (!(b instanceof ArrayBuffer || ArrayBuffer.isView(b))) throw new TypeError("Not bytes"); this._need(); const ms = this._ms, el = ms._el; if (el && el._m.error) throw fail("InvalidStateError", "The element has an error"); ms._wake(); const u = (b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength)).slice();
     // What was played long ago makes room for what comes
-    this._size += u.length; if (this._size > 150e6) { const t = now(el._m) - 20; if (t > 0) N.mediaStore(ms._id, 2, this._i, 0, t); this._size = 60e6; }
+    this._size += u.length; if (this._size > 32e6) { const t = now(el._m) - 20; if (t > 0) N.mediaStore(ms._id, 2, this._i, 0, t); this._size = 16e6; }
     this._do(() => N.mediaStore(ms._id, 1, this._i, u));
   }
   remove(a, b) { this._need(); const d = this._ms.duration; if (!(a >= 0) || a > d || !(b > a)) throw new TypeError("Not a range"); this._ms._wake(); this._do(() => { N.mediaStore(this._ms._id, 2, this._i, a, b); }); }
@@ -285,7 +288,7 @@ return {
   // Track elements
   textOf: trackOf, text(n, fresh) { const t = trackOf(n), up = n._p && /^(video|audio)$/.test(n._p._t) ? n._p : null, had = owner(t); if (up && had !== up) { if (had) tracksOf(had)._drop(t); tracksOf(up)._add(t, up); if (n.hasAttribute("default") && t._mode === "disabled" && !tracksOf(up)._l.some((x) => x !== t && x._mode === "showing" && x.kind === t.kind)) { t._mode = t.kind === "metadata" ? "hidden" : "showing"; } } if (fresh) t._src = undefined; fetchText(n); },
   textGone(n) { const t = n._tt, el = t && owner(t); if (el && n._p !== el) tracksOf(el)._drop(t); },
-  gone(el) { if (el._m && !el._m.paused) pause(el); },
+  gone(el) { const m = el._m; if (!m) return; if (!m.paused) pause(el); if (m.pic) { m.pic = null; m.over = ""; } },
   loading: () => waiting.size,
   picture(el) { const m = el._m; if (!m || m.ready < 2) return null; const p = N.mediaPicture(m.id); if (!p) return null; const s = D.drawing().kept(...p); s.tainted = m.tainted; return s; },
 };

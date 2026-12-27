@@ -364,7 +364,8 @@ impl FontFaceHandler {
                 // Use wuff crate to decompress font
                 let decompressed = wuff::decompress_woff1(&bytes).ok();
 
-                if let Some(decompressed) = decompressed {
+                if let Some(mut decompressed) = decompressed {
+                    decompressed.shrink_to_fit();
                     bytes = Bytes::from(decompressed);
                 } else {
                     #[cfg(feature = "tracing")]
@@ -379,7 +380,8 @@ impl FontFaceHandler {
                 // Use wuff crate to decompress font
                 let decompressed = wuff::decompress_woff2(&bytes).ok();
 
-                if let Some(decompressed) = decompressed {
+                if let Some(mut decompressed) = decompressed {
+                    decompressed.shrink_to_fit();
                     bytes = Bytes::from(decompressed);
                 } else {
                     #[cfg(feature = "tracing")]
@@ -603,15 +605,29 @@ impl NetHandler for ResourceHandler<ImageHandler> {
 
 impl ImageHandler {
     fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
-        let image_err = match image::ImageReader::new(Cursor::new(&bytes))
+        let decoded = image::ImageReader::new(Cursor::new(&bytes))
             .with_guessed_format()
             .expect("IO errors impossible with Cursor")
-            .decode()
-        {
+            .decode();
+        let image_err = match decoded {
             Ok(image) => {
+                drop(bytes);
                 let width = image.width();
                 let height = image.height();
-                let raw_rgba8_data = image.into_rgba8().into_raw();
+                let mut raw_rgba8_data = image.into_rgba8().into_raw();
+                raw_rgba8_data.shrink_to_fit();
+                for px in raw_rgba8_data.chunks_exact_mut(4) {
+                    let a = px[3] as u32;
+                    if a == 0 {
+                        px[0] = 0;
+                        px[1] = 0;
+                        px[2] = 0;
+                    } else if a != 255 {
+                        px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+                        px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+                        px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+                    }
+                }
                 return Ok(Resource::Image(
                     self.kind,
                     width,

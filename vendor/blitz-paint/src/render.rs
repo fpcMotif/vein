@@ -222,8 +222,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         };
         let root_id = root_element.id;
-        let bg_width = (self.width as f32).max(root_element.final_layout().size.width);
-        let bg_height = (self.height as f32).max(root_element.final_layout().size.height);
+        let bg_width = (self.width as f32 + (-self.initial_x).max(0.0) as f32)
+            .max(root_element.final_layout().size.width * self.scale as f32);
+        let bg_height = (self.height as f32 + (-self.initial_y).max(0.0) as f32)
+            .max(root_element.final_layout().size.height * self.scale as f32);
 
         let background_color = self
             .canvas_background_node_id
@@ -337,10 +339,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             1.0 - f32::EPSILON,
             Affine::IDENTITY,
             &Rect::new(
-                self.initial_x,
-                self.initial_y,
-                self.initial_x + self.width as f64,
-                self.initial_y + self.height as f64,
+                self.initial_x.max(0.0),
+                self.initial_y.max(0.0),
+                self.initial_x.max(0.0) + self.width as f64,
+                self.initial_y.max(0.0) + self.height as f64,
             ),
             None,
             None,
@@ -533,8 +535,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let overflow = *node.scrollable_overflow();
         let transform = self.node_transform(node, parent_style_transform);
         let screen_transform = Affine::translate(Vec2 {
-            x: -self.initial_x,
-            y: -self.initial_y,
+            x: -self.initial_x.max(0.0),
+            y: -self.initial_y.max(0.0),
         }) * transform;
         let screen_bbox = screen_transform.transform_rect_bbox(overflow.union(border_box));
 
@@ -633,10 +635,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             if isolate { 1.0 - f32::EPSILON } else { 1.0 },
             Affine::IDENTITY,
             &Rect::new(
-                self.initial_x,
-                self.initial_y,
-                self.initial_x + self.width as f64,
-                self.initial_y + self.height as f64,
+                self.initial_x.max(0.0),
+                self.initial_y.max(0.0),
+                self.initial_x.max(0.0) + self.width as f64,
+                self.initial_y.max(0.0) + self.height as f64,
             ),
             None,
             None,

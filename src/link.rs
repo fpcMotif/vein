@@ -3,11 +3,12 @@ use crate::wire::{Area, Pipe, ToBrowser, ToPage, receive};
 use crate::worker::{Hub, LANE, Mail};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ClipboardError, ShellProvider};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::Duration;
 use vello_cpu::Pixmap;
 
 pub enum Heard {
@@ -48,6 +49,52 @@ pub struct Link {
 
 const ID: u32 = (1 << LANE) - 1;
 
+type DecodeJob = Box<dyn FnOnce() + Send>;
+
+fn decode_spawn(job: DecodeJob) {
+    static POOL: LazyLock<Arc<(Mutex<VecDeque<DecodeJob>>, Condvar)>> = LazyLock::new(|| {
+        let pool = Arc::new((Mutex::new(VecDeque::<DecodeJob>::new()), Condvar::new()));
+        for _ in 0..2 {
+            let pool = pool.clone();
+            let _ = std::thread::Builder::new()
+                .name("decode".into())
+                .stack_size(2 << 20)
+                .spawn(move || {
+                    let (lock, cvar) = &*pool;
+                    loop {
+                        let job = {
+                            let mut q = lock.lock().unwrap();
+                            if let Some(job) = q.pop_front() {
+                                job
+                            } else {
+                                drop(q);
+                                crate::collect_memory(false);
+                                let q = lock.lock().unwrap();
+                                let (mut q, _) = cvar
+                                    .wait_timeout_while(q, Duration::from_secs(1), |q| q.is_empty())
+                                    .unwrap();
+                                if let Some(job) = q.pop_front() {
+                                    job
+                                } else {
+                                    drop(q);
+                                    crate::collect_memory(true);
+                                    let q = lock.lock().unwrap();
+                                    let mut q = cvar.wait_while(q, |q| q.is_empty()).unwrap();
+                                    q.pop_front().unwrap()
+                                }
+                            }
+                        };
+                        job();
+                    }
+                });
+        }
+        pool
+    });
+    let (lock, cvar) = &**POOL;
+    lock.lock().unwrap().push_back(job);
+    cvar.notify_one();
+}
+
 impl Link {
     pub fn new(s: UnixStream) -> (Arc<Self>, Receiver<Heard>) {
         let (answer, answers) = channel();
@@ -61,12 +108,12 @@ impl Link {
                         let Some((link, done)) = wire.waiting.lock().unwrap().remove(&id) else { continue };
                         if !ok { link.log(2, &format!("Not loaded: {url} ({})", String::from_utf8_lossy(&body))); }
                         // Unpacking an image takes a while, so others need not wait for it
-                        rayon::spawn(move || {
+                        decode_spawn(Box::new(move || {
                             if ok { done.bytes(url, body) } else { done.error(url, String::from_utf8_lossy(&body).into_owned()) }
                             link.finished.fetch_add(1, Ordering::AcqRel);
                             link.busy.fetch_sub(1, Ordering::AcqRel);
                             let _ = link.to.send(Heard::Asset);
-                        });
+                        }));
                     }
                     m @ (ToPage::Items(_) | ToPage::Cookies(_)) => { let _ = answer.send(m); }
                     ToPage::Reply { id, status, url, headers } => wire.hub.tell(id >> LANE, Heard::Said(ToPage::Reply { id: id & ID, status, url, headers }, body)),

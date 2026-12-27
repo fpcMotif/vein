@@ -11,15 +11,15 @@ const drawable = () => I.canvas();   // the classes of canvas.js, if it is loade
 
 // Writes a value as a tree of plain values. What JSON has no word for becomes a list that starts with a letter, and every object can be named again by its place.
 // Bytes and pictures go into `parts`.
-function pack(v, moved = []) {
+function pack(v, moved = [], cross = null) {
   const parts = [], seen = new Map(), D = drawable(), gone = new Map(); let n = 0;
   for (const t of moved) {
     if (typeof t !== "object" || t === null) throw new TypeError("Not a thing to transfer: " + t);
     if (gone.has(t)) throw refuse("A value that is transferred twice");
     if (t instanceof ArrayBuffer) { if (detached(t)) throw refuse("A detached ArrayBuffer"); }
     else if (t instanceof MessagePort) { if (t._shut || t._gone) throw refuse("A port that has moved on"); }
-    else if (D && t instanceof D.ImageBitmap) { if (!t._sf) throw refuse("A closed ImageBitmap"); }
-    else if (D && t instanceof D.OffscreenCanvas) { if (t._cx || t._gone) throw new DOMException("The canvas is in use", "InvalidStateError"); }
+    else if (!cross && D && t instanceof D.ImageBitmap) { if (!t._sf) throw refuse("A closed ImageBitmap"); }
+    else if (!cross && D && t instanceof D.OffscreenCanvas) { if (t._cx || t._gone) throw new DOMException("The canvas is in use", "InvalidStateError"); }
     else throw refuse("A value that cannot be transferred");
     gone.set(t, -1);
   }
@@ -44,7 +44,7 @@ function pack(v, moved = []) {
     if (p !== Object.prototype && p !== null) {
       if (gone.has(x)) {
         if (x instanceof ArrayBuffer) { const i = parts.push(null) - 1; gone.set(x, i); return ["B", i]; }
-        if (x instanceof MessagePort) { gone.set(x, 0); return ["P", portId(x)]; }
+        if (x instanceof MessagePort) { const id = cross ? cross.id(x) : portId(x); gone.set(x, id); return ["P", id]; }
         if (x instanceof D.ImageBitmap) { gone.set(x, 0); return ["i", parts.push(x._sf) - 1, x._sf.tainted]; }
         gone.set(x, 0); return ["O", x.width, x.height, ...I.viewer(x)];
       }
@@ -56,7 +56,7 @@ function pack(v, moved = []) {
       if (x instanceof Blob) { const b = x._b, i = bytes(b.buffer, b.byteOffset, b.length); return x instanceof File ? ["F", i, x.type, x.name, x.lastModified] : ["L", i, x.type]; }
       if (x instanceof DOMException) return ["X", x.message, x.name, x.stack || ""];
       if (D && x instanceof D.ImageData) return ["I", bytes(x.data.buffer.slice(x.data.byteOffset, x.data.byteOffset + x.data.byteLength)), x.width, x.height];
-      if (D && x instanceof D.ImageBitmap) { if (!x._sf) throw refuse("A closed ImageBitmap"); return ["i", parts.push(x._sf) - 1, x._sf.tainted]; }
+      if (D && x instanceof D.ImageBitmap) { if (cross || !x._sf) throw refuse("A closed ImageBitmap"); return ["i", parts.push(x._sf) - 1, x._sf.tainted]; }
       if (D) for (const c of ["DOMMatrix", "DOMMatrixReadOnly"]) if (x instanceof D[c]) return ["M", c, x._m.map(w)];
       const g = I.shape(x); if (g) return ["g", g[0], ...g[1].map(w)];
       if (kind(x).startsWith("WebAssembly")) throw refuse("A " + kind(x));
@@ -75,17 +75,17 @@ function pack(v, moved = []) {
   // Nothing may be taken away before everything could be written
   for (const [t, i] of gone) {
     if (t instanceof ArrayBuffer) { const b = t.transfer ? t.transfer() : t.slice(0); if (i >= 0) parts[i] = new Uint8Array(b); }
-    else if (t instanceof MessagePort) sendOff(t);
+    else if (t instanceof MessagePort) { if (cross) { const id = i < 0 ? cross.id(t) : i; gone.set(t, id); cross.commit(t, id); } else sendOff(t); }
     else if (D && t instanceof D.ImageBitmap) t._sf = null;
     else { t._gone = true; t._w = t._h = 0; }
   }
-  return { tree, parts, ports: moved.filter((t) => t instanceof MessagePort).map((t) => t._g) };
+  return { tree, parts, ports: moved.filter((t) => t instanceof MessagePort).map((t) => cross ? gone.get(t) : t._g) };
 }
 
 // Reads what `pack` wrote. A part is a Uint8Array of its own, or a picture.
-function unpack({ tree, parts, ports }) {
+function unpack({ tree, parts, ports }, portFn = claim) {
   const all = [], taken = new Map(), keep = (o) => { all.push(o); return o; };
-  const port = (id) => { let p = taken.get(id); if (!p) taken.set(id, p = claim(id)); return p; };
+  const port = (id) => { let p = taken.get(id); if (!p) taken.set(id, p = portFn(id)); return p; };
   const buffer = (i) => { const b = parts[i]; return b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer; };
   const r = (x) => {
     if (typeof x !== "object" || x === null) return x;
@@ -124,20 +124,52 @@ const send = (m) => [JSON.stringify(m.ports.length ? [m.tree, m.ports] : [m.tree
 const read = (text, parts) => { const [tree, ports] = JSON.parse(text); return { tree, ports, parts: parts.map((p) => Array.isArray(p) ? I.picture(p) : p) }; };
 
 // ---- ports. A pair in one heap needs no native side. Once an end moves, both get a number, `_g`
-const byId = new Map();
+const byId = new Map(), bridges = new Map();
+const randId = () => { const a = new Uint32Array(2); G.crypto.getRandomValues(a); return 1000000 + ((a[0] & 0x1fffff) * 0x100000000 + a[1]) % 9000000000000000; };
+const makeBridgePort = (bid) => { let p = bridges.get(bid); if (!p) { p = newPort(); hide(p, "_bid", bid); hide(p, "_bridge", (d, l) => bridgePost(bid, d, l)); bridges.set(bid, p); } return p; };
+const packCross = (v, moved, after) => {
+  const ids = new Map();
+  return pack(v, moved, {
+    id(p) { let id = ids.get(p); if (!id) ids.set(p, id = randId()); return id; },
+    commit(p, bid) {
+      if (bid < 0) bid = ids.get(p) || randId();
+      if (p._o) {
+        const peer = p._o, early = p._q.splice(0).concat(I.undelivered(p));
+        p._gone = true; p._o = null; peer._o = null;
+        hide(peer, "_bid", bid); hide(peer, "_bridge", (d, l) => bridgePost(bid, d, l));
+        bridges.set(bid, peer);
+        for (const m of early) after.push(() => N.portBridge(bid, [], JSON.stringify(m.tree), m.parts));
+      } else if (p._bridge) {
+        const old = p._bid; p._gone = true; p._bridge = null; bridges.delete(old);
+        const r1 = newPort(), r2 = newPort();
+        bridges.set(old, r1); r1.onmessage = (ev) => bridgePost(bid, ev.data, [...ev.ports]);
+        bridges.set(bid, r2); r2.onmessage = (ev) => bridgePost(old, ev.data, [...ev.ports]);
+      } else {
+        p._gone = true;
+      }
+    },
+  });
+};
+const bridgePost = (bid, d, l) => { const after = [], m = packCross(d, l, after); N.portBridge(bid, m.ports, JSON.stringify(m.tree), m.parts); for (const f of after) f(); };
 class MessagePort extends EventTarget {
   constructor() { super(); throw new TypeError("Illegal constructor"); }
   postMessage(d, t) {
     if (!arguments.length) throw new TypeError("postMessage: 1 argument required");
-    const l = listOf(t); if (l.includes(this)) throw refuse("The port itself"); const m = pack(d, l);
+    const l = listOf(t); if (l.includes(this)) throw refuse("The port itself");
+    if (this._bridge) {
+      if (this._shut || this._gone) return;
+      this._bridge(d, l);
+      return;
+    }
+    const m = pack(d, l);
     if (this._shut || this._gone) return;
     if (this._g !== undefined) N.portPost(this._g, ...send(m)); else if (this._o && !this._o._shut) arrive(this._o, m);
   }
   start() { if (this._live || this._gone) return; this._live = true; for (const m of this._q.splice(0)) I.deliver(this, m); }
-  close() { if (this._shut || this._gone) return; this._shut = true; if (this._g !== undefined) { byId.delete(this._g); N.portClose(this._g); } }
+  close() { if (this._shut || this._gone) return; this._shut = true; if (this._bridge) { bridges.delete(this._bid); this._bridge = null; } if (this._g !== undefined) { byId.delete(this._g); N.portClose(this._g); } }
 }
 // `new MessagePort` is not allowed, so ports are made around it. `_q` has what came before the port was started, and `_w` is the worker it speaks for
-const newPort = () => { const p = Reflect.construct(EventTarget, [], MessagePort); for (const [k, v] of [["_q", []], ["_live", false], ["_shut", false], ["_gone", false], ["_g", undefined], ["_o", null], ["_w", null]]) hide(p, k, v); return p; };
+const newPort = () => { const p = Reflect.construct(EventTarget, [], MessagePort); for (const [k, v] of [["_q", []], ["_live", false], ["_shut", false], ["_gone", false], ["_g", undefined], ["_o", null], ["_w", null], ["_bridge", null], ["_bid", 0]]) hide(p, k, v); return p; };
 on(MessagePort.prototype, "message", "messageerror", "close");
 { const d = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage"); Object.defineProperty(MessagePort.prototype, "onmessage", { ...d, set(f) { d.set.call(this, f); this.start(); } }); }
 const arrive = (p, m) => { if (p._live) I.deliver(p, m); else p._q.push(m); };
@@ -145,7 +177,7 @@ class MessageChannel { constructor() { this.port1 = newPort(); this.port2 = newP
 const portId = (p) => { if (p._g === undefined) { const id = N.portPair(), q = p._o; p._g = id; byId.set(id, p); if (q) { q._g = id + 1; byId.set(id + 1, q); if (q._shut) N.portClose(id + 1); } } return p._g; };
 const sendOff = (p) => { const id = portId(p); p._gone = true; byId.delete(id); N.portSend(id, p._q.concat(I.undelivered(p)).map(send)); p._q = []; };
 const claim = (id) => { const p = newPort(); p._g = id; byId.set(id, p); N.portClaim(id); return p; };
-const open = (m) => { try { const { data, ports } = unpack(m); const e = new MessageEvent("message", { ports }); e.data = data; return e; } catch (e) { return new MessageEvent("messageerror"); } };
+const open = (m) => { try { const { data, ports } = unpack(m, m.cross ? makeBridgePort : claim); const e = new MessageEvent("message", { ports }); e.data = data; return e; } catch (e) { return new MessageEvent("messageerror"); } };
 
 // ---- BroadcastChannel
 const channels = new Set();
@@ -202,7 +234,8 @@ function begin(url, code, name, module, port, builtin) {
 }
 
 return {
-  classes: { MessagePort, MessageChannel, BroadcastChannel, Worker, structuredClone }, begin, pack, listOf, open,
+  classes: { MessagePort, MessageChannel, BroadcastChannel, Worker, structuredClone }, begin, pack, packCross, randId, listOf, open,
+  bridgeMail(bid, ports, text, parts) { const p = bridges.get(bid); if (p && !p._shut) arrive(p, { cross: true, tree: JSON.parse(text), parts, ports }); },
   // Says whether this heap still has the port
   mail(id, text, parts) { const p = byId.get(id); if (!p) return false; if (text[0] === "!") trouble(p._w, JSON.parse(text.slice(1))); else arrive(p, read(text, parts)); return true; },
   shout(name, text, parts) { const l = [...channels].filter((c) => c._name === name); if (l.length) { const m = read(text, parts); for (const c of l) I.deliver(c, m); } },

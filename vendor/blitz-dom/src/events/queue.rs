@@ -49,4 +49,8 @@ impl EventQueue {
     pub(crate) fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.events.shrink_to_fit();
+    }
 }

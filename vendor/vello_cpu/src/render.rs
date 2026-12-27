@@ -171,11 +171,11 @@ impl Default for RenderSettings {
         Self {
             level: Level::try_detect().unwrap_or(Level::baseline()),
             #[cfg(feature = "multithreading")]
-            num_threads: (std::thread::available_parallelism()
-                .unwrap()
-                .get()
-                .saturating_sub(1) as u16)
-                .min(8),
+            num_threads: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .saturating_sub(1)
+                .min(2) as u16,
             #[cfg(not(feature = "multithreading"))]
             num_threads: 0,
         }
@@ -776,6 +776,9 @@ impl RenderContext {
     pub fn reset(&mut self) {
         self.dispatcher.reset(self.width, self.height);
         self.encoded_paints.clear();
+        if self.encoded_paints.capacity() > 4096 {
+            self.encoded_paints.shrink_to(1024);
+        }
         self.mask = None;
         self.root_transforms.reset();
         self.state.reset();
