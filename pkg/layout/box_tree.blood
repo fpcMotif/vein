@@ -32,7 +32,19 @@ pub fn build_layout_tree(
     viewport: vein_core.Size,
     ahem: bool,
 ) -> LayoutTree {
+    build_layout_tree_with(dom, styles, viewport, ahem, vein_assets.PageAssets.empty())
+}
+
+/// Same, with the page's loaded fonts and pictures. The tree keeps them for painting.
+pub fn build_layout_tree_with(
+    dom: vein_dom.DomArena,
+    styles: vein_css.StyleTree,
+    viewport: vein_core.Size,
+    ahem: bool,
+    move assets: vein_assets.PageAssets,
+) -> LayoutTree {
     let tree = LayoutTree.new(viewport, ahem)
+    tree.assets = move assets
     tree.boxes[tree.root.raw.to_u64()].node_id = .Some(dom.doc())
 
     // Populate top-level document children under Viewport.
@@ -40,7 +52,7 @@ pub fn build_layout_tree(
     for i in 0..doc_children.len() {
         let cid = doc_children[i]
         if dom.is_element(cid) {
-            build_dom_node(dom, styles, cid, tree.root, true, mut tree)
+            build_dom_node(dom, styles, cid, tree.root, 0, mut tree)
         }
     }
 
@@ -58,12 +70,16 @@ pub fn layout_existing_tree(mut tree: LayoutTree) {
     layout_root(mut tree)
 }
 
+/// Elements nested deeper than this get no box of their own, only their text. Layout and painting
+/// recurse once per level, so this is what keeps a hostile page from overflowing the stack.
+priv const MAX_BOX_DEPTH: u32 = 400
+
 priv fn build_dom_node(
     dom: vein_dom.DomArena,
     styles: vein_css.StyleTree,
     nid: vein_dom.NodeId,
     parent_box: BoxId,
-    is_root_element: bool,
+    depth: u32,
     mut tree: LayoutTree,
 ) {
     if !dom.is_valid(nid) {
@@ -96,6 +112,23 @@ priv fn build_dom_node(
     if !dom.is_element(nid) {
         return
     }
+    if depth >= MAX_BOX_DEPTH {
+        let stack: Vec<vein_dom.NodeId> = [nid]
+        while stack.len() > 0 {
+            let popped: Option<vein_dom.NodeId> = try stack.pop()
+            let .Some(cur) = popped else { break }
+            if dom.is_text(cur) {
+                build_dom_node(dom, styles, cur, parent_box, depth, mut tree)
+            } else if dom.is_element(cur) && !(styles.get(cur).display is .None) {
+                let ch = dom.last_child(cur)
+                while ch is .Some(cid) {
+                    stack.push(cid)
+                    ch = dom.prev_sibling(cid)
+                }
+            }
+        }
+        return
+    }
 
     let css = styles.get(nid)
     if css.display is .None {
@@ -106,17 +139,34 @@ priv fn build_dom_node(
     if css.display is .Contents {
         let ch = dom.children(nid)
         for i in 0..ch.len() {
-            build_dom_node(dom, styles, ch[i], parent_box, false, mut tree)
+            build_dom_node(dom, styles, ch[i], parent_box, depth + 1, mut tree)
         }
         return
     }
 
     let .Some(kind) = display_to_box_kind(css.display) else { return }
     let lstyle = LayoutStyle.from_computed(move css)
+    let picture: Option<u32> = try tree.assets.node_picture.get(nid.raw)
+    if picture is .Some(_) && kind is .Inline {
+        kind = .InlineBlock
+    }
     let bid = tree.alloc_box(.Some(nid), kind, move lstyle, "")
+    if picture is .Some(_) {
+        tree.boxes[bid.raw.to_u64()].picture = picture
+        tree.add_child(parent_box, bid)
+        return
+    }
+    if dom.tag_name(nid) is .Some(tag) && tag == "img" && !tree.ahem {
+        // A picture that did not load shows its description.
+        let alt = dom.get_attr(nid, "alt") ?? ""
+        if alt != "" {
+            let tbid = tree.alloc_box(.None, .TextRun, LayoutStyle.from_computed(vein_css.ComputedStyle.inherit_from(tree.boxes[bid.raw.to_u64()].style.css)), alt)
+            tree.add_child(bid, tbid)
+        }
+    }
 
     // Root `<html>` element always establishes a BFC (per CSS 2.2 §9.4.1).
-    if is_root_element {
+    if depth == 0 {
         if tree.boxes[bid.raw.to_u64()].fc is .None {
             tree.boxes[bid.raw.to_u64()].fc = .Bfc
         }
@@ -158,7 +208,7 @@ priv fn build_dom_node(
     // Regular DOM children.
     let ch = dom.children(nid)
     for i in 0..ch.len() {
-        build_dom_node(dom, styles, ch[i], bid, false, mut tree)
+        build_dom_node(dom, styles, ch[i], bid, depth + 1, mut tree)
     }
 
     // Generated `::after` pseudo-element.

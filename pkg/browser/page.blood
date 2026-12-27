@@ -36,6 +36,10 @@ pub struct BrowserPage {
     pub problems: Vec<str>
     /// Set once a script runs out of its budget. The page keeps what it has drawn and runs no more code.
     pub scripts_halted: bool
+    /// Where each entry of `extra_css` came from; links inside it are relative to that.
+    pub css_urls: Vec<str>
+    pub font_search: FontSearch
+    pub failed_pictures: Map<str, bool>
 }
 
 /// Interpreter steps one page may spend per `--wait` millisecond (about real time on a laptop core).
@@ -46,7 +50,7 @@ priv fn step_budget(cfg: BrowserConfig) -> u64 {
     ms * STEPS_PER_WAIT_MS
 }
 
-priv fn BrowserPage.report(mut page: BrowserPage, message: str) {
+pub fn BrowserPage.report(mut page: BrowserPage, message: str) {
     if page.problems.len() < 200u64 {
         page.problems.push(own_page_str(message))
     }
@@ -182,14 +186,18 @@ pub fn BrowserPage.flush_layout(mut page: BrowserPage) {
     }
     let media = page_media_env(page.config)
     let state = vein_css.ElementState.empty()
-    let styles = vein_css.compute_styles_for_document(page.dom, page.extra_css.view_of(), media, state)
-    let vp = vein_core.Size.new(page.config.width.to_f32(), page.config.height.to_f32())
-    let layout = vein_layout.build_layout_tree(page.dom, styles, vp, page.config.ahem)
-    page.styles = move styles
-    page.layout = move layout
+    page.styles = vein_css.compute_styles_for_document(page.dom, page.extra_css.view_of(), media, state)
+    page.relayout()
     page.dom.clear_dirty()
     page.dirty_style = false
     page.dirty_layout = false
+}
+
+/// Lays the page out again with its current styles, fonts and pictures.
+pub fn BrowserPage.relayout(mut page: BrowserPage) {
+    let vp = vein_core.Size.new(page.config.width.to_f32(), page.config.height.to_f32())
+    let assets = std.mem.replace(mut page.layout.assets, vein_assets.PageAssets.empty())
+    page.layout = vein_layout.build_layout_tree_with(page.dom, page.styles, vp, page.config.ahem, move assets)
 }
 
 priv fn build_rect_js_obj(
@@ -596,6 +604,9 @@ pub fn BrowserPage.from_html(url: str, html: str, config: BrowserConfig) -> Brow
         vm_ready: false
         last_js_error: .None
         problems: []
+        css_urls: []
+        font_search: FontSearch.new()
+        failed_pictures: Map.new()
         scripts_halted: false
     }
     if !page.config.no_js {
@@ -612,10 +623,12 @@ pub fn BrowserPage.load(
     config: BrowserConfig,
     mut cookies: CookieJar,
     now_secs: i64 = 0i64,
-) -> BrowserPage needs { std.sys.Fs, http.Client } fails { FetchError } {
-    let timeout_ms = std.num.max(config.wait_ms, 1u64)
+) -> BrowserPage needs { std.sys.Fs, http.Client, std.sys.Clock } fails { FetchError } {
+    let timeout_ms = std.num.clamp(config.wait_ms, 1u64, 600_000u64)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     let resp = fetch_resource(url, "", now_secs, timeout_ms, mut cookies)?
     let final_url = own_page_str(resp.final_url)
+    let loader = PartLoader { page_url: final_url.clone(), now_secs, deadline, cookies: cookies.clone_jar() }
     let html = resp.body_str()
     let dom = vein_html.parse_document(html, !config.no_js)
     let problems: Vec<str> = []
@@ -623,10 +636,14 @@ pub fn BrowserPage.load(
     // Load external stylesheets
     let hrefs = collect_stylesheet_hrefs(dom)
     let extra_css: Vec<str> = []
+    let css_urls: Vec<str> = []
     for i in 0u64..hrefs.len() {
         let sub_url = resolve_subresource_url(final_url, hrefs[i])
-        match load_text_part(final_url, sub_url, now_secs, timeout_ms, mut cookies) {
-            .Ok(css) => extra_css.push(css)
+        match loader.fetch(sub_url) {
+            .Ok(part) => {
+                extra_css.push(part.body_str())
+                css_urls.push(part.final_url)
+            }
             .Err(why) => problems.push(why)
         }
     }
@@ -653,8 +670,8 @@ pub fn BrowserPage.load(
             let is_defer = (has_src && dom.has_attr(sid, "defer")) || is_mod
             if has_src {
                 let s_url = resolve_subresource_url(final_url, dom.get_attr(sid, "src") ?? "")
-                match load_text_part(final_url, s_url, now_secs, timeout_ms, mut cookies) {
-                    .Ok(code) => scripts.push(ScriptEntry { node_id: sid, code, is_defer, is_module: is_mod })
+                match loader.fetch(s_url) {
+                    .Ok(part) => scripts.push(ScriptEntry { node_id: sid, code: part.body_str(), is_defer, is_module: is_mod })
                     .Err(why) => problems.push(why)
                 }
             } else {
@@ -671,7 +688,6 @@ pub fn BrowserPage.load(
     let vp = vein_core.Size.new(config.width.to_f32(), config.height.to_f32())
     let layout = vein_layout.build_layout_tree(dom, styles, vp, config.ahem)
     let bridge = BrowserDomBridge.new(final_url, config.width, config.height)
-    bridge.cookies = cookies.clone_jar()
     bridge.now_secs = now_secs
     if config.profile_dir is .Some(dir) {
         let _ok: bool = try {
@@ -688,35 +704,27 @@ pub fn BrowserPage.load(
         vm: vein_js_vm.Vm.new()
         bridge
         extra_css
+        css_urls
         dirty_style: false
         dirty_layout: false
         vm_ready: false
         last_js_error: .None
         problems: move problems
+        font_search: FontSearch.new()
+        failed_pictures: Map.new()
         scripts_halted: false
     }
-    if !page.config.no_js {
+    load_page_assets(mut page, mut loader)
+    if !page.config.no_js && scripts.len() > 0u64 {
+        page.bridge.cookies = loader.cookies.clone_jar()
         run_page_scripts(mut page, scripts)
-        cookies.cookies = page.bridge.cookies.clone_jar().cookies
+        loader.cookies = page.bridge.cookies.clone_jar()
+        // Scripts may have added text or pictures.
+        load_page_assets(mut page, mut loader)
     }
+    cookies.cookies = loader.cookies.clone_jar().cookies
+    page.bridge.cookies = move loader.cookies
     page
-}
-
-/// Fetches a stylesheet or script for `page_url`, or says in one line why it could not.
-priv fn load_text_part(
-    page_url: str,
-    url: str,
-    now_secs: i64,
-    timeout_ms: u64,
-    mut cookies: CookieJar,
-) -> Result<str, str> needs { std.sys.Fs, http.Client } {
-    let resp = try { fetch_resource(url, page_url, now_secs, timeout_ms, mut cookies)? } catch {
-        e => return .Err("not loaded: $url ($e)")
-    }
-    if resp.status >= 400u16 {
-        return .Err("not loaded: $url (HTTP ${resp.status})")
-    }
-    .Ok(resp.body_str())
 }
 
 /// Evaluates arbitrary JavaScript inside the page's live DOM + Window environment.

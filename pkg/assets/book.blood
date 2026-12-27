@@ -1,0 +1,194 @@
+/// The fonts loaded for a page, and the choice of font for each character.
+namespace vein_assets
+
+/// A loaded face under the family name that pages use for it.
+pub struct Face {
+    pub family: str
+    pub weight: u16
+    pub italic: bool
+    pub font: Font
+}
+
+pub struct FontBook {
+    pub faces: Vec<Face>
+    /// Faces to try, in order, for characters that the page's own fonts lack.
+    pub fallbacks: Vec<u32>
+}
+
+pub fn FontBook.empty() -> FontBook {
+    FontBook { faces: [], fallbacks: [] }
+}
+
+pub fn FontBook.is_empty(book: FontBook) -> bool {
+    book.faces.len() == 0u64
+}
+
+/// The faces one piece of text uses, best first, with how to imitate a missing bold or italic.
+pub struct FontPick {
+    pub faces: Vec<u32>
+    pub bold: bool
+    pub italic: bool
+}
+
+/// One glyph to draw, `x` pixels right of the start of its run.
+@derive(Copy, Eq, Show)
+pub struct PlacedGlyph {
+    pub face: u32
+    pub glyph: u32
+    pub x: f32
+}
+
+priv fn style_distance(f: Face, weight: u16, italic: bool) -> u32 {
+    let w = if f.weight > weight { (f.weight - weight).to_u32() } else { (weight - f.weight).to_u32() }
+    // 500 counts as regular and 600 as bold, so never cross that line if another face is available.
+    let crosses = (f.weight >= 600u16) != (weight >= 600u16)
+    w + (if crosses { 2000u32 } else { 0u32 }) + (if f.italic != italic { 4000u32 } else { 0u32 })
+}
+
+/// Index of the loaded face of `family` closest to the wanted style.
+pub fn FontBook.find(book: FontBook, family: str, weight: u16, italic: bool) -> Option<u32> {
+    let best: Option<u32> = .None
+    let best_d: u32 = 0u32
+    for i in 0u64..book.faces.len() {
+        if !vein_core.ascii_eq_ignore_case(book.faces[i].family, family) { continue }
+        let d = style_distance(book.faces[i], weight, italic)
+        if best is .None || d < best_d {
+            best = .Some(i.to_u32())
+            best_d = d
+        }
+    }
+    best
+}
+
+/// Adds the closest face of `family`, and any other file with the very same style: web fonts are
+/// often cut into one file per script.
+priv fn FontBook.add_family(book: FontBook, family: str, weight: u16, italic: bool, mut faces: Vec<u32>) {
+    let .Some(best) = book.find(family, weight, italic) else { return }
+    let b = book.faces[best.to_u64()]
+    for i in 0u64..book.faces.len() {
+        let f = book.faces[i]
+        let same = f.weight == b.weight && f.italic == b.italic && vein_core.ascii_eq_ignore_case(f.family, family)
+        if same && !faces.contains(i.to_u32()) { faces.push(i.to_u32()) }
+    }
+}
+
+/// Resolves a CSS `font-family` list. The result has at least one face unless the book is empty.
+pub fn FontBook.pick(book: FontBook, families: [str], weight: u16, italic: bool) -> FontPick {
+    let faces: Vec<u32> = []
+    for i in 0u64..families.len() {
+        book.add_family(families[i], weight, italic, mut faces)
+    }
+    book.add_family("sans-serif", weight, italic, mut faces)
+    for i in 0u64..book.fallbacks.len() {
+        if !faces.contains(book.fallbacks[i]) { faces.push(book.fallbacks[i]) }
+    }
+    FontPick { faces, bold: weight >= 600u16, italic }
+}
+
+/// Characters that take no space and draw nothing.
+priv fn is_invisible(cp: u32) -> bool {
+    cp == 10u32 || cp == 13u32 || cp == 0xADu32 || cp == 0xFEFFu32
+        || (cp >= 0x200Bu32 && cp <= 0x200Fu32) || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+}
+
+/// The face and glyph for `cp`; the first face's "missing" glyph when no font has it.
+pub fn FontBook.glyph_for(book: FontBook, pick: FontPick, cp: u32) -> (u32, u32) {
+    for i in 0u64..pick.faces.len() {
+        let gid = book.faces[pick.faces[i].to_u64()].font.glyph(cp)
+        if gid != 0u32 { return (pick.faces[i], gid) }
+    }
+    if cp == 0xA0u32 || cp == 9u32 { return book.glyph_for(pick, 32u32) }
+    (if pick.faces.len() > 0u64 { pick.faces[0] } else { 0u32 }, 0u32)
+}
+
+/// Whether some face of `pick` can draw `cp`.
+pub fn FontBook.covers(book: FontBook, pick: FontPick, cp: u32) -> bool {
+    is_invisible(cp) || cp <= 32u32 || cp == 0xA0u32 || book.glyph_for(pick, cp).1 != 0u32
+}
+
+/// Places the glyphs of `text` on one line and returns them with the total width.
+pub fn FontBook.shape(book: FontBook, pick: FontPick, text: str, size: f32, letter_spacing: f32) -> (Vec<PlacedGlyph>, f32) {
+    let out: Vec<PlacedGlyph> = []
+    let x: f32 = 0.0
+    if pick.faces.len() == 0u64 || size <= 0.0 { return (out, 0.0) }
+    let d: [u8] = text
+    let i: u64 = 0u64
+    while i < d.len() {
+        let (cp, len) = decode_utf8(d, i)
+        i += len
+        if is_invisible(cp) { continue }
+        let (face, gid) = book.glyph_for(pick, cp)
+        out.push(PlacedGlyph { face, glyph: gid, x })
+        x += book.faces[face.to_u64()].font.advance(gid) * size + letter_spacing
+    }
+    (out, x)
+}
+
+/// Width of `text` on one line. Same sums as `shape`, without the list.
+pub fn FontBook.width(book: FontBook, pick: FontPick, text: str, size: f32, letter_spacing: f32) -> f32 {
+    let x: f32 = 0.0
+    if pick.faces.len() == 0u64 || size <= 0.0 { return 0.0 }
+    let d: [u8] = text
+    let i: u64 = 0u64
+    while i < d.len() {
+        let (cp, len) = decode_utf8(d, i)
+        i += len
+        if is_invisible(cp) { continue }
+        let (face, gid) = book.glyph_for(pick, cp)
+        x += book.faces[face.to_u64()].font.advance(gid) * size + letter_spacing
+    }
+    x
+}
+
+/// `(ascent, descent, line_gap)` in pixels of the first face.
+pub fn FontBook.metrics(book: FontBook, pick: FontPick, size: f32) -> (f32, f32, f32) {
+    if pick.faces.len() == 0u64 { return (size * 0.8, size * 0.2, size * 0.2) }
+    let f = book.faces[pick.faces[0].to_u64()].font
+    (std.f32.round(f.ascent * size), std.f32.round(f.descent * size), f.line_gap * size)
+}
+
+/// Draws one placed glyph's mask at a quarter-pixel pen position.
+pub fn FontBook.mask(book: FontBook, face: u32, glyph: u32, size: f32, quarter: u32, bold: bool, italic: bool) -> GlyphMask {
+    if face.to_u64() >= book.faces.len() { return GlyphMask.empty() }
+    let f = book.faces[face.to_u64()]
+    let slant: f32 = if italic && !f.italic { 0.21 } else { 0.0 }
+    let extra: f32 = if bold && f.weight < 600u16 { std.f32.max(size / 24.0, 0.5) } else { 0.0 }
+    rasterize_outline(f.font.outline(glyph, size, slant), quarter.to_f32() * 0.25, extra)
+}
+
+@inline
+priv fn low_bits(d: [u8], i: u64) -> u32 {
+    if i < d.len() { d[i].to_u32() & 0x3Fu32 } else { 0u32 }
+}
+
+/// Decodes the character at `i` and its byte length. `d` is valid UTF-8.
+pub fn decode_utf8(d: [u8], i: u64) -> (u32, u64) {
+    let b = d[i].to_u32()
+    if b < 0x80u32 { return (b, 1u64) }
+    if b < 0xE0u32 { return (((b & 0x1Fu32) << 6u32) | low_bits(d, i + 1u64), 2u64) }
+    if b < 0xF0u32 { return (((b & 0xFu32) << 12u32) | (low_bits(d, i + 1u64) << 6u32) | low_bits(d, i + 2u64), 3u64) }
+    (((b & 7u32) << 18u32) | (low_bits(d, i + 1u64) << 12u32) | (low_bits(d, i + 2u64) << 6u32) | low_bits(d, i + 3u64), 4u64)
+}
+
+/// Scripts written without spaces, where a line may break between any two characters.
+pub fn breaks_anywhere(cp: u32) -> bool {
+    (cp >= 0x2E80u32 && cp <= 0x9FFFu32) || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFFEFu32) || (cp >= 0x20000u32 && cp <= 0x3FFFFu32)
+}
+
+/// Punctuation that must not start a line, such as `。` and `）`.
+pub fn sticks_to_previous(cp: u32) -> bool {
+    match cp {
+        0x3001u32 | 0x3002u32 | 0x3005u32 | 0x3009u32 | 0x300Bu32 | 0x300Du32 | 0x300Fu32 | 0x3011u32 | 0x3015u32 => true
+        0xFF01u32 | 0xFF09u32 | 0xFF0Cu32 | 0xFF0Eu32 | 0xFF1Au32 | 0xFF1Bu32 | 0xFF1Fu32 | 0xFF3Du32 | 0xFF5Du32 | 0x30FCu32 => true
+        _ => false
+    }
+}
+
+/// Opening punctuation that must not end a line, such as `（` and `《`.
+pub fn sticks_to_next(cp: u32) -> bool {
+    match cp {
+        0x3008u32 | 0x300Au32 | 0x300Cu32 | 0x300Eu32 | 0x3010u32 | 0x3014u32 | 0xFF08u32 | 0xFF3Bu32 | 0xFF5Bu32 => true
+        _ => false
+    }
+}

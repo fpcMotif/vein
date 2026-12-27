@@ -217,8 +217,12 @@ pub fn measure_intrinsic_width(tree: LayoutTree, box_id: BoxId, cb_w: f32) -> (f
     let chrome_w = pad.horizontal() + border.horizontal()
 
     if b.kind is .TextRun {
-        let lh_ws = css.white_space
-        return measure_intrinsic_text(b.text, css.font_size, css.letter_spacing, lh_ws, tree.ahem)
+        let pick = tree.pick_fonts(css)
+        return intrinsic_text_with(b.text, css.white_space) { t => tree.text_width(pick, t, css) }
+    }
+    if b.picture is .Some(_) {
+        let bw = picture_size(tree, box_id, cb_w, 0.0, false, pad, border).0 + chrome_w
+        return (bw, bw)
     }
 
     // If width is explicitly specified, use that (clamped by min/max-width).
@@ -297,6 +301,37 @@ pub fn measure_intrinsic_width(tree: LayoutTree, box_id: BoxId, cb_w: f32) -> (f
     let clamped_min = clamp_content_width(min_c, css, cb_w, pad, border) + chrome_w
     let clamped_max = clamp_content_width(max_c, css, cb_w, pad, border) + chrome_w
     (clamped_min, f32_max(clamped_min, clamped_max))
+}
+
+/// Content size of an `<img>` from its CSS size, its own size and its shape (CSS 2.2 §10.3.2, §10.4).
+priv fn picture_size(
+    tree: LayoutTree,
+    box_id: BoxId,
+    cb_w: f32,
+    cb_h: f32,
+    cb_h_definite: bool,
+    pad: vein_core.Edges,
+    border: vein_core.Edges,
+) -> (f32, f32) {
+    let b = tree.boxes[box_id.raw.to_u64()]
+    let .Some(pi) = b.picture else { return (0.0, 0.0) }
+    let pic = tree.assets.pictures[pi.to_u64()]
+    let css = b.style.css
+    let set_w: Option<f32> = match resolve_len_checked(css.width, cb_w, true) {
+        .Some(v) => .Some(specified_to_content_w(v, css.box_sizing, pad, border))
+        .None => .None
+    }
+    let set_h: Option<f32> = match resolve_len_checked(css.height, cb_h, cb_h_definite) {
+        .Some(v) => .Some(specified_to_content_h(v, css.box_sizing, pad, border))
+        .None => .None
+    }
+    let w = set_w ?? (if set_h is .Some(h) { h * pic.w / pic.h } else { pic.w })
+    let h = set_h ?? (w * pic.h / pic.w)
+    let cw = clamp_content_width(w, css, cb_w, pad, border)
+    if cw != w && set_h is .None { h = cw * pic.h / pic.w }
+    let ch = clamp_content_height(h, css, cb_h, cb_h_definite, pad, border)
+    if ch != h && set_w is .None { cw = clamp_content_width(ch * pic.w / pic.h, css, cb_w, pad, border) }
+    (cw, ch)
 }
 
 priv fn has_inline_level_children(tree: LayoutTree, box_id: BoxId) -> bool {
@@ -437,8 +472,26 @@ priv fn layout_block_child(
     let ml_auto = css.margin.left.is_auto()
     let mr_auto = css.margin.right.is_auto()
     let content_w: f32 = 0.0
+    let picture: Option<(f32, f32)> = if tree.boxes[idx].picture is .Some(_) {
+        let size = picture_size(tree, box_id, ctx.cb_w, ctx.cb_h, ctx.cb_h_definite, pad, border)
+        if ctx.forced_content_w is .Some(fw) && css.height.is_auto() && size.0 > 0.0 {
+            // A flex or grid container chose the width; the height keeps the picture's shape.
+            .Some((fw, size.1 * fw / size.0))
+        } else {
+            .Some(size)
+        }
+    } else {
+        .None
+    }
     if ctx.forced_content_w is .Some(fw) {
         content_w = f32_max(0.0, fw)
+    } else if picture is .Some(size) {
+        content_w = size.0
+        let rem = f32_max(0.0, ctx.cb_w - (content_w + pad.horizontal() + border.horizontal() + margin.left + margin.right))
+        if !ctx.shrink_to_fit && (ml_auto || mr_auto) {
+            margin.left = if ml_auto && mr_auto { rem * 0.5 } else if ml_auto { rem } else { margin.left }
+            margin.right = if ml_auto && mr_auto { rem * 0.5 } else if mr_auto { rem } else { margin.right }
+        }
     } else if resolve_len_checked(css.width, ctx.cb_w, true) is .Some(spec_w) {
         content_w = clamp_content_width(specified_to_content_w(spec_w, css.box_sizing, pad, border), css, ctx.cb_w, pad, border)
         let rem = ctx.cb_w - (content_w + pad.horizontal() + border.horizontal() + margin.left + margin.right)
@@ -478,6 +531,8 @@ priv fn layout_block_child(
     // 2. Determine definite height if specified.
     let definite_h: Option<f32> = if ctx.forced_content_h is .Some(fh) {
         .Some(f32_max(0.0, fh))
+    } else if picture is .Some(size) {
+        .Some(size.1)
     } else if resolve_len_checked(css.height, ctx.cb_h, ctx.cb_h_definite) is .Some(spec_h) {
         .Some(clamp_content_height(
             specified_to_content_h(spec_h, css.box_sizing, pad, border),
@@ -618,7 +673,6 @@ priv fn layout_block_child(
                 child_cb_w = f32_max(0.0, span.1 - span.0)
             }
 
-            let child_is_body = tree.boxes[idx].parent == .Some(tree.root)
             let child_ctx = LayoutCtx {
                 cb_w: child_cb_w,
                 cb_h: definite_h ?? ctx.cb_h,
@@ -630,7 +684,7 @@ priv fn layout_block_child(
                 forced_content_w: .None,
                 forced_content_h: .None,
                 shrink_to_fit: false,
-                suppress_parent_margin_collapse: child_is_body,
+                suppress_parent_margin_collapse: false,
             }
             let outcome = if establishes_bfc && is_pos_cb {
                 layout_box_dispatch(mut tree, cid, child_ctx, mut local_floats, mut local_abs)
@@ -847,8 +901,9 @@ priv fn collect_inline_items(
             .TextRun => {
                 let css = tree.boxes[c_idx].style.css.clone()
                 let text = tree.boxes[c_idx].text.clone()
-                let lh = resolved_line_height(css.line_height, css.font_size, tree.ahem)
-                let base = baseline_offset(css.font_size, lh, tree.ahem)
+                let pick = tree.pick_fonts(css)
+                let lh = tree.line_height(pick, css)
+                let base = tree.baseline(pick, css, lh)
                 let norm = normalize_whitespace(text, css.white_space)
                 let preserve = css.white_space is .Pre | .PreWrap | .BreakSpaces
                 let nid = tree.boxes[c_idx].node_id
@@ -863,14 +918,14 @@ priv fn collect_inline_items(
                         let start = i
                         while i < n && bytes[i] == 32u8 { i += 1 }
                         let sl: view str = norm[start..i]
-                        let sw = measure_text_width(sl, css.font_size, css.letter_spacing, tree.ahem)
+                        let sw = tree.text_width(pick, sl, css)
                         out.push(.Space { width: sw, height: lh, font_size: css.font_size, baseline: base, preserve: preserve, owner: cid, node_id: nid })
                     } else {
                         let start = i
-                        while i < n && bytes[i] != 32u8 && bytes[i] != 10u8 { i += 1 }
+                        i = next_break(bytes, i)
                         let sl: view str = norm[start..i]
                         let word = std.text.from_utf8_slice(sl) ?? ""
-                        let ww = measure_text_width(word, css.font_size, css.letter_spacing, tree.ahem)
+                        let ww = tree.text_width(pick, word, css)
                         out.push(.Word { text: move word, width: ww, height: lh, font_size: css.font_size, baseline: base, owner: cid, node_id: nid })
                     }
                 }
@@ -924,7 +979,7 @@ priv fn layout_inline_children(
 ) -> f32 {
     let c_idx = container_id.raw.to_u64()
     let css = tree.boxes[c_idx].style.css.clone()
-    let default_lh = resolved_line_height(css.line_height, css.font_size, tree.ahem)
+    let default_lh = tree.line_height(tree.pick_fonts(css), css)
     let allow_wrap = css.white_space is .Normal | .PreWrap | .PreLine | .BreakSpaces
 
     let items: Vec<InlineItem> = []
@@ -1023,6 +1078,7 @@ priv fn layout_inline_children(
                         font_size: font_size,
                         baseline: baseline,
                         node_id: node_id,
+                        owner: owner,
                     })
                 }
                 // Update owner TextRun bounding box.

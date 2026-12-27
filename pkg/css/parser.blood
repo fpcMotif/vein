@@ -1171,6 +1171,8 @@ pub struct FontFaceRule {
     pub src: str
     pub weight: u16
     pub italic: bool
+    /// Every `url(...)` in `src`, in the order the page prefers them.
+    pub srcs: Vec<str>
 }
 
 /// Parses an `@font-face` rule into a `FontFaceRule`.
@@ -1180,6 +1182,7 @@ pub fn parse_font_face_rule(at: AtRule) -> Option<FontFaceRule> {
     }
     let family = ""
     let src = ""
+    let srcs: Vec<str> = []
     let weight: u16 = 400
     let italic = false
     if at.block is .Some(blk) {
@@ -1197,12 +1200,12 @@ pub fn parse_font_face_rule(at: AtRule) -> Option<FontFaceRule> {
             } else if prop == "src" {
                 for j in 0..decls[i].value.len() {
                     match decls[i].value[j] {
-                        ComponentValue.Preserved(Token.Url(u)) => { src = u.clone(); break }
+                        ComponentValue.Preserved(Token.Url(u)) => { srcs.push(u.clone()) }
                         ComponentValue.Func { name, value } => {
                             if vein_core.ascii_eq_ignore_case(name, "url") {
                                 for k in 0..value.len() {
                                     if value[k] is .Preserved(Token.Str(u)) {
-                                        src = u.clone()
+                                        srcs.push(u.clone())
                                         break
                                     }
                                 }
@@ -1211,6 +1214,7 @@ pub fn parse_font_face_rule(at: AtRule) -> Option<FontFaceRule> {
                         _ => {}
                     }
                 }
+                if srcs.len() > 0 { src = srcs[0].clone() }
             } else if prop == "font-weight" && decls[i].value.len() > 0 {
                 match decls[i].value[0] {
                     ComponentValue.Preserved(Token.Ident(s)) => {
@@ -1218,6 +1222,12 @@ pub fn parse_font_face_rule(at: AtRule) -> Option<FontFaceRule> {
                     }
                     ComponentValue.Preserved(Token.Number { repr: _, value, kind: _ }) => {
                         weight = std.num.clamp(value.to_i32(), 1, 1000).to_u16()
+                        // A variable font gives a range, `100 900`; its default outlines are the regular ones.
+                        for k in 1..decls[i].value.len() {
+                            if decls[i].value[k] is .Preserved(Token.Number { repr: _, value: hi, kind: _ }) {
+                                weight = std.num.clamp(400u16, weight, std.num.clamp(hi.to_i32(), weight.to_i32(), 1000).to_u16())
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1232,7 +1242,7 @@ pub fn parse_font_face_rule(at: AtRule) -> Option<FontFaceRule> {
             }
         }
     }
-    .Some(FontFaceRule { family, src, weight, italic })
+    .Some(FontFaceRule { family, src, weight, italic, srcs })
 }
 
 // ============================================================================

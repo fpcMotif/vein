@@ -1,0 +1,370 @@
+/// Finds and loads the fonts a page needs: its own web fonts, then the ones installed on this computer.
+namespace vein_browser
+
+/// An installed font file, under its name in lower case without spaces or dashes.
+pub struct FontFile {
+    pub key: str
+    pub path: str
+}
+
+/// What this page has already looked for, so that later passes only do new work.
+pub struct FontSearch {
+    pub files: Option<Vec<FontFile>>
+    pub tried: Map<str, bool>
+    /// Characters no font here can draw.
+    pub hopeless: Map<u32, bool>
+}
+
+pub fn FontSearch.new() -> FontSearch {
+    FontSearch { files: .None, tried: Map.new(), hopeless: Map.new() }
+}
+
+/// macOS first, then the usual Linux places. Missing folders are skipped.
+priv const FONT_DIRS: [str; 7] = [
+    "/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts",
+    "/usr/share/fonts", "/usr/share/fonts/truetype", "/usr/local/share/fonts", "/usr/share/fonts/TTF",
+]
+
+/// Fonts tried in turn for characters the page's own fonts lack: Chinese, Japanese and Korean, then
+/// Arabic, Hebrew, Thai, Indian scripts and symbols.
+priv const FALLBACK_KEYS: [str; 16] = [
+    "stheitilight", "hiraginosansgb", "songti", "arialunicode", "wqyzenhei", "wqymicrohei", "droidsansfallback", "applesdgothicneo",
+    "notosanssc", "dejavusans", "freesans", "geezapro", "arialhebrew", "thonburi", "applesymbols", "notosanssymbols2",
+]
+
+priv fn font_key(name: str) -> str {
+    let d: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for i in 0u64..d.len() {
+        let b = d[i]
+        if b == 32u8 || b == 45u8 || b == 95u8 { continue }
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// File-name keys to look for when a page asks for `family`, best first.
+priv fn installed_names(family: str) -> Vec<str> {
+    match vein_core.ascii_lower(family) {
+        "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" => ["sfns", "helveticaneue", "arial", "liberationsans", "dejavusans"]
+        "sans-serif" | "helvetica" => ["helvetica", "arial", "liberationsans", "dejavusans"]
+        "arial" => ["arial", "liberationsans"]
+        "serif" | "ui-serif" | "times" | "times new roman" => ["timesnewroman", "times", "liberationserif", "dejavuserif"]
+        "monospace" | "ui-monospace" => ["menlo", "couriernew", "liberationmono", "dejavusansmono"]
+        "courier" | "courier new" => ["couriernew", "liberationmono"]
+        "cursive" => ["snellroundhand", "comicsansms"]
+        "fantasy" => ["papyrus", "impact"]
+        other => [font_key(other)]
+    }
+}
+
+/// `(weight, italic)` that the end of a font's file name stands for.
+priv fn style_suffix(rest: str) -> Option<(u16, bool)> {
+    match rest {
+        "" | "regular" | "book" | "roman" => .Some((400u16, false))
+        "italic" | "oblique" => .Some((400u16, true))
+        "light" => .Some((300u16, false))
+        "medium" => .Some((500u16, false))
+        "semibold" => .Some((600u16, false))
+        "bold" => .Some((700u16, false))
+        "bolditalic" | "boldoblique" => .Some((700u16, true))
+        _ => .None
+    }
+}
+
+/// How far one style is from another; the wrong slant counts more than any weight.
+priv fn style_gap(have_weight: u16, have_italic: bool, weight: u16, italic: bool) -> i32 {
+    let w = have_weight.to_i32() - weight.to_i32()
+    (if w < 0i32 { 0i32 - w } else { w }) + (if have_italic != italic { 2000i32 } else { 0i32 })
+}
+
+priv fn list_font_files() -> Vec<FontFile> needs { std.sys.Fs } {
+    let out: Vec<FontFile> = []
+    let dirs: Vec<str> = []
+    for d in FONT_DIRS { dirs.push(d.clone()) }
+    let i: u64 = 0u64
+    while i < dirs.len() && i < 400u64 {
+        let dir = dirs[i].clone()
+        i += 1u64
+        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        let .Some(entries) = listed else { continue }
+        for ei in 0u64..entries.len() {
+            let name = entries[ei].name.clone()
+            let low = vein_core.ascii_lower(name)
+            if low.ends_with(".ttf") || low.ends_with(".ttc") {
+                let stem: view str = name[0u64..name.len() - 4u64]
+                out.push(FontFile { key: font_key(stem.to_owned()), path: "$dir/$name" })
+            } else if dir.starts_with("/usr/share/fonts/truetype") && !low.contains(".") {
+                dirs.push("$dir/$name")
+            }
+        }
+    }
+    out
+}
+
+/// Loads the installed face whose file name matches `key` best, and files it under `family`.
+priv fn load_installed(
+    mut book: vein_assets.FontBook,
+    files: Vec<FontFile>,
+    key: str,
+    family: str,
+    weight: u16,
+    italic: bool,
+) -> bool needs { std.sys.Fs } {
+    let best: Option<u64> = .None
+    let best_d: i32 = 0i32
+    for i in 0u64..files.len() {
+        if !files[i].key.starts_with(key) { continue }
+        let rest: view str = files[i].key[key.len()..files[i].key.len()]
+        let .Some((w, it)) = style_suffix(rest.to_owned()) else { continue }
+        let d = style_gap(w, it, weight, italic)
+        if best is .None || d < best_d {
+            best = .Some(i)
+            best_d = d
+        }
+    }
+    let .Some(at) = best else { return false }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(files[at].path)
+    let .Some(data) = read else { return false }
+    add_face(mut book, move data, family, weight, italic, .None)
+}
+
+/// Parses `data` and adds it; in a collection, the face closest to the wanted style.
+priv fn add_face(
+    mut book: vein_assets.FontBook,
+    move data: Vec<u8>,
+    family: str,
+    weight: u16,
+    italic: bool,
+    declared: Option<(u16, bool)>,
+) -> bool {
+    let index: u32 = 0u32
+    let best_d: i32 = 1_000_000i32
+    for i in 0u32..vein_assets.face_count(data) {
+        let (w, it) = vein_assets.face_style(data, i)
+        let d = style_gap(w, it, weight, italic)
+        if d < best_d {
+            index = i
+            best_d = d
+        }
+    }
+    let parsed: Option<vein_assets.Font> = try vein_assets.Font.parse(move data, index)
+    let .Some(font) = parsed else { return false }
+    let style = declared ?? (font.weight, font.italic)
+    book.faces.push(vein_assets.Face { family: family.clone(), weight: style.0, italic: style.1, font })
+    true
+}
+
+/// One combination of `font-family`, weight and slant used on the page, with its unusual characters.
+priv struct TextUse {
+    families: Vec<str>
+    weight: u16
+    italic: bool
+    chars: Map<u32, bool>
+}
+
+priv fn note_text(mut uses: Vec<TextUse>, mut index: Map<str, u64>, css: vein_css.ComputedStyle, text: str) {
+    let bold = css.font_weight >= 600u16
+    let italic = !(css.font_style is .Normal)
+    let key = "$bold/$italic"
+    for f in 0u64..css.font_family.len() {
+        key.push("/")
+        key.push(css.font_family[f])
+    }
+    let at: u64 = 0u64
+    let known: Option<u64> = try index.get(key)
+    if known is .Some(k) {
+        at = k
+    } else {
+        at = uses.len()
+        uses.push(TextUse { families: css.font_family.clone(), weight: if bold { 700u16 } else { 400u16 }, italic, chars: Map.new() })
+        index.insert(key, at)
+    }
+    let d: [u8] = text
+    let i: u64 = 0u64
+    while i < d.len() {
+        if d[i] < 0x80u8 {
+            i += 1u64
+            continue
+        }
+        let (cp, len) = vein_assets.decode_utf8(d, i)
+        i += len
+        if !uses[at].chars.contains(cp) { uses[at].chars.insert(cp, true) }
+    }
+}
+
+priv fn collect_text_uses(dom: vein_dom.DomArena, styles: vein_css.StyleTree) -> Vec<TextUse> {
+    let uses: Vec<TextUse> = []
+    let index: Map<str, u64> = Map.new()
+    for raw in 0u64..dom.len() {
+        let id = vein_dom.NodeId.new(raw.to_u32())
+        if !dom.is_valid(id) { continue }
+        if dom.is_text(id) {
+            if styles.get_view(id) is .Some(css) && dom.text_data(id) is .Some(text) {
+                note_text(mut uses, mut index, css, text.to_owned())
+            }
+        } else if dom.is_element(id) {
+            if styles.before(id) is .Some(css) { note_text(mut uses, mut index, css, css.content.clone() ?? "") }
+            if styles.after(id) is .Some(css) { note_text(mut uses, mut index, css, css.content.clone() ?? "") }
+        }
+    }
+    uses
+}
+
+/// A web font a stylesheet offers, with the address that its links are relative to.
+priv struct OfferedFont {
+    rule: vein_css.FontFaceRule
+    base: str
+}
+
+priv fn offered_fonts(page: BrowserPage) -> Vec<OfferedFont> {
+    let out: Vec<OfferedFont> = []
+    let style_els = page.dom.get_elements_by_tag_name("style")
+    for i in 0u64..style_els.len() {
+        push_offers(mut out, page.dom.text_content(style_els[i]), page.url)
+    }
+    for i in 0u64..page.extra_css.len() {
+        push_offers(mut out, page.extra_css[i], if i < page.css_urls.len() { page.css_urls[i] } else { page.url })
+    }
+    out
+}
+
+priv fn push_offers(mut out: Vec<OfferedFont>, css: str, base: str) {
+    if !css.contains("@font-face") { return }
+    let sheet = vein_css.parse_stylesheet(css)
+    for i in 0u64..sheet.rules.len() {
+        if sheet.rules[i] is .At(at) && vein_core.ascii_eq_ignore_case(at.name, "font-face") {
+            if vein_css.parse_font_face_rule(at) is .Some(rule) {
+                out.push(OfferedFont { rule, base: base.clone() })
+            }
+        }
+    }
+}
+
+/// At most this many files for one family and style; a Chinese web font can come in over a hundred slices.
+priv const MAX_SLICES: u32 = 8u32
+
+/// Fetches the page's own fonts for `family`. Returns whether any loaded.
+priv fn load_web_font(
+    mut page: BrowserPage,
+    mut book: vein_assets.FontBook,
+    offers: Vec<OfferedFont>,
+    family: str,
+    weight: u16,
+    italic: bool,
+    mut loader: PartLoader,
+) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let best_d: i32 = 1_000_000i32
+    for i in 0u64..offers.len() {
+        if !vein_core.ascii_eq_ignore_case(offers[i].rule.family, family) { continue }
+        best_d = std.num.min(best_d, offer_distance(offers[i].rule, weight, italic))
+    }
+    let loaded: u32 = 0u32
+    for i in 0u64..offers.len() {
+        let rule = offers[i].rule
+        if loaded >= MAX_SLICES { break }
+        if !vein_core.ascii_eq_ignore_case(rule.family, family) || offer_distance(rule, weight, italic) != best_d { continue }
+        for si in 0u64..rule.srcs.len() {
+            let url = resolve_subresource_url(offers[i].base, rule.srcs[si])
+            let low = vein_core.ascii_lower(url)
+            if low.contains(".eot") || low.contains(".svg") { continue }
+            let known: Option<bool> = try page.font_search.tried.get(url)
+            if known is .Some(ok) {
+                if ok { loaded += 1u32; break }
+                continue
+            }
+            let ok = match loader.fetch(url) {
+                .Ok(resp) => {
+                    if unpack_web_font(move resp.body) is .Some(sfnt) {
+                        add_face(mut book, move sfnt, family, weight, italic, .Some((rule.weight, rule.italic)))
+                    } else {
+                        false
+                    }
+                }
+                .Err(why) => {
+                    page.report(why)
+                    page.font_search.tried.insert(url, false)
+                    continue
+                }
+            }
+            if !ok { page.report("not used: ${short_url(url)} (no web font this browser can read)") }
+            page.font_search.tried.insert(url, ok)
+            if ok {
+                loaded += 1u32
+                break
+            }
+        }
+    }
+    loaded > 0u32
+}
+
+priv fn offer_distance(rule: vein_css.FontFaceRule, weight: u16, italic: bool) -> i32 {
+    style_gap(rule.weight, rule.italic, weight, italic)
+}
+
+/// Makes `book` able to draw the page's text. Cheap when nothing new appeared since the last call.
+priv fn load_page_fonts(
+    mut page: BrowserPage,
+    mut book: vein_assets.FontBook,
+    mut loader: PartLoader,
+) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let uses = collect_text_uses(page.dom, page.styles)
+    if uses.len() == 0u64 { return }
+    if page.font_search.files is .None { page.font_search.files = .Some(list_font_files()) }
+    let files: Vec<FontFile> = std.mem.replace(mut page.font_search.files, .None) ?? []
+    let offers = offered_fonts(page)
+
+    for ui in 0u64..uses.len() {
+        let u = uses[ui]
+        let wanted = u.families.clone()
+        wanted.push("sans-serif")
+        for fi in 0u64..wanted.len() {
+            let family = wanted[fi]
+            let key = "${u.weight}/${u.italic}/$family"
+            let known: Option<bool> = try page.font_search.tried.get(key)
+            let found: bool = false
+            if known is .Some(k) {
+                found = k
+            } else {
+                found = load_web_font(mut page, mut book, offers, family, u.weight, u.italic, mut loader)
+                if !found {
+                    let names = installed_names(family)
+                    for ni in 0u64..names.len() {
+                        if load_installed(mut book, files, names[ni], family, u.weight, u.italic) {
+                            found = true
+                            break
+                        }
+                    }
+                }
+                page.font_search.tried.insert(key, found)
+            }
+            if found { break }
+        }
+    }
+
+    // Fallback fonts, only as far down the list as the page's characters need.
+    for ui in 0u64..uses.len() {
+        let u = uses[ui]
+        let chars = u.chars.keys()
+        for ci in 0u64..chars.len() {
+            let cp = chars[ci]
+            if page.font_search.hopeless.contains(cp) { continue }
+            if book.covers(book.pick(u.families.view_of(), u.weight, u.italic), cp) { continue }
+            let covered = false
+            for key in FALLBACK_KEYS {
+                let mark = "fallback/$key"
+                if page.font_search.tried.contains(mark) { continue }
+                let ok = load_installed(mut book, files, key, "fallback:$key", 400u16, false)
+                page.font_search.tried.insert(mark, ok)
+                if !ok { continue }
+                book.fallbacks.push((book.faces.len() - 1u64).to_u32())
+                if book.covers(book.pick(u.families.view_of(), u.weight, u.italic), cp) {
+                    covered = true
+                    break
+                }
+            }
+            if !covered { page.font_search.hopeless.insert(cp, true) }
+        }
+    }
+    page.font_search.files = .Some(move files)
+}

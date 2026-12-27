@@ -406,7 +406,7 @@ test "BrowserPage end-to-end WHATWG DOM 2.9 events, classList, style, and Mutati
 }
 
 test "BrowserPage.load resolves external stylesheet and external script via MemFs" {
-    provide { std.sys.MemFs(), http.Client.Stub(.empty()) } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, http.Client.Stub(.empty()) } {
         std.sys.Fs.make_dir_all("/site")?
         let html_s = "<!DOCTYPE html><html><head><link rel='stylesheet' href='app.css'></head><body><div id='hero' data-t='hero'></div><script src='app.js'></script></body></html>"
         let css_s = "html,body{margin:0;padding:0;} #hero{width:120px;height:60px;background:#0000ff;}"
@@ -503,8 +503,4 @@ test "WebAssembly 1.0 MVP binary decode, validate, execute add(a,b), and live JS
     assert page.last_js_error is .None
     assert page.console_output().contains("WASM=true:42")
 }
-
-
-
-
 

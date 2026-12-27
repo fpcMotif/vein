@@ -50,6 +50,14 @@ pub enum DisplayItem {
         color: vein_core.Color
         bold: bool
         ahem: bool
+        /// Glyphs from loaded fonts, with `y` as their baseline. Empty when the built-in font draws the text.
+        glyphs: Vec<vein_assets.PlacedGlyph>
+        italic: bool
+    }
+    /// Picture `picture` of the page's assets, scaled to `rect`.
+    Picture {
+        rect: vein_core.Rect
+        picture: u32
     }
     PushClip {
         rect: vein_core.Rect
@@ -145,6 +153,8 @@ pub fn DisplayList.text_run(
         color: style.color
         bold: style.bold
         ahem: style.ahem
+        glyphs: []
+        italic: false
     })
 }
 
@@ -304,7 +314,7 @@ pub fn dump_display_list(dl: DisplayList) -> str {
                 }
                 out.push_byte(10u8)
             }
-            .TextRun { x, y, text, font_size, color, bold, ahem } => {
+            .TextRun { x, y, text, font_size, color, bold, ahem, .. } => {
                 push_indent(mut out, depth)
                 out.push_str("TextRun [")
                 out.push_str(fmt_f32(x))
@@ -319,6 +329,12 @@ pub fn dump_display_list(dl: DisplayList) -> str {
                 out.push_str(" \"")
                 out.push_str(text)
                 out.push_str("\"\n")
+            }
+            .Picture { rect, picture } => {
+                push_indent(mut out, depth)
+                out.push_str("Picture ")
+                out.push_str(fmt_rect(rect))
+                out.push_str(" #$picture\n")
             }
             .HitRegion { rect, node_id } => {
                 push_indent(mut out, depth)

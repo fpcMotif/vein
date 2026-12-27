@@ -1,0 +1,3 @@
+/// Fonts and pictures a page has loaded, shared by layout (which measures them) and render (which draws them).
+/// Everything here is pure: the browser package does the file and network reads.
+namespace vein_assets

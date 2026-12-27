@@ -62,7 +62,8 @@ test "golden 01 02 03 04 exact dump_layout_tree match" {
     )
     let exp1 = "Viewport <#document> at [0,0] [0+0+0 800 0+0+0] [0+0+0 600 0+0+0] [BFC]\n"
     exp1.push("  BlockContainer <html> at [0,0] [0+0+0 800 0+0+0] [0+0+0 84 0+0+0] [BFC]\n")
-    exp1.push("    BlockContainer <body> at [0,0] [0+0+0 800 0+0+0] [0+0+0 84 0+0+0]\n")
+    // The child's margin collapses through `<body>`, as Chrome reports: body y=10, height 64.
+    exp1.push("    BlockContainer <body> at [0,10] [0+0+0 800 0+0+0] [0+0+0 64 0+0+0]\n")
     exp1.push("      BlockContainer <div#a> at [10,10] [10+2+5 200 5+2+10] [10+2+5 50 5+2+10]\n\n")
     exp1.push("StackingContext Viewport<#document> [0,0 800x600] z:auto")
     assert dump_layout_tree(r1.1, r1.0) == exp1

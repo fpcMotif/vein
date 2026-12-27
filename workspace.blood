@@ -13,6 +13,7 @@ Workspace {
         "pkg/dom",
         "pkg/html",
         "pkg/css",
+        "pkg/assets",
         "pkg/layout",
         "pkg/render",
         "pkg/browser",

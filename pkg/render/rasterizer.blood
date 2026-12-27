@@ -407,8 +407,145 @@ priv fn draw_box_shadow(
     }
 }
 
+@inline
+priv fn up(r: vein_core.Rect, scroll_y: f32) -> vein_core.Rect {
+    vein_core.Rect.new(r.x, r.y - scroll_y, r.w, r.h)
+}
+
+/// Masks already drawn in this pass; text repeats the same few dozen glyphs.
+priv struct GlyphCache {
+    index: Map<u64, u32>
+    masks: Vec<vein_assets.GlyphMask>
+}
+
+priv fn GlyphCache.new() -> GlyphCache {
+    GlyphCache { index: Map.new(), masks: [] }
+}
+
+priv fn draw_glyphs(
+    mut fb: Framebuffer,
+    fonts: vein_assets.FontBook,
+    mut cache: GlyphCache,
+    placed: Vec<vein_assets.PlacedGlyph>,
+    x: f32,
+    baseline: f32,
+    size: f32,
+    color: vein_core.Color,
+    bold: bool,
+    italic: bool,
+) {
+    if color.a == 0u8 || size <= 0.0 { return }
+    // Skip runs above or below the picture area; a glyph reaches at most about two ems.
+    if baseline + size * 2.0 < 0.0 || baseline - size * 2.0 > fb.height.to_f32() { return }
+    let px_size = std.f32.min(size, 1000.0)
+    let size_key = (px_size * 16.0).to_u64()
+    let base_y = std.f32.round(baseline).to_i32()
+    let (cx0, cy0, cx1, cy1) = fb.clipped_bounds(vein_core.Rect.new(0.0, 0.0, fb.width.to_f32(), fb.height.to_f32()))
+    let has_rclip = fb.has_rounded_clip()
+    for i in 0u64..placed.len() {
+        let g = placed[i]
+        let pen = x + g.x
+        if !(pen > 0.0 - 4000.0 && pen < 1.0e6) { continue }
+        let whole = std.f32.floor(pen)
+        let quarter = ((pen - whole) * 4.0).to_u32()
+        let key = (g.glyph.to_u64() << 40u64) | (g.face.to_u64() << 24u64) | (size_key << 4u64)
+            | (quarter.to_u64() << 2u64) | (if bold { 2u64 } else { 0u64 }) | (if italic { 1u64 } else { 0u64 })
+        let slot: u32 = 0u32
+        let hit: Option<u32> = try cache.index.get(key)
+        if hit is .Some(known) {
+            slot = known
+        } else {
+            slot = cache.masks.len().to_u32()
+            cache.masks.push(fonts.mask(g.face, g.glyph, px_size, quarter, bold, italic))
+            cache.index.insert(key, slot)
+        }
+        let m = cache.masks[slot.to_u64()]
+        let left = whole.to_i32() + m.left
+        let top = base_y + m.top
+        for my in 0u32..m.h {
+            let py = top + my.to_i32()
+            if py < cy0.to_i32() || py >= cy1.to_i32() { continue }
+            for mx in 0u32..m.w {
+                let a = m.alpha[my.to_u64() * m.w.to_u64() + mx.to_u64()]
+                if a == 0u8 { continue }
+                let px = left + mx.to_i32()
+                if px < cx0.to_i32() || px >= cx1.to_i32() { continue }
+                let cov = a.to_f32() / 255.0
+                if has_rclip { cov *= fb.rounded_clip_coverage(px.to_f32() + 0.5, py.to_f32() + 0.5) }
+                fb.blend_pixel_cov(px.to_u32(), py.to_u32(), color, cov)
+            }
+        }
+    }
+}
+
+/// Scales a picture into `rect`: averages the source pixels when shrinking, blends neighbours when enlarging.
+priv fn draw_picture(mut fb: Framebuffer, rect: vein_core.Rect, pic: vein_assets.Picture) {
+    let (x0, y0, x1, y1) = fb.clipped_bounds(rect)
+    if x1 <= x0 || y1 <= y0 { return }
+    let sx = pic.px_w.to_f32() / rect.w
+    let sy = pic.px_h.to_f32() / rect.h
+    let has_rclip = fb.has_rounded_clip()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let u = (x.to_f32() + 0.5 - rect.x) * sx
+            let v = (y.to_f32() + 0.5 - rect.y) * sy
+            let c = sample_picture(pic, u, v, sx, sy)
+            if c.a == 0u8 { continue }
+            let cov = if has_rclip { fb.rounded_clip_coverage(x.to_f32() + 0.5, y.to_f32() + 0.5) } else { 1.0 }
+            fb.blend_pixel_cov(x, y, c, cov)
+        }
+    }
+}
+
+/// Mean colour of the source area one screen pixel covers, centred at `(u, v)`. Alpha-weighted, so
+/// see-through pixels do not darken the edges.
+priv fn sample_picture(pic: vein_assets.Picture, u: f32, v: f32, sx: f32, sy: f32) -> vein_core.Color {
+    let half_w = std.f32.max(sx, 1.0) * 0.5
+    let half_h = std.f32.max(sy, 1.0) * 0.5
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let b: f32 = 0.0
+    let a: f32 = 0.0
+    let total: f32 = 0.0
+    let max_x = pic.px_w.to_i32() - 1i32
+    let max_y = pic.px_h.to_i32() - 1i32
+    let iy = std.f32.floor(v - half_h).to_i32()
+    let ey = std.f32.ceil(v + half_h).to_i32()
+    let ex = std.f32.ceil(u + half_w).to_i32()
+    while iy < ey {
+        let wy = std.f32.min(iy.to_f32() + 1.0, v + half_h) - std.f32.max(iy.to_f32(), v - half_h)
+        let row = std.num.clamp(iy, 0i32, max_y).to_u64() * pic.px_w.to_u64()
+        let ix = std.f32.floor(u - half_w).to_i32()
+        while ix < ex {
+            let w = wy * (std.f32.min(ix.to_f32() + 1.0, u + half_w) - std.f32.max(ix.to_f32(), u - half_w))
+            let at = (row + std.num.clamp(ix, 0i32, max_x).to_u64()) * 4u64
+            let wa = w * pic.rgba[at + 3u64].to_f32()
+            r += wa * pic.rgba[at].to_f32()
+            g += wa * pic.rgba[at + 1u64].to_f32()
+            b += wa * pic.rgba[at + 2u64].to_f32()
+            a += wa
+            total += w
+            ix += 1i32
+        }
+        iy += 1i32
+    }
+    if a <= 0.0 || total <= 0.0 { return vein_core.Color.transparent() }
+    vein_core.Color.rgba(
+        std.f32.clamp(std.f32.round(r / a), 0.0, 255.0).to_u8()
+        std.f32.clamp(std.f32.round(g / a), 0.0, 255.0).to_u8()
+        std.f32.clamp(std.f32.round(b / a), 0.0, 255.0).to_u8()
+        std.f32.clamp(std.f32.round(a / total), 0.0, 255.0).to_u8()
+    )
+}
+
 /// Rasterizes all commands in `dl` into an existing `Framebuffer`.
 pub fn rasterize_into(dl: DisplayList, mut fb: Framebuffer) {
+    rasterize_with(dl, mut fb, vein_assets.PageAssets.empty(), 0.0)
+}
+
+/// Same, with the fonts and pictures the list refers to, and with the page scrolled down by `scroll_y`.
+pub fn rasterize_with(dl: DisplayList, mut fb: Framebuffer, assets: vein_assets.PageAssets, scroll_y: f32) {
+    let glyphs = GlyphCache.new()
     let w = fb.width
     let h = fb.height
     let layers: Vec<SavedLayer> = []
@@ -417,14 +554,17 @@ pub fn rasterize_into(dl: DisplayList, mut fb: Framebuffer) {
         let item_opt = dl.items.get_view(i)
         let .Some(item) = item_opt else { continue }
         match item {
+            .Picture { rect, picture } => {
+                draw_picture(mut fb, up(rect, scroll_y), assets.pictures[picture.to_u64()])
+            }
             .FillRect { rect, color } => {
-                fb.fill_rect(rect, color)
+                fb.fill_rect(up(rect, scroll_y), color)
             }
             .FillRoundedRect { rect, radii, color } => {
-                fb.fill_rounded_rect(rect, radii, color)
+                fb.fill_rounded_rect(up(rect, scroll_y), radii, color)
             }
             .StrokeBorder { rect, widths, colors, radii } => {
-                stroke_border(mut fb, rect, widths, colors, radii)
+                stroke_border(mut fb, up(rect, scroll_y), widths, colors, radii)
             }
             .LinearGradient { rect, angle_deg, stops } => {
                 // Copy small stop list for sampling
@@ -432,16 +572,20 @@ pub fn rasterize_into(dl: DisplayList, mut fb: Framebuffer) {
                 for si in 0u64..stops.len() {
                     stop_copy.push(stops[si])
                 }
-                draw_linear_gradient(mut fb, rect, angle_deg, stop_copy)
+                draw_linear_gradient(mut fb, up(rect, scroll_y), angle_deg, stop_copy)
             }
             .BoxShadow { rect, offset_x, offset_y, blur, spread, color, inset } => {
-                draw_box_shadow(mut fb, rect, offset_x, offset_y, blur, spread, color, inset)
+                draw_box_shadow(mut fb, up(rect, scroll_y), offset_x, offset_y, blur, spread, color, inset)
             }
-            .TextRun { x, y, text, font_size, color, bold, ahem } => {
-                draw_text_run(mut fb, x, y, text, TextStyle { font_size, color, bold, ahem })
+            .TextRun { x, y, text, font_size, color, bold, ahem, glyphs: placed, italic } => {
+                if placed.len() > 0u64 {
+                    draw_glyphs(mut fb, assets.fonts, mut glyphs, placed, x, y - scroll_y, font_size, color, bold, italic)
+                    continue
+                }
+                draw_text_run(mut fb, x, y - scroll_y, text, TextStyle { font_size, color, bold, ahem })
             }
             .PushClip { rect, radii } => {
-                fb.push_clip(rect, radii)
+                fb.push_clip(up(rect, scroll_y), radii)
             }
             .PopClip => {
                 fb.pop_clip()
